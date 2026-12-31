@@ -6,7 +6,7 @@ import {gzipSync} from 'node:zlib';
 
 const file = name => readFile(new URL(name, import.meta.url));
 const js = await file('app.js');
-const {qrMatrix, qrSvg, render, request, mutation, language} =
+const {qrMatrix, qrSvg, render, request, mutation, language, revealDelay} =
   await import('data:text/javascript;base64,' + js.toString('base64'));
 
 const uri = 'syncclip://pair?v=2&sid=' + 'a'.repeat(32) + '&ep=192.0.2.1:8765'
@@ -50,14 +50,47 @@ test('login, role, locale, escaping and space-specific controls', () => {
   assert.match(html, /value="50" max="100"/);
   assert.equal(html.match(/data-op="revoke"/g).length, 1);
   assert.match(html, /data-op="bridge"/);
-  const encrypted = {...member, space: 'second'};
-  assert.doesNotMatch(render(encrypted), /data-op="(bridge|policy)"/);
-  assert.throws(() => mutation(encrypted, 'bridge'));
   assert.match(render(owner), /Robin/);
   assert.match(render(owner, 'zh'), /物理磁盘/);
   assert.match(render(owner), /data-op="restore"/);
   assert.doesNotMatch(render({...member, session: {...member.session,
     clipboard: 'sensitive-body', private_key: 'private-material'}}), /sensitive-body|private-material/);
+});
+
+test('both modes use the advertised retention policy, only plain spaces offer a bridge', () => {
+  for (const mode of ['plain', 'encrypted']) {
+    for (const advertised of [policy, null, undefined]) {
+      const state = {session: {user, spaces: [{...space, mode, policy: advertised}]}};
+      const html = render(state);
+      assert.equal(html.includes('data-op="policy"'), advertised != null);
+      assert.equal(html.includes('data-op="bridge"'), mode === 'plain');
+      if (advertised) {
+        assert.deepEqual(mutation(state, 'policy', policy), {method: 'PUT', path: '/spaces/first/policy', body: policy});
+      } else {
+        assert.throws(() => mutation(state, 'policy', policy));
+      }
+      if (mode === 'encrypted') assert.throws(() => mutation(state, 'bridge'));
+      else assert.equal(mutation(state, 'bridge').path, '/spaces/first/bridge-token');
+    }
+  }
+});
+
+test('invite auto-close uses a relative TTL and never instantly closes on a fast clock', () => {
+  const now = 10000;
+  assert.equal(revealDelay({ttl_ms: 5000, expires_at_ms: 9000}, now), 5000);
+  assert.equal(revealDelay({ttl_ms: 3000, expires_at_ms: 12000}, now), 3000);
+  assert.equal(revealDelay({expires_at_ms: 12000}, now), 2000);
+  for (const result of [null, {}, {expires_at_ms: 9000}, {expires_at_ms: now}, {ttl_ms: 0}]) {
+    assert.equal(revealDelay(result, now), null);
+  }
+});
+
+test('require a nonblank username and sync endpoint before sending', () => {
+  const anonymous = {session: {user: null}};
+  assert.throws(() => mutation(anonymous, 'login', {username: '  '}), /Blank input/);
+  assert.throws(() => mutation(owner, 'create', {username: '   ', quota: ''}), /Blank input/);
+  assert.throws(() => mutation(member, 'invite', {endpoint: '  '}), /Blank input/);
+  assert.equal(mutation(anonymous, 'login', {username: ' Lin '}).body.username, 'Lin');
 });
 
 test('operations allow only expected fields and carry the right space and policy revision', () => {

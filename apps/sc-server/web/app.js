@@ -236,6 +236,12 @@ function activeSpace(state) {
   return spaces.find(s => s.id === state.space) || spaces[0];
 }
 
+function requiredText(value) {
+  const text = value?.trim();
+  if (!text) throw new RangeError('Blank input');
+  return text;
+}
+
 // Emit only the fields allowed for each operation. Never serialize the
 // session, the device list or a whole form into a request.
 export function mutation(state, op, fields = {}, target) {
@@ -244,26 +250,23 @@ export function mutation(state, op, fields = {}, target) {
   const put = (path, body) => ({method: 'PUT', path, body});
   const post = (path, body) => ({method: 'POST', path, body});
   const password = fields.password;
-  const username = fields.username?.trim();
   const policy = prior => ({
     enabled: !!fields.enabled, max_items: Number(fields.max_items),
     retention_days: Number(fields.retention_days), trash_days: Number(fields.trash_days),
     protect_starred: !!fields.protect_starred, protect_pinned: !!fields.protect_pinned,
     policy_rev: prior.policy_rev
   });
-  if (op === 'login' && !user) return post('/login', {username, password});
+  if (op === 'login' && !user) return post('/login', {username: requiredText(fields.username), password});
   if (!user) throw new Error('Sign in required');
   if (op === 'logout') return post('/logout');
   if (op === 'password') return put('/password', {current_password: fields.current_password, new_password: password});
   const space = activeSpace(state);
   if (space) {
     const base = '/spaces/' + id(space.id);
-    if (op === 'invite') return post(base + '/invitations', {endpoint: fields.endpoint.trim()});
+    if (op === 'invite') return post(base + '/invitations', {endpoint: requiredText(fields.endpoint)});
     if (op === 'revoke') return post(base + '/devices/' + id(target) + '/revoke');
-    if (space.mode === 'plain') {
-      if (op === 'bridge') return post(base + '/bridge-token');
-      if (op === 'policy') return put(base + '/policy', policy(space.policy));
-    }
+    if (op === 'bridge' && space.mode === 'plain') return post(base + '/bridge-token');
+    if (op === 'policy' && space.policy != null) return put(base + '/policy', policy(space.policy));
   }
   if (user.role !== 'admin') throw new Error('Admin required');
   const accounts = '/admin/accounts';
@@ -273,7 +276,7 @@ export function mutation(state, op, fields = {}, target) {
     if (!Number.isSafeInteger(value) || value < 0) throw new RangeError('Invalid quota');
     return value;
   }
-  if (op === 'create') return post(accounts, {username, password, quota_bytes: quota()});
+  if (op === 'create') return post(accounts, {username: requiredText(fields.username), password, quota_bytes: quota()});
   if (op === 'defaults') return put('/admin/policy', policy(session.admin.policy));
   if (op === 'gc') return post('/admin/gc');
   if (op === 'rebuild') return post('/admin/rebuild-usage');
@@ -366,7 +369,7 @@ function personal(state, t) {
         t('标准','Standard') : t('加密','Encrypted')}</option>`).join('')}</select>` : ''}</div>
     <div class="grid"><div class="stack">
       <section>${meter(t('账号用量','Account storage'), user.used_bytes, user.quota_bytes, t)}</section>
-      ${space?.mode === 'plain' ? retention(space.policy, 'policy', t) : ''}
+      ${space?.policy != null ? retention(space.policy, 'policy', t) : ''}
       <section><h2>${t('修改密码','Change password')}</h2>
         <form data-op="password">${passwordInput(t, true)}${passwordInput(t)}
         <button>${t('更新密码','Update password')}</button></form>
@@ -445,8 +448,16 @@ function errorMessage(error, op, t) {
   if (error.status === 409) return t('数据发生冲突，请刷新后检查。','Conflict. Refresh and check the current values.');
   if (error.status === 429) return t('请求过于频繁，请稍后再试。','Too many requests. Please try again later.');
   if (error.status) return t('请求失败','Request failed') + ' (HTTP ' + error.status + ')';
+  if (error.message === 'Blank input') return t('必填项不能只包含空格。','Required fields cannot be blank.');
   if (error instanceof RangeError) return t('请检查输入范围。','Check the range of the entered values.');
   return t('无法确认操作结果，请检查连接并刷新。','Could not confirm the result. Check your connection and refresh.');
+}
+
+// A fast client clock can put a freshly issued invitation in the past.
+export function revealDelay(result, now = Date.now()) {
+  const ttl = Number(result?.ttl_ms);
+  const delay = Number.isFinite(ttl) && ttl > 0 ? ttl : Number(result?.expires_at_ms) - now;
+  return Number.isFinite(delay) && delay > 0 ? Math.min(2147483647, delay) : null;
 }
 
 function start() {
@@ -479,8 +490,9 @@ function start() {
   }
 
   function reveal(op, result) {
+    clearTimeout(timer);
     const invite = op === 'invite';
-    const value = invite ? result.uri : result.token;
+    const value = invite ? result?.uri : result?.token;
     if (typeof value !== 'string' || !value || (invite && !value.startsWith('syncclip://pair?'))) {
       throw new Error('Invalid issuance response');
     }
@@ -503,7 +515,8 @@ function start() {
       ${expiry ? `<p>${t('过期时间','Expires')} ${esc(until)}</p>` : ''}
       ${button('dismiss', t('关闭','Close'))}`;
     issued.showModal();
-    if (expiry) timer = setTimeout(clearSecret, Math.min(2147483647, Math.max(0, expires - Date.now())));
+    const delay = revealDelay(result);
+    if (delay !== null) timer = setTimeout(clearSecret, delay);
   }
 
   async function reload() {
@@ -518,7 +531,7 @@ function start() {
     draw();
   }
 
-  async function perform(op, fields, target) {
+  async function perform(op, target, form) {
     if (op === 'dismiss') return clearSecret();
     if (busy) return;
     notify();
@@ -539,7 +552,9 @@ function start() {
     let written = false;
     try {
       if (op !== 'refresh') {
+        const fields = form ? Object.fromEntries(new FormData(form)) : {};
         const action = mutation(state, op, fields, target);
+        if (form) for (const input of form.querySelectorAll('input[type=password]')) input.value = '';
         const result = await request(action.path, {...action, csrf: state.session.csrf});
         written = true;
         if (op === 'bridge' || op === 'invite') reveal(op, result);
@@ -570,14 +585,12 @@ function start() {
 
   document.addEventListener('click', event => {
     const el = event.target.closest('button[data-op]');
-    if (el) perform(el.dataset.op, {}, el.dataset.id);
+    if (el) perform(el.dataset.op, el.dataset.id);
   });
   main.addEventListener('submit', event => {
     event.preventDefault();
     const form = event.target;
-    const fields = Object.fromEntries(new FormData(form));
-    for (const input of form.querySelectorAll('input[type=password]')) input.value = '';
-    perform(form.dataset.op, fields, form.dataset.id);
+    perform(form.dataset.op, form.dataset.id, form);
   });
   main.addEventListener('change', event => {
     if (event.target.id === 'space') {

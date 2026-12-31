@@ -8,7 +8,7 @@ const SUFFIX: &str = "<!--EndFragment--></body></html>";
 pub fn encode_cf_html(sanitized_fragment: &str) -> Vec<u8> {
     fn header(start: usize, end: usize, from: usize, to: usize) -> String {
         format!(
-            "Version:1.0\r\nStartHTML:{start:010}\r\nEndHTML:{end:010}\r\n\
+            "Version:0.9\r\nStartHTML:{start:010}\r\nEndHTML:{end:010}\r\n\
              StartFragment:{from:010}\r\nEndFragment:{to:010}\r\n"
         )
     }
@@ -53,19 +53,21 @@ fn offset(value: &str) -> Option<usize> {
 pub fn extract_cf_html_fragment(raw: &[u8]) -> Option<String> {
     let raw = raw.split(|&b| b == 0).next()?;
     let mut pos = 0;
-    match line(raw, &mut pos)? {
-        "Version:0.9" | "Version:1.0" => {}
+    match line(raw, &mut pos)?.strip_prefix("Version:")?.trim_ascii() {
+        "0.9" | "1.0" => {}
         _ => return None,
     }
     let mut start = None;
     let mut end = None;
     let mut from = None;
     let mut to = None;
-    let mut selection_start = None;
-    let mut selection_end = None;
+    // Some producers send placeholder or out-of-fragment selection offsets.
+    // We extract the fragment, so only check these keys for duplicates.
+    let mut selection_start = false;
+    let mut selection_end = false;
     let mut boundary = raw.len();
     while pos < boundary {
-        if start == Some(None) && (Some(pos) == from || raw[pos] == b'<') {
+        if *raw.get(pos)? == b'<' || (start == Some(None) && Some(pos) == from) {
             break;
         }
         let field = line(raw.get(..boundary)?, &mut pos)?;
@@ -91,15 +93,16 @@ pub fn extract_cf_html_fragment(raw: &[u8]) -> Option<String> {
             "EndHTML" if end.is_none() => end = Some(context()?),
             "StartFragment" if from.is_none() => from = Some(offset(value)?),
             "EndFragment" if to.is_none() => to = Some(offset(value)?),
-            "StartSelection" if selection_start.is_none() => selection_start = Some(offset(value)?),
-            "EndSelection" if selection_end.is_none() => selection_end = Some(offset(value)?),
-            "SourceURL" => {}
-            _ => return None,
+            "StartSelection" if !selection_start => selection_start = true,
+            "EndSelection" if !selection_end => selection_end = true,
+            "" | "Version" | "StartHTML" | "EndHTML" | "StartFragment" | "EndFragment"
+            | "StartSelection" | "EndSelection" => return None,
+            _ => {} // SourceURL and producer-specific extension fields.
         }
     }
 
     let (start, end) = match (start?, end?) {
-        (Some(a), Some(b)) if a == pos => (a, b),
+        (Some(a), Some(b)) if pos <= a => (a, b),
         (None, None) => (pos, raw.len()),
         _ => return None,
     };
@@ -108,13 +111,7 @@ pub fn extract_cf_html_fragment(raw: &[u8]) -> Option<String> {
         return None;
     }
     let text = std::str::from_utf8(raw.get(..end)?).ok()?;
-    match (selection_start, selection_end) {
-        (None, None) => {}
-        (Some(a), Some(b)) if from <= a && b <= to => {
-            text.get(a..b)?;
-        }
-        _ => return None,
-    }
+    text.get(start..end)?;
     Some(text.get(from..to)?.to_owned())
 }
 
@@ -135,6 +132,7 @@ mod tests {
             let end = raw.len() - 1;
             assert_eq!(raw[end], 0);
             let header = std::str::from_utf8(&raw[..105]).expect("ASCII header");
+            assert!(header.starts_with("Version:0.9\r\n"));
             let values: Vec<_> = header
                 .lines()
                 .skip(1)
@@ -150,6 +148,49 @@ mod tests {
                 extract_cf_html_fragment(&raw[..end]).as_deref(),
                 Some(fragment)
             );
+        }
+    }
+
+    #[test]
+    fn extensions_and_unused_selection_offsets_do_not_override_fragment() {
+        fn sample(selection: &str) -> Vec<u8> {
+            let mut data = format!(
+                "Version:  1.0 \r\nStartHTML:HHHH\r\nEndHTML:EEEE\r\n\
+                 StartFragment:FFFF\r\nEndFragment:TTTT\r\n\
+                 OriginURL:https://example.org/\r\n{selection}<!doctype html>"
+            );
+            let start = data.len();
+            data.push_str(PREFIX);
+            let from = data.len();
+            data.push_str("中文🦀");
+            let to = data.len();
+            data.push_str(SUFFIX);
+            data.replace("HHHH", &format!("{start:04}"))
+                .replace("EEEE", &format!("{:04}", data.len()))
+                .replace("FFFF", &format!("{from:04}"))
+                .replace("TTTT", &format!("{to:04}"))
+                .into_bytes()
+        }
+        for selection in [
+            "StartSelection:-1\r\nEndSelection:-1\r\n",
+            "StartSelection:0\r\nEndSelection:0\r\n",
+            "StartSelection:1\r\nEndSelection:9999\r\n",
+        ] {
+            assert_eq!(
+                extract_cf_html_fragment(&sample(selection)).as_deref(),
+                Some("中文🦀")
+            );
+        }
+        for key in [
+            "StartHTML",
+            "EndHTML",
+            "StartFragment",
+            "EndFragment",
+            "StartSelection",
+            "EndSelection",
+        ] {
+            let duplicate = format!("StartSelection:0\r\nEndSelection:0\r\n{key}:0\r\n");
+            assert_eq!(extract_cf_html_fragment(&sample(&duplicate)), None);
         }
     }
 

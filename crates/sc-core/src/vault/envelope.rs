@@ -65,17 +65,17 @@ impl KeyEnvelope {
 
     /// Authenticate the v1.0 file (salt || sealed profile) before adopting
     /// its original DB key. Retain the returned ciphertext **without** the
-    /// legacy salt. Neither the device profile nor SQLite needs re-encryption.
+    /// legacy salt. The returned key can immediately unlock the existing DB.
     pub fn migrate_v1<'a>(
         vault: &'a [u8],
         passphrase: &dyn VaultKeyStore,
-    ) -> Result<(Self, &'a [u8])> {
+    ) -> Result<(Self, &'a [u8], LocalVaultKey)> {
         let (salt, profile) = vault.split_at_checked(16).context("truncated v1 vault")?;
         let key = passphrase.unlock(salt.try_into()?)?;
         key.open(V1_PROFILE, profile)?;
         let mut envelope = Self::new(&key)?;
         envelope.add_passphrase(&key, passphrase)?;
-        Ok((envelope, profile))
+        Ok((envelope, profile, key))
     }
 
     pub fn has_os(&self) -> bool {
@@ -112,6 +112,7 @@ impl KeyEnvelope {
 
     /// The caller may delete the returned OS handle after durable commit.
     pub fn remove_os(&mut self, passphrase: &dyn VaultKeyStore) -> Result<Vec<u8>> {
+        ensure!(self.has_os(), "missing OS slot");
         self.unlock_passphrase(passphrase)?;
         self.os.take().context("missing OS slot")
     }
@@ -163,8 +164,9 @@ impl KeyEnvelope {
     }
 
     pub fn remove_passphrase(&mut self, os: &dyn OsKeystore) -> Result<()> {
+        ensure!(self.has_passphrase(), "missing passphrase slot");
         self.unlock_os(os)?;
-        self.passphrase.take().context("missing passphrase slot")?;
+        self.passphrase = None;
         Ok(())
     }
 
@@ -253,6 +255,12 @@ mod tests {
         let retired = e.remove_os(&pass)?;
         assert_eq!(os.load(&retired)?.0, key.0);
         assert!(e.unlock_os(&os).is_err());
+        assert_eq!(
+            e.remove_os(&Password(0))
+                .expect_err("already removed")
+                .to_string(),
+            "missing OS slot"
+        );
         assert!(e.remove_passphrase(&os).is_err());
         let mut e = KeyEnvelope::decode(&e.encode())?;
         assert_eq!(e.unlock_passphrase(&pass)?.0, key.0);
@@ -260,6 +268,12 @@ mod tests {
         e.add_os(&key, &os)?;
         e.remove_passphrase(&os)?;
         assert!(!e.has_passphrase());
+        assert_eq!(
+            e.remove_passphrase(&Os(LocalVaultKey([3; 32])))
+                .expect_err("already removed")
+                .to_string(),
+            "missing passphrase slot"
+        );
         assert_eq!(e.unlock_os(&os)?.0, key.0);
         Ok(())
     }
@@ -328,8 +342,10 @@ mod tests {
         let profile = key.seal(V1_PROFILE, b"device profile")?;
         let mut bytes = [salt.as_slice(), &profile].concat();
         assert!(KeyEnvelope::migrate_v1(&bytes, &Password(2)).is_err());
-        let (e, saved) = KeyEnvelope::migrate_v1(&bytes, &pass)?;
+        let (e, saved, migrated) = KeyEnvelope::migrate_v1(&bytes, &pass)?;
         assert_eq!(saved, profile);
+        assert_eq!(migrated.0, key.0);
+        assert_eq!(*migrated.open(V1_PROFILE, saved)?, b"device profile");
         assert_ne!(e.passphrase.as_ref().expect("migrated").salt, salt);
         assert_eq!(e.unlock_passphrase(&pass)?.0, key.0);
         bytes[16] ^= 1;

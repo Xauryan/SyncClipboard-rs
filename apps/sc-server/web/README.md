@@ -10,6 +10,8 @@
 
 已登录会话的字段如下。容量单位为字节，`null` 配额表示不限。ID 是非空字符串。`mode` 为 `plain` 或 `encrypted`。仅站长收到 `admin`，其 `policy` 使用与空间相同的结构，`accounts` 为带 `disabled` 的用户对象数组。
 
+标准和加密空间均按服务端返回的 `policy` 决定是否展示和提交保留策略。字段缺省或为 `null` 时隐藏编辑表单。iOS 桥接仍仅限标准空间。
+
 ```json
 {
   "csrf": "session-nonce",
@@ -35,10 +37,12 @@
 | `PUT /password` | `current_password, new_password` |
 | `PUT /spaces/{space}/policy`、`PUT /admin/policy` | 完整策略及当前 `policy_rev` |
 | `POST /spaces/{space}/devices/{device}/revoke` | 无请求体 |
-| `POST /spaces/{space}/invitations` | 传 `endpoint`，返回 `uri, expires_at_ms` |
+| `POST /spaces/{space}/invitations` | 传 `endpoint`，返回 `uri, expires_at_ms`，建议同时返回剩余有效期 `ttl_ms` |
 | `POST /spaces/{space}/bridge-token` | 仅标准空间，无请求体，返回 `token, device_id` |
 | `POST /admin/accounts` | `username, password, quota_bytes` |
 | `PATCH /admin/accounts/{id}` | `disabled` 或 `quota_bytes` |
 | `DELETE /admin/accounts/{id}` | 无请求体 |
 | `PUT /admin/accounts/{id}/password` | `new_password` |
 | `POST /admin/gc`、`POST /admin/rebuild-usage` | 无请求体 |
+
+一次性邀请弹窗优先按正数 `ttl_ms` 定时关闭。未提供时，仅当 `expires_at_ms` 晚于客户端当前时间才设置定时器，避免客户端时钟偏快导致弹窗立即消失。实际到期由服务端校验。

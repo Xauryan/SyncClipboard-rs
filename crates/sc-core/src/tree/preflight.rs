@@ -135,10 +135,15 @@ impl Scan<'_> {
         }
     }
 
-    fn check(&self) -> ScanResult {
+    fn check_cancel(&self) -> ScanResult {
         if self.cancel.load(Ordering::Relaxed) {
             return Err(PreflightOutcome::Cancelled);
         }
+        Ok(())
+    }
+
+    fn check(&self) -> ScanResult {
+        self.check_cancel()?;
         if (self.elapsed)() >= self.limits.budget {
             return Err(self.confirm(ConfirmationReason::Time));
         }
@@ -172,7 +177,8 @@ impl Scan<'_> {
         } else {
             native::walk(self, &path)?;
         }
-        self.check()?;
+        // No further I/O is necessary. Keep a completed result at the deadline.
+        self.check_cancel()?;
         Ok(is_directory)
     }
 
@@ -234,7 +240,7 @@ mod native {
             return Node::Skip(SkipReason::CloudPlaceholder);
         }
         match FileType::from_raw_mode(stat.st_mode) {
-            FileType::RegularFile => Node::File(stat.st_size as u64),
+            FileType::RegularFile => Node::File(u64::try_from(stat.st_size).unwrap_or(0)),
             FileType::Directory => Node::Dir,
             FileType::Symlink => Node::Skip(SkipReason::LinkOrReparsePoint),
             _ => Node::Skip(SkipReason::SpecialFile),
@@ -283,8 +289,9 @@ mod native {
 fn windows_skip(attrs: u32) -> Option<SkipReason> {
     const REPARSE_POINT: u32 = 0x400;
     const OFFLINE: u32 = 0x1000;
+    const RECALL_ON_OPEN: u32 = 0x0004_0000;
     const RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
-    if attrs & (OFFLINE | RECALL_ON_DATA_ACCESS) != 0 {
+    if attrs & (OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS) != 0 {
         Some(SkipReason::CloudPlaceholder)
     } else {
         (attrs & REPARSE_POINT != 0).then_some(SkipReason::LinkOrReparsePoint)
@@ -318,8 +325,10 @@ mod native {
 
     fn visit(scan: &mut Scan<'_>, path: &Path, depth: usize) -> ScanResult {
         // Recheck the directory itself before descending, just as Directory::open does.
-        if !matches!(root(path)?, Node::Dir) {
-            return Err(PreflightOutcome::Skipped(SkipReason::LinkOrReparsePoint));
+        match root(path)? {
+            Node::Dir => {}
+            Node::Skip(reason) => return Err(PreflightOutcome::Skipped(reason)),
+            Node::File(_) => return Err(PreflightOutcome::Skipped(SkipReason::SpecialFile)),
         }
         scan.check()?;
         let mut iter = fs::read_dir(path)?;
@@ -487,6 +496,44 @@ mod tests {
     }
 
     #[test]
+    fn completed_leaf_keeps_its_result_at_deadline_unless_cancelled() -> io::Result<()> {
+        use std::cell::Cell;
+        let tmp = tempfile::tempdir()?;
+        let file = tmp.path().join("item");
+        fs::write(&file, b"ok")?;
+        let limits = Limits::default();
+        for cancel_at_end in [false, true] {
+            let cancel = AtomicBool::new(false);
+            let checks = Cell::new(0);
+            let result = scan(&file, tmp.path(), limits, &cancel, &|| {
+                checks.set(checks.get() + 1);
+                // The third check is the last one before accounting for the leaf.
+                if checks.get() == 3 {
+                    cancel.store(cancel_at_end, Ordering::Relaxed);
+                }
+                if checks.get() > 3 {
+                    limits.budget
+                } else {
+                    Duration::ZERO
+                }
+            });
+            if cancel_at_end {
+                assert_eq!(result, Cancelled);
+            } else {
+                assert_eq!(
+                    result,
+                    Ready {
+                        files: 1,
+                        total_bytes: 2,
+                        is_directory: false
+                    }
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn cancellation_and_deadline_are_checked_while_streaming() -> io::Result<()> {
         use std::cell::Cell;
         let tmp = tempfile::tempdir()?;
@@ -561,7 +608,7 @@ mod tests {
 
     #[test]
     fn cloud_attributes_take_priority_over_reparse_points() {
-        for attrs in [0x1000, 0x0040_0000, 0x0040_0400] {
+        for attrs in [0x1000, 0x0004_0000, 0x0004_0400, 0x0040_0000, 0x0040_0400] {
             assert_eq!(windows_skip(attrs), Some(SkipReason::CloudPlaceholder));
         }
         assert_eq!(windows_skip(0x400), Some(SkipReason::LinkOrReparsePoint));
