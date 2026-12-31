@@ -9,6 +9,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
 
+// A busy panel returns no job. A cancelled scope can skip the IO block
+// altogether. In both cases the caller still owns the input buffers.
+internal fun Job?.wipeOnCompletion(vararg inputs: ByteArray) {
+    fun wipe() = inputs.forEach { it.fill(0) }
+    if (this == null) wipe() else invokeOnCompletion { wipe() }
+}
+
 @Composable internal fun VaultSettings(panel: Panel, lock: () -> Unit) {
     val info = panel.vault
     val hasPass = info.optBoolean("has_passphrase_slot")
@@ -39,8 +46,8 @@ import kotlinx.coroutines.*
             OutlinedButton(enabled = hasPass && !panel.busy, onClick = {
                 val pass = current.take()
                 panel.run("硬件设置失败，请检查当前口令和硬件密钥。", {
-                    try { DeviceKey.setEnabled(!hardware, pass) } finally { pass.fill(0) }
-                }) { note = "已更新硬件解锁设置" }
+                    DeviceKey.setEnabled(!hardware, pass)
+                }) { note = "已更新硬件解锁设置" }.wipeOnCompletion(pass)
             }) { Text(if (hardware) "关闭硬件自动解锁" else "启用硬件自动解锁") }
         }
         SecretField(next, "新口令")
@@ -56,8 +63,8 @@ import kotlinx.coroutines.*
             } else {
                 val old = current.take()
                 panel.run("更新失败，请检查当前口令。", {
-                    try { Native.changePassphrase(old, a) } finally { old.fill(0); a.fill(0) }
-                }) { note = "已更新本机口令" }
+                    Native.changePassphrase(old, a)
+                }) { note = "已更新本机口令" }.wipeOnCompletion(old, a)
             }
         }) { Text(if (hasPass) "修改口令" else "添加备用口令") }
         if (note.isNotEmpty()) Text(note)
@@ -74,8 +81,17 @@ import kotlinx.coroutines.*
             Button(enabled = !panel.busy, onClick = {
                 val code = recovery.take()
                 panel.run("恢复失败，请核对恢复码、网络和是否有缺失的密钥。", {
-                    try { Native.recoverVault(code) } finally { code.fill(0) }
-                }) { note = "已恢复缺失的内容密钥" }
+                    Native.recoverVault(code)
+                }) {
+                    // Observe restarts WindowShown and the query on the new actor.
+                    val before = panel.mirror
+                    panel.mirror = Mirror().apply {
+                        query = before.query
+                        category = before.category
+                        grid = before.grid
+                    }
+                    note = "已恢复缺失的内容密钥"
+                }.wipeOnCompletion(code)
             }) { Text("恢复内容密钥") }
         }
         Spacer(Modifier.height(16.dp))
@@ -88,10 +104,17 @@ import kotlinx.coroutines.*
     if (showCode) {
         var code by remember { mutableStateOf<ByteArray?>(null) }
         LaunchedEffect(Unit) {
+            var loaded: ByteArray? = null
             try {
-                withContext(Dispatchers.IO) { code = Native.recoveryCode() }
-                if (code == null) { panel.error = "无法读取内容恢复码"; showCode = false }
-            } finally { if (!isActive) code?.fill(0) }
+                withContext(Dispatchers.IO) { loaded = Native.recoveryCode() }
+                if (loaded == null) {
+                    panel.error = "无法读取内容恢复码"
+                    showCode = false
+                } else {
+                    code = loaded
+                    awaitCancellation()
+                }
+            } finally { loaded?.fill(0) }
         }
         code?.let { RecoveryDisplay(it) { showCode = false } }
     }

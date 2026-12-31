@@ -21,7 +21,7 @@ import org.json.JSONObject
 internal class UiActions(private val dispatch: (String) -> Unit) {
     @OptIn(ExperimentalCoroutinesApi::class)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
-    fun enqueue(operation: () -> Unit) = scope.launch { operation() }
+    fun enqueue(operation: suspend () -> Unit) = scope.launch { operation() }
     fun post(json: String) = enqueue { dispatch(json) }
 }
 internal val actions = UiActions { Native.uiSendAction(it) }
@@ -50,10 +50,10 @@ internal class Panel(private val scope: CoroutineScope) {
     val admin get() = vault.optBoolean("admin")
     val paused get() = state.optLong("pause_until_ms") > System.currentTimeMillis()
 
-    fun <T : Any> run(failure: String, work: () -> T?, done: (T) -> Unit = {}) {
-        if (busy) return
+    fun <T : Any> run(failure: String, work: () -> T?, done: (T) -> Unit = {}): Job? {
+        if (busy) return null
         busy = true
-        scope.launch {
+        return scope.launch {
             try {
                 val result = withContext(Dispatchers.IO) { work() }
                 if (result == null || result == false) error = failure else done(result)
@@ -110,6 +110,7 @@ class MainActivity : ComponentActivity() {
         stopService(Intent(this, SyncForegroundService::class.java))
         actions.enqueue {
             val locked = Engine.lock()
+            val purged = ExportProvider.purgeAll(applicationContext)
             if (locked) lease = null
             val state = Native.status()?.let(::JSONObject)
             runOnUiThread {
@@ -117,6 +118,7 @@ class MainActivity : ComponentActivity() {
                 ready = true
                 if (!locked) panel.error = "无法锁定空间，请重试。"
                 else {
+                    if (!purged) panel.error = "已锁定空间，但部分临时分享文件或授权未能清理。"
                     paired = false
                     panel.mirror = Mirror()
                     panel.caps = null

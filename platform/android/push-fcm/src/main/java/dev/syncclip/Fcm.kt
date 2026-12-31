@@ -22,6 +22,31 @@ internal data class Project(val server: String, val options: PushOptions)
 internal fun syncSignal(data: Map<String, String>) =
     data.size == 2 && data["v"] == "1" && data["type"] == "sync"
 
+// Deleting either remote credential can fail independently (revoked key,
+// deleted project or offline Google services). Local retirement must finish.
+internal inline fun retireProject(
+    deleteToken: () -> Unit,
+    deleteInstallation: () -> Unit,
+    deleteApp: () -> Unit,
+    clearPreferences: () -> Unit
+) {
+    try {
+        runCatching(deleteToken)
+        runCatching(deleteInstallation)
+    } finally {
+        runCatching(deleteApp)
+        clearPreferences()
+    }
+}
+
+internal inline fun reconcileProject(
+    saved: Project?, next: Project?, retiring: Boolean, available: Boolean,
+    retire: (Project) -> Unit, activate: (Project) -> Boolean
+): Boolean {
+    if (saved != null && (saved != next || retiring)) retire(saved)
+    return available && next != null && activate(next)
+}
+
 private const val REGULAR = "仅前台或常规连接同步"
 private fun <T> Task<T>.await(): T = Tasks.await(this, 8, TimeUnit.SECONDS)
 
@@ -63,8 +88,9 @@ object Fcm {
             .setApiKey(options.apiKey)
             .setGcmSenderId(options.gcmSenderId).build()
         val app = FirebaseApp.getApps(context).firstOrNull { it.name == FirebaseApp.DEFAULT_APP_NAME }
-        if (app == null) FirebaseApp.initializeApp(context, config)
-        else check(app.options == config)
+        if (app?.options == config) return
+        app?.delete()
+        FirebaseApp.initializeApp(context, config)
     }
 
     // Called in Application.onCreate, before a service can receive a token.
@@ -72,20 +98,22 @@ object Fcm {
     fun restore(context: Context) {
         val prefs = preferences(context)
         val project = prefs.project() ?: return
-        if (supported(context)) {
+        if (!prefs.getBoolean("retiring", false) && supported(context)) {
             initialize(context, project)
-            if (!prefs.getBoolean("retiring", false)) current = project
+            current = project
         }
     }
 
-    private fun retire(context: Context, old: Project, prefs: SharedPreferences) {
+    private fun retire(context: Context, old: Project, prefs: SharedPreferences, available: Boolean) {
         current = null
-        check(prefs.edit().putBoolean("retiring", true).commit())
-        initialize(context, old)
-        FirebaseMessaging.getInstance().deleteToken().await()
-        FirebaseInstallations.getInstance().delete().await()
-        FirebaseApp.getInstance().delete()
-        prefs.replace(null)
+        prefs.edit().putBoolean("retiring", true).commit()
+        val ready = available && runCatching { initialize(context, old) }.isSuccess
+        retireProject(
+            deleteToken = { if (ready) FirebaseMessaging.getInstance().deleteToken().await() },
+            deleteInstallation = { if (ready) FirebaseInstallations.getInstance().delete().await() },
+            deleteApp = { FirebaseApp.getInstance().delete() },
+            clearPreferences = { prefs.replace(null) }
+        )
     }
 
     fun configure(context: Context, server: String, options: PushOptions?, report: (String) -> Unit) {
@@ -95,22 +123,26 @@ object Fcm {
                 val old = prefs.project()
                 val next = options?.takeIf { it.complete() }?.let { Project(server, it) }
                 if (old == null && next == null) return@runCatching REGULAR
-                if (!supported(context)) {
-                    current = null
-                    if (old != next && old != null) prefs.edit().putBoolean("retiring", true).commit()
-                    return@runCatching REGULAR
-                }
-                if (old != null && (old != next || prefs.getBoolean("retiring", false))) {
-                    if (old.server == server) withEngine(context, server) { Native.unregisterPushToken() }
-                    retire(context, old, prefs)
-                }
-                if (next == null) return@runCatching REGULAR
-                if (current != next) {
-                    prefs.replace(next)
-                    initialize(context, next)
-                    current = next
-                }
-                if (register(context, next, null)) "已启用无正文推送唤醒" else REGULAR
+                val available = runCatching { supported(context) }.getOrDefault(false)
+                if (!available) current = null
+                val registered = reconcileProject(
+                    old, next, prefs.getBoolean("retiring", false), available,
+                    retire = { previous ->
+                        if (previous.server == server) runCatching {
+                            withEngine(context, server) { Native.unregisterPushToken() }
+                        }
+                        retire(context, previous, prefs, available)
+                    },
+                    activate = { project ->
+                        if (current != project) {
+                            prefs.replace(project)
+                            initialize(context, project)
+                            current = project
+                        }
+                        register(context, project, null)
+                    }
+                )
+                if (registered) "已启用无正文推送唤醒" else REGULAR
             }.getOrElse { REGULAR }
             report(status)
         }

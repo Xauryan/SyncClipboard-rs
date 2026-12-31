@@ -23,4 +23,46 @@ class FcmTest {
         assertNotEquals(project, Project("other", options))
         assertNotEquals(project, Project("server", options.copy(applicationId = "other")))
     }
+
+    @Test fun failedRemoteDeletionDoesNotBlockSwitchOrUnsubscribe() {
+        val old = Project("old", PushOptions("project", "app", "key", "sender"))
+        val replacement = old.copy(options = old.options.copy(projectId = "replacement"))
+        for (next in listOf(null, old.copy(server = "new"), replacement)) {
+            for (failure in listOf("token", "installation", "both")) {
+                val events = mutableListOf<String>()
+                var saved: Project? = old
+                val registered = reconcileProject(saved, next, retiring = false, available = true,
+                    retire = { previous ->
+                        assertEquals(old, previous)
+                        retireProject(
+                            deleteToken = {
+                                events.add("token")
+                                if (failure != "installation") throw java.io.IOException("offline")
+                            },
+                            deleteInstallation = {
+                                events.add("installation")
+                                if (failure != "token") error("revoked")
+                            },
+                            deleteApp = { events.add("app") },
+                            clearPreferences = { events.add("clear"); saved = null }
+                        )
+                    },
+                    activate = { project ->
+                        assertNull(saved)
+                        saved = project
+                        events.add("activate")
+                    })
+                val retired = listOf("token", "installation", "app", "clear")
+                assertEquals(if (next == null) retired else retired + "activate", events)
+                assertEquals(next != null, registered)
+                assertEquals(next, saved)
+            }
+        }
+    }
+
+    @Test fun staleDefaultAppDoesNotKeepPreferencesWhenDeletionThrows() {
+        var cleared = false
+        retireProject({}, {}, { error("missing default app") }, { cleared = true })
+        assertTrue(cleared)
+    }
 }

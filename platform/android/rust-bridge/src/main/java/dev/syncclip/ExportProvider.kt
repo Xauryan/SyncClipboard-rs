@@ -31,12 +31,18 @@ class ExportProvider : FileProvider() {
         if (mode != "r" || expires <= System.currentTimeMillis()) throw FileNotFoundException()
         val image = images[uri] ?: return super.openFile(uri, "r") ?: throw FileNotFoundException()
         return openPipeHelper(uri, image.getString("mime"), null, image.getString("item")) { fd, _, _, _, id ->
-            // The provider owns the descriptor. The consumer may close its
-            // pipe early, and locking the vault prevents any further reads.
-            val bytes = Native.imageBytes(id ?: return@openPipeHelper) ?: return@openPipeHelper
-            try { ParcelFileDescriptor.AutoCloseOutputStream(fd).use { it.write(bytes) } }
-            catch (_: java.io.IOException) { /* reader disconnected */ }
-            finally { bytes.fill(0) }
+            // A tile can release the last lease before the recipient opens
+            // the URI. A manual lock also blocks a new cold acquisition.
+            val app = context?.applicationContext ?: return@openPipeHelper
+            if (id == null || images[uri] !== image) return@openPipeHelper
+            val bytes = Engine.acquire(app)?.use { Native.imageBytes(id) } ?: return@openPipeHelper
+            try {
+                if (images[uri] === image && expires > System.currentTimeMillis()) {
+                    ParcelFileDescriptor.AutoCloseOutputStream(fd).use { it.write(bytes) }
+                }
+            } catch (_: java.io.IOException) {
+                // The receiving application closed its end of the pipe.
+            } finally { bytes.fill(0) }
         }
     }
 
@@ -45,6 +51,31 @@ class ExportProvider : FileProvider() {
     companion object {
         private const val TTL = 300_000L
         private val images = ConcurrentHashMap<Uri, JSONObject>()
+        // Cache eviction can remove a file while its read grant is still live.
+        private val activeGrants = mutableSetOf<Uri>()
+        @Volatile private var generation = 0L
+
+        @Synchronized fun purgeAll(context: Context): Boolean {
+            val app = context.applicationContext
+            generation++
+            val grants = activeGrants.toMutableSet()
+            activeGrants.clear()
+            images.clear()
+            // Files may outlive the process that originally granted access.
+            val dir = File(app.cacheDir, "exports")
+            val files = dir.listFiles()
+            var clean = files != null || !dir.exists()
+            files?.forEach { file ->
+                runCatching { grants.add(getUriForFile(app, "${app.packageName}.exports", file)) }
+                    .onFailure { clean = false }
+                if (!file.delete() && file.exists()) clean = false
+            }
+            grants.forEach { uri ->
+                runCatching { app.revokeUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+                    .onFailure { clean = false }
+            }
+            return clean
+        }
 
         fun cleanup(context: Context) {
             val now = System.currentTimeMillis()
@@ -58,16 +89,29 @@ class ExportProvider : FileProvider() {
             val app = context.applicationContext
             val dir = File(app.cacheDir, "exports").apply { mkdirs() }
             cleanup(app)
+            val started = generation
             val image = Native.imageShare(item)?.let(::JSONObject)
             val extension = image?.getString("mime")?.substringAfter('/') ?: "bin"
             val file = File(dir, "${System.currentTimeMillis() + TTL}-${UUID.randomUUID()}.$extension")
             if (image == null && !Native.exportBlobToPath(item, file.absolutePath)) return null
             val uri = getUriForFile(app, "${app.packageName}.exports", file)
-            if (image != null) images[uri] = image
+            // Never publish an export that raced a lock, even if the user
+            // has already unlocked the vault again. Keep network I/O outside.
+            synchronized(this) {
+                if (started != generation) {
+                    file.delete()
+                    return null
+                }
+                activeGrants.add(uri)
+                if (image != null) images[uri] = image
+            }
             android.os.Handler(app.mainLooper).postDelayed({
-                images.remove(uri)
-                app.revokeUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                file.delete()
+                synchronized(this) {
+                    if (!activeGrants.remove(uri)) return@postDelayed
+                    images.remove(uri)
+                }
+                try { app.revokeUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+                finally { file.delete() }
             }, TTL)
             return uri
         }

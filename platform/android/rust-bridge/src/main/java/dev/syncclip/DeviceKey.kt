@@ -3,7 +3,11 @@ package dev.syncclip
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyInfo
 import android.security.keystore.KeyProperties
+import java.security.GeneralSecurityException
+import java.security.InvalidKeyException
 import java.security.KeyStore
+import java.security.KeyStoreException
+import java.security.UnrecoverableKeyException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -21,8 +25,8 @@ object DeviceKey {
     private fun store() = KeyStore.getInstance(STORE).apply { load(null) }
 
     @Suppress("DEPRECATION")
-    private fun key(create: Boolean): SecretKey {
-        val key = store().getKey(ALIAS, null) as? SecretKey ?: run {
+    private fun key(store: KeyStore, create: Boolean): SecretKey {
+        val key = store.getKey(ALIAS, null) as? SecretKey ?: run {
             check(create)
             KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, STORE).apply {
                 init(KeyGenParameterSpec.Builder(ALIAS,
@@ -38,14 +42,39 @@ object DeviceKey {
         return key
     }
 
-    fun available() = runCatching { key(true) }.isSuccess
+    private fun GeneralSecurityException.staleKey() =
+        this is KeyStoreException || this is InvalidKeyException || this is UnrecoverableKeyException
+
+    fun available() = runCatching {
+        val store = store()
+        try {
+            key(store, true)
+            true
+        } catch (e: GeneralSecurityException) {
+            // Offer a retry without deleting an alias during a capability probe.
+            e.staleKey() && store.containsAlias(ALIAS)
+        }
+    }.getOrDefault(false)
+
+    // Only KeyEnvelope.add_os calls wrap, after verifying no live OS slot
+    // depends on this alias. Never regenerate during unlock.
+    internal fun wrapWithRetry(existing: Boolean, retire: () -> Unit, encrypt: () -> ByteArray): ByteArray {
+        return try { encrypt() } catch (e: GeneralSecurityException) {
+            if (!existing || !e.staleKey()) throw e
+            retire()
+            encrypt()
+        }
+    }
 
     internal fun wrap(input: ByteArray): ByteArray? = try {
         require(input.size == 32)
-        val cipher = Cipher.getInstance(CIPHER)
-        cipher.init(Cipher.ENCRYPT_MODE, key(true))
-        require(cipher.iv.size == IV)
-        cipher.iv + cipher.doFinal(input)
+        val store = store()
+        wrapWithRetry(store.containsAlias(ALIAS), { store.deleteEntry(ALIAS) }) {
+            val cipher = Cipher.getInstance(CIPHER)
+            cipher.init(Cipher.ENCRYPT_MODE, key(store, true))
+            require(cipher.iv.size == IV)
+            cipher.iv + cipher.doFinal(input)
+        }
     } catch (_: Exception) {
         null
     } finally {
@@ -55,7 +84,7 @@ object DeviceKey {
     internal fun unwrap(blob: ByteArray): ByteArray? = try {
         require(blob.size == IV + 32 + 16)
         val cipher = Cipher.getInstance(CIPHER)
-        cipher.init(Cipher.DECRYPT_MODE, key(false), GCMParameterSpec(128, blob, 0, IV))
+        cipher.init(Cipher.DECRYPT_MODE, key(store(), false), GCMParameterSpec(128, blob, 0, IV))
         cipher.doFinal(blob, IV, blob.size - IV)
     } catch (_: Exception) {
         null

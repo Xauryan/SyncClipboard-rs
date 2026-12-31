@@ -106,10 +106,16 @@ internal typealias OpenProfile = (Context) -> EngineLifecycle.Lease?
                 if (discovering) {
                     var found by remember { mutableStateOf(emptyList<String>()) }
                     DisposableEffect(context) {
-                        val nsd = Discovery(context.getSystemService(NsdManager::class.java),
-                            { found = it }, { discovering = false; panel.error = "当前网络无法发现服务" })
-                        nsd.start()
-                        onDispose { nsd.close() }
+                        val manager: NsdManager? = context.getSystemService(NsdManager::class.java)
+                        val nsd = manager?.let {
+                            Discovery(it, { hosts -> found = hosts },
+                                { discovering = false; panel.error = "当前网络无法发现服务" })
+                        }
+                        if (nsd == null) {
+                            discovering = false
+                            panel.error = "系统不支持局域网发现，请扫码或粘贴邀请。"
+                        } else nsd.start()
+                        onDispose { nsd?.close() }
                     }
                     if (found.isEmpty()) Text("正在查找匿名服务…")
                     found.forEach { host ->

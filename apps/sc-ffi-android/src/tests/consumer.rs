@@ -64,6 +64,13 @@ fn encrypted_pair_slots_media_approval_rotation_and_recovery() -> Result<()> {
     assert_eq!(&**image_bytes(&hex::encode(id.0))?, image);
     let share: Value = serde_json::from_str(&media::image_share("")?)?;
     assert_eq!(share["mime"], "image/gif");
+    // A quick-entry download publishes the URI and releases its final lease.
+    // The provider can reacquire with hardware unlock while the URI is valid.
+    let shared_id = share["item"].as_str().context("pinned image id")?;
+    stop()?;
+    assert!(image_bytes(shared_id).is_err());
+    start_with(Some(&os))?;
+    assert_eq!(&**image_bytes(shared_id)?, image);
     let reject = tmp.path().join("plain.gif");
     assert!(export_blob_to_path(String::new(), reject.display().to_string()).is_err());
     assert!(!reject.exists());
@@ -80,6 +87,7 @@ fn encrypted_pair_slots_media_approval_rotation_and_recovery() -> Result<()> {
     assert!(!owner.join("device").exists() && !owner.join("client.db").exists());
     vault::lock()?;
     assert!(start_with(Some(&os)).is_err());
+    assert!(image_bytes(shared_id).is_err());
     assert!(sync::once(1000, Some(&os)).is_err());
     assert!(vault::unlock(b"first", &os).is_err());
     vault::unlock(b"second", &Hardware(5))?;
@@ -106,7 +114,21 @@ fn encrypted_pair_slots_media_approval_rotation_and_recovery() -> Result<()> {
             .vault_edit(vault::Edit::Recover(b"invalid"))
             .is_err()
     );
-    active()?.vault_edit(vault::Edit::Recover(recovery.as_bytes()))?;
+    assert_eq!(active()?.client.key_epoch(), Some(0));
+    ui_send_action(r#""WindowShown""#.into())?;
+    request(json!({"Pause":i64::MAX}))?;
+    let pending = active()?;
+    pending.vault_edit(vault::Edit::Recover(recovery.as_bytes()))?;
+    // A pending member has no historical grant. A reconnect alone cannot
+    // reload the epochs installed with the recovery seed.
+    assert_eq!(active()?.client.key_epoch(), Some(1));
+    assert_eq!(active()?.summary()?.key_epoch, 1);
+    assert_eq!(active()?.pause_until(), i64::MAX);
+    assert!(*pending.stopped.borrow());
+    drop(pending);
+    ui_send_action(r#""WindowShown""#.into())?;
+    assert!(!ui_poll_patch(2000)?.is_empty());
+    request(json!("Resume"))?;
     active()?.change_pass(&[], b"member")?;
     stop()?;
     admin()?;
@@ -155,6 +177,79 @@ fn encrypted_pair_slots_media_approval_rotation_and_recovery() -> Result<()> {
     start_with(Some(&os))?;
     request(json!({"RevokeDevice":member_id}))?;
     wait(|| active().is_ok_and(|e| e.client.key_epoch() == Some(3)))?;
+    stop()?;
+    rt.block_on(server.shutdown())
+}
+
+#[test]
+fn recovered_actor_keeps_foreground_reader_until_manual_lock() -> Result<()> {
+    use sc_core::vault::{DeviceKeys, VaultKeyStore};
+    struct OwnerKey;
+    impl VaultKeyStore for OwnerKey {
+        fn unlock(&self, _: &[u8; 16]) -> Result<LocalVaultKey> {
+            Ok(LocalVaultKey::from_bytes(Zeroizing::new([11; 32])))
+        }
+    }
+
+    let _serial = ENGINE_TEST.lock().expect("engine");
+    let tmp = tempfile::tempdir()?;
+    let rt = runtime()?;
+    let server = rt.block_on(sc_server::run_encrypted(
+        tmp.path().join("server"),
+        "127.0.0.1:0".parse()?,
+    ))?;
+    let ep = server.address.to_string();
+    let owner = tmp.path().join("owner");
+    let mut signer = rt.block_on(sc_client::EncryptedSession::register(
+        &owner,
+        &rt.block_on(server.pairing_uri(&ep))?,
+        DeviceKeys::owner()?,
+        &OwnerKey,
+    ))?;
+    rt.block_on(signer.rotate(None))?;
+    let code = signer.vault.device.recovery_code()?;
+    let admin = hex::encode(signer.vault.device.admin_key());
+    init(
+        tmp.path().join("member").display().to_string(),
+        String::new(),
+    )?;
+    let os = Hardware(9);
+    vault::pair(
+        &rt.block_on(server.pairing_uri(&ep))?,
+        false,
+        &admin,
+        &[],
+        Some(&os),
+    )?;
+    command(Command::Network(false))?;
+    let old = active()?;
+    let id = old.client.transport.credentials.device;
+    old.vault_edit(vault::Edit::Recover(code.as_bytes()))?;
+    assert_eq!(active()?.client.key_epoch(), Some(1));
+    assert!(sync::once(500, None).is_err(), "network gate was lost");
+
+    rt.block_on(signer.admit(id))?;
+    let desktop = {
+        let _guard = rt.enter();
+        Client::start_encrypted(&owner, signer, Default::default())?
+    };
+    command(Command::Network(true))?;
+    wait(|| {
+        desktop.status.borrow().online && active().is_ok_and(|e| e.client.status.borrow().online)
+    })?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || tx.send(wait_text_on(old)));
+    rt.block_on(desktop.request(Command::Push("after recovery".into())))?;
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5))??, "after recovery");
+    reader.join().expect("reader").expect("send");
+
+    let unlocked = active()?;
+    vault::lock()?;
+    vault::unlock(&[], &os)?;
+    assert!(
+        wait_text_on(unlocked).is_err(),
+        "reader crossed manual lock"
+    );
     stop()?;
     rt.block_on(server.shutdown())
 }

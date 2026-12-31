@@ -57,7 +57,9 @@ pub extern "system" fn Java_dev_syncclip_Native_waitText(
 
 fn secret(env: &JNIEnv<'_>, bytes: JByteArray<'_>) -> Result<Zeroizing<Vec<u8>>> {
     let result = Zeroizing::new(env.convert_byte_array(&bytes)?);
-    env.set_byte_array_region(bytes, 0, &vec![0; result.len()])?;
+    if !result.is_empty() {
+        env.set_byte_array_region(bytes, 0, &vec![0; result.len()])?;
+    }
     Ok(result)
 }
 
@@ -67,17 +69,25 @@ struct AndroidStore<'a, 'local>(RefCell<&'a mut JNIEnv<'local>>);
 impl AndroidStore<'_, '_> {
     fn invoke(&self, name: &str, input: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         let mut env = self.0.borrow_mut();
-        let arg = env.byte_array_from_slice(input)?;
-        let value = env
-            .call_static_method(
-                "dev/syncclip/Native",
-                name,
-                "([B)[B",
-                &[JValue::Object(&arg)],
-            )?
-            .l()?;
-        ensure!(!value.is_null(), "hardware unavailable");
-        secret(&env, value.into())
+        let result = (|| {
+            let arg = env.byte_array_from_slice(input)?;
+            let value = env
+                .call_static_method(
+                    "dev/syncclip/Native",
+                    name,
+                    "([B)[B",
+                    &[JValue::Object(&arg)],
+                )?
+                .l()?;
+            ensure!(!value.is_null(), "hardware unavailable");
+            secret(&env, value.into())
+        })();
+        if result.is_err() {
+            // Keystore failure is returned as a failed slot. A pending Java
+            // exception would bypass the caller's passphrase fallback.
+            let _ = env.exception_clear();
+        }
+        result
     }
 }
 impl OsKeystore for AndroidStore<'_, '_> {

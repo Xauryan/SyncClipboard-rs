@@ -57,6 +57,9 @@ internal class Scanner(
     private var last = 0L
     @Volatile private var closed = false
     private var delivered = false
+    // Only the worker touches opening. Keep its looper alive until Camera2
+    // returns the device (or a terminal error), even after view disposal.
+    private var opening = false
 
     init { surfaceTextureListener = this }
 
@@ -112,9 +115,15 @@ internal class Scanner(
                 val surface = Surface(texture)
                 preview = surface
                 val targets = listOf(surface, imageReader.surface)
+                opening = true
                 manager.openCamera(id, object : CameraDevice.StateCallback() {
                     override fun onOpened(camera: CameraDevice) {
-                        if (closed) { camera.close(); return }
+                        opening = false
+                        if (closed) {
+                            camera.close()
+                            releaseOnWorker()
+                            return
+                        }
                         device = camera
                         runCatching {
                             camera.createCaptureSession(targets, object : CameraCaptureSession.StateCallback() {
@@ -131,23 +140,37 @@ internal class Scanner(
                             }, worker)
                         }.onFailure { finish(null) }
                     }
-                    override fun onDisconnected(camera: CameraDevice) { camera.close(); finish(null) }
+                    override fun onDisconnected(camera: CameraDevice) {
+                        opening = false
+                        camera.close()
+                        device = null
+                        if (closed) releaseOnWorker() else finish(null)
+                    }
                     override fun onError(camera: CameraDevice, error: Int) = onDisconnected(camera)
                 }, worker)
-            }.onFailure { finish(null) }
+            }.onFailure {
+                opening = false
+                finish(null)
+            }
         }
+    }
+
+    private fun releaseOnWorker() {
+        session?.close()
+        session = null
+        device?.close()
+        device = null
+        reader?.close()
+        reader = null
+        preview?.release()
+        preview = null
+        if (!opening) thread.quitSafely()
     }
 
     fun close() {
         if (closed) return
         closed = true
-        worker.post {
-            session?.close()
-            device?.close()
-            reader?.close()
-            preview?.release()
-            thread.quitSafely()
-        }
+        worker.post { releaseOnWorker() }
     }
     override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean { close(); return true }
     override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) = Unit

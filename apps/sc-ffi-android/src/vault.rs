@@ -151,7 +151,7 @@ pub(super) fn lock() -> Result<()> {
 impl Running {
     pub fn vault(&self) -> Result<&Unlocked> {
         self.unlocked
-            .as_ref()
+            .as_deref()
             .context("unlock an encrypted space first")
     }
 
@@ -225,10 +225,12 @@ impl Running {
             }
             Ok::<_, anyhow::Error>(())
         })?;
-        // Re-handshake after an epoch change. The live actor loads the newly
-        // authenticated transitions, including those recovered while pending.
         if self.client.key_epoch() != Some(session.vault.epoch()) {
-            self.reconnect()?;
+            if matches!(action, Edit::Recover(_)) {
+                self.reload_recovered_vault()?;
+            } else {
+                self.reconnect()?;
+            }
         }
         Ok(())
     }

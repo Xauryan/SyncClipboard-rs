@@ -83,7 +83,9 @@ internal class Mirror {
     fun send(name: String, payload: Any) {
         val json = JSONObject().put(name, payload).toString()
         actions.enqueue {
-            if (!Native.uiSendAction(json)) message = "历史会话已关闭或繁忙，请重新打开。"
+            if (!Native.uiSendAction(json)) withContext(Dispatchers.Main.immediate) {
+                message = "历史会话已关闭或繁忙，请重新打开。"
+            }
         }
     }
     fun search() = send("SetQuery", JSONObject().put("query_id", ++sequence).put("text", query))

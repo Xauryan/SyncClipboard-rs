@@ -9,6 +9,7 @@ fn now() -> i64 {
         .as_millis() as i64
 }
 
+#[derive(Clone)]
 pub(super) struct Gate {
     network: bool,
     screen: bool,
@@ -43,6 +44,7 @@ impl Running {
     pub fn pause(&self, until: i64) -> Result<()> {
         ensure!(until == 0 || until > now(), "pause has already expired");
         let mut gate = self.gate.blocking_lock();
+        ensure!(!*self.stopped.borrow(), "engine stopped");
         atomic_write(&self.home, "pause", until.to_string().as_bytes())?;
         gate.until = until;
         self.schedule_resume(until);
@@ -71,6 +73,46 @@ impl Running {
         });
     }
 
+    // Recovery installed epochs using the recovery seed. The old actor
+    // cannot fetch missing device grants, so replace it with an offline
+    // client opened from the sealed epochs, then restore its connection gates.
+    pub fn reload_recovered_vault(&self) -> Result<()> {
+        let runtime = runtime()?;
+        let client = {
+            let _guard = runtime.enter();
+            let session = self.vault()?.session(&self.home)?;
+            Client::start_vault(&self.home, session, Default::default(), false)?
+        };
+        let mut gate = self.gate.blocking_lock();
+        if !gate.screen {
+            runtime.block_on(client.request(Command::Screen(false)))?;
+        }
+        self.runtime
+            .block_on(self.client.request(Command::Network(false)))?;
+        let mut state = ENGINE.lock().expect("engine");
+        ensure!(
+            state
+                .running
+                .as_deref()
+                .is_some_and(|current| std::ptr::eq(current, self)),
+            "engine stopped during recovery"
+        );
+        if gate.network && !gate.paused() {
+            runtime.block_on(client.request(Command::Network(true)))?;
+        }
+        state.running = Some(Arc::new(Self::from_client(
+            self.home.clone(),
+            self.unlocked.clone(),
+            client,
+            gate.clone(),
+            runtime,
+        )));
+        // Cancel any timed resume still held by an in-flight old lease.
+        gate.until = 0;
+        self.retire();
+        Ok(())
+    }
+
     pub fn reconnect(&self) -> Result<()> {
         let gate = self.gate.blocking_lock();
         self.runtime.block_on(async {
@@ -84,6 +126,7 @@ impl Running {
 
     pub fn run(&self, mut command: Command) -> Result<String> {
         let mut gate = self.gate.blocking_lock();
+        ensure!(!*self.stopped.borrow(), "engine stopped");
         match &mut command {
             Command::Network(on) => {
                 gate.network = *on;

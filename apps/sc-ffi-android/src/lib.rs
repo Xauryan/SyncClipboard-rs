@@ -38,7 +38,7 @@ static ENGINE: Mutex<Engine> = Mutex::new(Engine {
 
 struct Running {
     client: Client,
-    unlocked: Option<vault::Unlocked>,
+    unlocked: Option<Arc<vault::Unlocked>>,
     gate: Arc<tokio::sync::Mutex<sync::Gate>>,
     home: PathBuf,
     ui: Mutex<Option<Arc<Session>>>,
@@ -130,6 +130,22 @@ impl Running {
                 )?
             }
         };
+        Ok(Self::from_client(
+            home,
+            unlocked.map(Arc::new),
+            client,
+            gate,
+            runtime,
+        ))
+    }
+
+    fn from_client(
+        home: PathBuf,
+        unlocked: Option<Arc<vault::Unlocked>>,
+        client: Client,
+        gate: sync::Gate,
+        runtime: Runtime,
+    ) -> Self {
         let until = gate.until;
         let engine = Self {
             writes: tokio::sync::Mutex::new(client.writes.clone()),
@@ -142,7 +158,14 @@ impl Running {
             runtime,
         };
         engine.schedule_resume(until);
-        Ok(engine)
+        engine
+    }
+
+    fn retire(&self) {
+        self.stopped.send_replace(true);
+        if let Some(ui) = self.ui.lock().expect("UI state").take() {
+            let _ = ui.send(UiAction::WindowHidden);
+        }
     }
 }
 
@@ -174,10 +197,7 @@ fn stop() -> Result<()> {
         .running
         .take();
     if let Some(running) = running {
-        running.stopped.send_replace(true);
-        if let Some(ui) = running.ui.lock().expect("UI state").take() {
-            let _ = ui.send(UiAction::WindowHidden);
-        }
+        running.retire();
     }
     Ok(())
 }
@@ -277,23 +297,45 @@ fn await_pending_on(engine: Arc<Running>) -> Result<()> {
 
 /// Block on the remote write channel. Stop also wakes the receiver.
 fn wait_text() -> Result<String> {
-    let engine = active()?;
-    engine.runtime.block_on(async {
-        let mut stop = engine.stopped.subscribe();
-        let mut writes = engine.writes.lock().await;
-        loop {
-            tokio::select! {
-                _=stop.wait_for(|v|*v)=>anyhow::bail!("stopped"),
-                result=writes.changed()=>{
-                    result?;
-                    let text = writes.borrow_and_update().as_ref().filter(|w| w.image.is_none()).map(|w| w.text.clone());
-                    if let Some(text) = text && !engine.gate.lock().await.paused() {
-                        return Ok(text);
+    wait_text_on(active()?)
+}
+
+fn wait_text_on(mut engine: Arc<Running>) -> Result<String> {
+    loop {
+        let text = engine.runtime.block_on(async {
+            let mut stop = engine.stopped.subscribe();
+            let mut writes = engine.writes.lock().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop.wait_for(|v| *v) => return Ok::<_,anyhow::Error>(None),
+                    result = writes.changed() => {
+                        result?;
+                        let text = writes.borrow_and_update().as_ref()
+                            .filter(|w| w.image.is_none()).map(|w| w.text.clone());
+                        if let Some(text) = text && !engine.gate.lock().await.paused() {
+                            return Ok(Some(text));
+                        }
                     }
                 }
             }
+        })?;
+        if let Some(text) = text {
+            return Ok(text);
         }
-    })
+        // Only a recovery swap retains the same in-memory unlock. Never let
+        // a foreground-service reader cross a lock, stop or profile change.
+        let next = active()?;
+        ensure!(
+            engine
+                .unlocked
+                .as_ref()
+                .zip(next.unlocked.as_ref())
+                .is_some_and(|(before, after)| Arc::ptr_eq(before, after)),
+            "stopped"
+        );
+        engine = next;
+    }
 }
 
 fn ui_send_action(json: String) -> Result<()> {
