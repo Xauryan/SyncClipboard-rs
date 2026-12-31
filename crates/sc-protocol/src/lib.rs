@@ -10,6 +10,7 @@ mod message;
 pub use manifest::{decode_chunks, decode_tree, encode_chunks, encode_tree};
 pub use message::{Change, ObjectIds, WireMessage};
 
+pub const PURGE_LIMIT: usize = 100;
 pub const CONTROL_LIMIT: usize = 128 * 1024;
 pub const CHANGES_LIMIT: usize = 512 * 1024;
 pub const TREE_LIMIT: usize = 4 * 1024 * 1024;

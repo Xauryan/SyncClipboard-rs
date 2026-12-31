@@ -61,7 +61,7 @@ pub async fn create(
                 return Ok(Err(Status::TOO_MANY_REQUESTS));
             }
             let cut_seq = EventSeq::try_from(seq)?;
-            let lease = SnapshotLease::acquire(&tx, cut_seq, now + TTL)?;
+            let lease = SnapshotLease::acquire_in(&tx, Some(peer.space), cut_seq, now + TTL)?;
             tx.execute(
                 "INSERT INTO snapshots(lease_id,device_id,space_id,space_epoch) VALUES(?,?,?,?)",
                 params![lease.id(), peer.id.0, peer.space.0, epoch],
@@ -247,11 +247,19 @@ pub async fn release(
     .map_err(failure)
 }
 
-pub fn compact(db: &mut Connection, through: EventSeq) -> anyhow::Result<usize> {
+pub fn compact(
+    db: &mut Connection,
+    space: sc_model::SpaceId,
+    through: EventSeq,
+    now: i64,
+) -> anyhow::Result<usize> {
     let tx = db.transaction_with_behavior(Immediate)?;
-    let keep =
-        SnapshotLease::oldest_cut(&tx, now_ms() / 1000)?.map_or(through, |cut| cut.min(through));
-    let n = tx.execute("DELETE FROM server_events WHERE event_seq<=?", [keep.get()])?;
+    let keep = SnapshotLease::oldest_cut_in(&tx, Some(space), now)?
+        .map_or(through, |cut| cut.min(through));
+    let n = tx.execute(
+        "DELETE FROM server_events WHERE space_id=? AND event_seq<=?",
+        params![space.0, keep.get()],
+    )?;
     tx.commit()?;
     Ok(n)
 }
@@ -302,7 +310,7 @@ mod tests {
         }
         tx.execute("UPDATE spaces SET event_seq=?", [count])?;
         let cut = EventSeq::try_from(count)?;
-        let lease = SnapshotLease::acquire(&tx, cut, now_ms() / 1000 + TTL)?;
+        let lease = SnapshotLease::acquire_in(&tx, Some(peer.space), cut, now_ms() / 1000 + TTL)?;
         tx.execute(
             "INSERT INTO snapshots VALUES(?,?,?,1)",
             params![lease.id(), peer.id.0, peer.space.0],

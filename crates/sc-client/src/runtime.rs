@@ -78,6 +78,7 @@ pub enum Command {
     History,
     Query(HistoryQuery, oneshot::Sender<Result<HistoryPage>>),
     ImageSource(ItemId, oneshot::Sender<Result<(Mime, PathBuf)>>),
+    PurgeItems(Vec<ItemId>),
     Patch {
         item_id: ItemId,
         expected_record_rev: i64,
@@ -263,6 +264,7 @@ impl Client {
                     Command::PushDir(_)
                         | Command::PullDir(_)
                         | Command::ImageSource(..)
+                        | Command::PurgeItems(_)
                         | Command::Patch { .. }
                         | Command::Activate { .. }
                 ),
@@ -652,7 +654,7 @@ impl Actor {
                     });
                     return Ok(String::new());
                 }
-                Command::Activate { .. } | Command::Patch { .. } => {
+                Command::Activate { .. } | Command::PurgeItems(_) | Command::Patch { .. } => {
                     anyhow::bail!("not connected to the server")
                 }
                 Command::History => return Ok(self.core.history()?.join("\n")),
@@ -855,7 +857,7 @@ impl Session {
             tokio::select! {
                 request = actor.next_request() => {
                     let Some(request) = request else { return Ok(SessionEnd::Stop) };
-                    if matches!(request.command,Command::Patch{..}|Command::Activate{..}) {
+                    if matches!(request.command,Command::PurgeItems(_)|Command::Patch{..}|Command::Activate{..}) {
                         self.mutate(actor,request).await?;
                     } else if let Command::PullDir(dir)=request.command{
                         self.pull_tree(actor,dir,request.reply);
@@ -947,6 +949,10 @@ impl Session {
             );
             let state = actor.core.state()?;
             Ok::<_, anyhow::Error>(match request.command {
+                Command::PurgeItems(item_ids) => {
+                    ensure!(actor.core.pending_count()? == 0, "local copy pending");
+                    (Msg::PurgeItems { item_ids }, false)
+                }
                 Command::Activate {
                     item_id,
                     expected_head_rev,
@@ -1279,6 +1285,12 @@ impl Session {
                         s.error = None;
                     });
                 }
+            }
+            Msg::PurgeAck { event_seq, .. } => {
+                let (reply, _, _) = self.mutation.take().context("unexpected purge response")?;
+                self.sync_target = self.sync_target.max(*event_seq);
+                self.syncing = true;
+                let _ = reply.send(Ok(String::new()));
             }
             Msg::AppendAck {
                 op_id, event_seq, ..

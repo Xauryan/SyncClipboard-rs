@@ -95,3 +95,14 @@ pub struct HistoryPage {
     pub revision: i64,
     pub head_rev: u64,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpacePolicy {
+    pub enabled: bool,
+    pub max_items: u32,
+    pub retention_days: u32,
+    pub trash_days: u32,
+    pub protect_starred: bool,
+    pub protect_pinned: bool,
+    pub policy_rev: i64,
+}

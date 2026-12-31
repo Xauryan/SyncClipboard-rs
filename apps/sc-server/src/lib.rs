@@ -4,6 +4,7 @@ mod db;
 mod download;
 mod epochs;
 mod http;
+mod policy;
 mod snapshots;
 mod trees;
 mod uploads;
@@ -91,14 +92,20 @@ struct App {
 }
 
 impl App {
-    async fn collect(&self) -> Result<(usize, usize)> {
+    async fn maintain(self: &Arc<Self>, now: i64) -> Result<(usize, usize)> {
+        let app = self.clone();
+        self.query(move |db| policy::maintain(db, &app, now))
+            .await?;
+        self.collect(now / 1000).await
+    }
+
+    async fn collect(&self, now: i64) -> Result<(usize, usize)> {
         // A dedicated connection leaves control requests free during filesystem unlinks.
         let path = self.db_path.clone();
         let cas = self.cas.clone();
         tokio::task::spawn_blocking(move || {
             let mut db = sc_storage::open(path)?;
             let tx = db.transaction_with_behavior(Immediate)?;
-            let now = now_ms() / 1000;
             uploads::protect_active(&tx, now)?;
             let marked = sc_storage::mark_in(&tx, now)?;
             tx.commit()?;
@@ -165,13 +172,19 @@ impl Server {
     }
 
     pub async fn compact_events(&self, through: EventSeq) -> Result<usize> {
+        let space = self.app.space;
         self.app
-            .query(move |db| snapshots::compact(db, through))
+            .query(move |db| snapshots::compact(db, space, through, now_ms() / 1000))
             .await
     }
 
     pub async fn collect_garbage(&self) -> Result<(usize, usize)> {
-        self.app.collect().await
+        self.app.collect(now_ms() / 1000).await
+    }
+
+    /// Run exactly one maintenance tick with a supplied Unix millisecond clock.
+    pub async fn maintain_at(&self, now: i64) -> Result<(usize, usize)> {
+        self.app.maintain(now).await
     }
 
     pub async fn shutdown(mut self) -> Result<()> {
@@ -281,7 +294,7 @@ async fn start(
                 _ = collector.stop.cancelled() => return,
                 _ = tokio::time::sleep(Duration::from_secs(300)) => {}
             }
-            if let Err(e) = collector.collect().await {
+            if let Err(e) = collector.maintain(now_ms()).await {
                 eprintln!("gc: {e}");
             }
         }

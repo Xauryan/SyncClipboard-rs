@@ -1,4 +1,4 @@
-use crate::{Cas, Result, SnapshotLease};
+use crate::{Cas, Result};
 use rusqlite::{Connection, TransactionBehavior};
 use sc_model::BlobId;
 use std::fs::File;
@@ -15,8 +15,14 @@ pub fn mark(db: &mut Connection, now: i64) -> Result<usize> {
 /// Let the server pin active upload manifests under this same writer lock.
 pub fn mark_in(tx: &rusqlite::Transaction<'_>, now: i64) -> Result<usize> {
     tx.execute("DELETE FROM snapshot_leases WHERE expires_at<=?1", [now])?;
-    let cut = SnapshotLease::oldest_cut(tx, now)?.map_or(i64::MAX, |s| s.get());
-    tx.execute("DELETE FROM blob_roots WHERE removed_seq<=?1", [cut])?;
+    // A 48-byte server owner starts with its space. Local owners share
+    // the NULL lease scope, including stores created before spaces existed.
+    tx.execute(
+        "DELETE FROM blob_roots WHERE removed_seq IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM snapshot_leases WHERE space_id IS
+        CASE WHEN length(owner)=48 THEN substr(owner,1,16) END AND cut_seq<removed_seq)",
+        [],
+    )?;
     let count = tx.execute(
         "WITH RECURSIVE live(id) AS (
              SELECT blob_id FROM blob_roots

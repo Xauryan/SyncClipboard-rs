@@ -217,7 +217,7 @@ pub async fn attachment(
         .query(move |db| {
             let row = db
                 .query_row(
-                    "SELECT item_cbor FROM blob_roots r JOIN server_items i ON r.owner=i.item_id
+                    "SELECT item_cbor FROM blob_roots r JOIN server_items i ON r.owner=CAST(i.space_id || i.item_id AS BLOB) AND r.removed_seq IS NULL
                      WHERE r.blob_id=? AND i.space_id=? AND i.deleted=0
                      AND r.removed_seq IS NULL LIMIT 1",
                     params![id.0, peer.space.0],

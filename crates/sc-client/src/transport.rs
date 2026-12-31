@@ -287,6 +287,9 @@ impl Transport {
                 self.epoch.load(std::sync::atomic::Ordering::Acquire),
             );
         }
+        if matches!(path, "policy" | "invitations") {
+            req = req.header(header::CONTENT_TYPE, "application/json");
+        }
         if path == "uploads" {
             req = req.header(header::CONTENT_TYPE, "application/cbor");
         }
@@ -298,6 +301,35 @@ impl Transport {
             30
         };
         Ok(timeout(Duration::from_secs(seconds), self.https.request(req)).await??)
+    }
+
+    async fn management<T: serde::de::DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        data: Vec<u8>,
+    ) -> Result<T> {
+        let res = self.request(method, path, body(data)).await?;
+        ensure!(
+            res.status().is_success(),
+            "management: HTTP {}",
+            res.status()
+        );
+        let data = timeout(
+            Duration::from_secs(10),
+            Limited::new(res.into_body(), CHANGES_LIMIT).collect(),
+        )
+        .await?
+        .map_err(io::Error::other)?
+        .to_bytes();
+        Ok(serde_json::from_slice(&data)?)
+    }
+    pub async fn policy(&self) -> Result<sc_model::SpacePolicy> {
+        self.management(Method::GET, "policy", vec![]).await
+    }
+    pub async fn set_policy(&self, policy: sc_model::SpacePolicy) -> Result<sc_model::SpacePolicy> {
+        self.management(Method::PUT, "policy", serde_json::to_vec(&policy)?)
+            .await
     }
 
     pub async fn revoke(&self, device: DeviceId) -> Result<()> {

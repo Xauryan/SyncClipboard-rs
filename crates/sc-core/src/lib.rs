@@ -327,6 +327,7 @@ impl SyncCoordinator {
     }
 
     pub fn pin_tree(&mut self, owner: ItemId, graph: &tree::Graph, now: i64) -> Result<()> {
+        self.record_rev(owner)?;
         let tx = self.db.transaction()?;
         graph.pin(&tx, now)?;
         sc_storage::add_root(
@@ -524,11 +525,22 @@ impl SyncCoordinator {
             anyhow::bail!("expected AppendAck")
         };
         let tx = self.db.transaction()?;
-        let live: bool = tx.query_row(
-            "DELETE FROM pending_ops WHERE space_id=? AND op_id=? RETURNING is_live",
+        let (live, id) = tx.query_row(
+            "DELETE FROM pending_ops WHERE space_id=? AND op_id=? RETURNING is_live,item_id",
             params![self.space.0, op_id.0],
-            |r| r.get(0),
+            |r| Ok((r.get::<_, bool>(0)?, ItemId(r.get(1)?))),
         )?;
+        // A lost acknowledgement can be retried after a snapshot that no
+        // longer contains the purged copy. Discard only its outbox placeholder.
+        if self.vault.is_none() && let Msg::AppendAck{event_seq,..}=ack
+            && tx.query_row("SELECT event_seq>=?1 AND NOT EXISTS(SELECT 1 FROM pending_ops WHERE space_id=?2 AND item_id=?3)
+                AND EXISTS(SELECT 1 FROM client_items WHERE space_id=?2 AND item_id=?3 AND record_rev=0)
+                FROM client_space_state WHERE space_id=?2",params![event_seq.get(),self.space.0,id.0],|r|r.get::<_,bool>(0))? {
+            history::put(&tx,&self.cas,self.space,&sc_protocol::Change{
+                item_id:id,event_seq:*event_seq,item:None,encrypted:None,meta:Default::default(),op_id:None
+            },false)?;
+            tx.execute("UPDATE client_space_state SET history_revision=history_revision+1 WHERE space_id=?",[self.space.0])?;
+        }
         // The receipt does not prove we have seen every preceding event. Only
         // Changes advances the cursor, including for copies originating here.
         set_head(&tx, self.space, *head_rev, *head_item_id, false)?;
@@ -633,6 +645,7 @@ impl SyncCoordinator {
     }
 
     pub fn downloaded(&mut self, owner: ItemId, id: BlobId) -> Result<()> {
+        self.record_rev(owner)?;
         sc_storage::seal(&mut self.db, id, &[])?;
         sc_storage::add_root(&self.db, &owner.0, id)?;
         self.index_download(owner, id)?;

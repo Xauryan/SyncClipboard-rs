@@ -28,7 +28,7 @@ sc-protocol.workspace = true
 sc-storage.workspace = true
 tokio-rustls.workspace = true
 tokio-util = { workspace = true, features = ["rt"] }
-axum = { version = "0.8", default-features = false, features = ["query", "ws", "http1", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["query", "json", "ws", "http1", "tokio"] }
 hyper-util = { workspace = true, features = ["server-auto", "service"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 tokio = { workspace = true, features = ["net", "rt", "fs", "sync", "time", "macros", "signal"] }

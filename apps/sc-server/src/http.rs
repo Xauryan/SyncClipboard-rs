@@ -26,6 +26,10 @@ use tokio_util::io::{StreamReader, SyncIoBridge};
 
 pub fn routes(app: Arc<App>) -> Router {
     Router::new()
+        .route(
+            "/v1/policy",
+            get(crate::policy::get).put(crate::policy::put),
+        )
         .route("/v1/connect", get(ws::connect))
         .route(
             "/v1/epochs",

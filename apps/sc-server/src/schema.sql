@@ -42,7 +42,7 @@ CREATE TABLE IF NOT EXISTS server_events (
     space_id BLOB NOT NULL REFERENCES spaces,
     event_seq INTEGER NOT NULL,
     op_id BLOB,
-    device_id BLOB NOT NULL REFERENCES devices,
+    device_id BLOB REFERENCES devices, -- NULL for system retention
     item_id BLOB NOT NULL,
     event_cbor BLOB NOT NULL,
     PRIMARY KEY(space_id,event_seq)
@@ -128,3 +128,18 @@ CREATE TABLE IF NOT EXISTS grants (
     PRIMARY KEY(space_id,epoch,device_id),
     FOREIGN KEY(space_id,epoch) REFERENCES epochs
 ) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS space_policies (
+    space_id BLOB PRIMARY KEY REFERENCES spaces ON DELETE CASCADE,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    max_items INTEGER NOT NULL DEFAULT 5000,
+    retention_days INTEGER NOT NULL DEFAULT 90,
+    trash_days INTEGER NOT NULL DEFAULT 7,
+    protect_starred INTEGER NOT NULL DEFAULT 1,
+    protect_pinned INTEGER NOT NULL DEFAULT 1,
+    policy_rev INTEGER NOT NULL DEFAULT 1
+) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS new_space_policy AFTER INSERT ON spaces WHEN NEW.space_mode=0
+BEGIN
+    INSERT INTO space_policies(space_id,enabled) VALUES(NEW.space_id,1);
+END;

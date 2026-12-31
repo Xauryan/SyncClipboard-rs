@@ -6,7 +6,7 @@ use std::path::Path;
 pub const UPLOAD_TTL_SECS: i64 = 30 * 60;
 
 pub fn open(path: impl AsRef<Path>) -> Result<Connection> {
-    let db = Connection::open(path)?;
+    let mut db = Connection::open(path)?;
     db.execute_batch(
         "PRAGMA busy_timeout=5000;
                       PRAGMA foreign_keys=ON;
@@ -18,6 +18,20 @@ pub fn open(path: impl AsRef<Path>) -> Result<Connection> {
         return Err(Error::Wal);
     }
     db.execute_batch(include_str!("schema.sql"))?;
+    if !db.column_exists(Some("main"), "snapshot_leases", "space_id")? {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !tx.column_exists(Some("main"), "snapshot_leases", "space_id")? {
+            tx.execute("ALTER TABLE snapshot_leases ADD COLUMN space_id BLOB CHECK(space_id IS NULL OR length(space_id)=16)", [])?;
+            if tx.table_exists(Some("main"), "snapshots")? {
+                tx.execute("UPDATE snapshot_leases SET space_id=(SELECT space_id FROM snapshots s WHERE s.lease_id=snapshot_leases.lease_id)", [])?;
+            }
+        }
+        tx.commit()?;
+    }
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS lease_cut ON snapshot_leases(space_id,cut_seq,expires_at)",
+        [],
+    )?;
     Ok(db)
 }
 
@@ -123,5 +137,17 @@ pub fn remove_root(db: &Connection, owner: &[u8], id: BlobId, removed: EventSeq)
                 WHERE owner=?1 AND blob_id=?2 AND removed_seq IS NULL",
         params![owner, id.0, removed.get()],
     )?;
+    Ok(())
+}
+
+/// A single item can own several representations, including tree manifests.
+pub fn remove_roots(db: &Connection, owner: &[u8], removed: EventSeq) -> Result<()> {
+    let roots = db
+        .prepare_cached("SELECT blob_id FROM blob_roots WHERE owner=? AND removed_seq IS NULL")?
+        .query_map([owner], |r| Ok(BlobId(r.get(0)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in roots {
+        remove_root(db, owner, id, removed)?;
+    }
     Ok(())
 }

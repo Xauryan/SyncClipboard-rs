@@ -549,3 +549,192 @@ async fn failed_page_discards_staging_and_failed_release_preserves_commit() -> R
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn purge_broadcast_replay_receipt_and_both_collectors() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let dir = root.path();
+    let server = run_server(dir.join("server"), "127.0.0.1:0".parse()?).await?;
+    let ep = server.address.to_string();
+    let a = Transport::new(pair(&server.pairing_uri(&ep).await?, "a").await?)?;
+    let b = Transport::new(pair(&server.pairing_uri(&ep).await?, "b").await?)?;
+    let mut writer = a.connect().await?;
+    let mut reader = b.connect().await?;
+    let Msg::Welcome {
+        server_ts_ms: now, ..
+    } = exchange(&mut writer, &hello(&a, 1)).await?
+    else {
+        anyhow::bail!("welcome")
+    };
+    exchange(&mut reader, &hello(&b, 1)).await?;
+    let client = dir.join("client");
+    let mut core =
+        sc_core::SyncCoordinator::open(&client, b.credentials.space, Default::default(), now)?;
+    let data = b"secret to forget";
+    let blob = core.cas.import(&data[..])?;
+    a.put(&core.cas, blob).await?;
+    let mut copy = append(
+        1,
+        Payload::BlobRef {
+            id: blob,
+            size: data.len() as u64,
+        },
+        now,
+    );
+    if let Msg::AppendClip { item, .. } = &mut copy {
+        item.tags.push("secret".to_owned());
+    }
+    let ack = exchange(&mut writer, &copy).await?;
+    let Msg::AppendAck {
+        head_item_id: Some(id),
+        ..
+    } = ack
+    else {
+        anyhow::bail!("append")
+    };
+    async fn next(ws: &mut Socket) -> Result<Msg> {
+        let frame = timeout(Duration::from_secs(3), ws.next())
+            .await?
+            .context("closed")??;
+        Ok(Msg::decode(&frame.into_data())?)
+    }
+    core.changes(&next(&mut reader).await?)?;
+    core.begin_download(blob, now)?;
+    core.downloaded(id, blob)?;
+    assert_eq!(core.text(id)?.as_deref(), Some("secret to forget"));
+    let inline = append(2, Payload::Inline(b"inline secret".to_vec()), now);
+    let Msg::AppendAck {
+        head_item_id: Some(second),
+        ..
+    } = exchange(&mut writer, &inline).await?
+    else {
+        anyhow::bail!("inline")
+    };
+    core.changes(&next(&mut reader).await?)?;
+    let purge = Msg::PurgeItems {
+        item_ids: vec![id, second, id],
+    };
+    assert!(matches!(
+        exchange(&mut writer, &purge).await?,
+        Msg::PurgeAck { purged: 2, .. }
+    ));
+    let frame = next(&mut reader).await?;
+    assert!(
+        matches!(&frame,Msg::Changes{events,head_item_id:None,..} if events.len()==2 && events.iter().all(|e|e.item.is_none()))
+    );
+    core.changes(&frame)?;
+    assert_eq!(core.head()?, None);
+    assert_eq!(core.state()?.head_rev.0, 3);
+    let db = rusqlite::Connection::open(client.join("client.db"))?;
+    for table in ["client_items", "history_fts", "client_tags"] {
+        assert_eq!(
+            db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+    }
+    let source = rusqlite::Connection::open(dir.join("server/server.db"))?;
+    for c in [&db, &source] {
+        assert_eq!(
+            c.query_row("SELECT removed_seq FROM blob_roots", [], |r| r
+                .get::<_, i64>(0))?,
+            3
+        );
+    }
+    assert!(matches!(
+        exchange(
+            &mut writer,
+            &Msg::SyncSince {
+                event_seq: EventSeq::ZERO,
+                space_epoch: SpaceEpoch(1)
+            }
+        )
+        .await?,
+        Msg::SnapshotRequired { .. }
+    ));
+    assert_eq!(exchange(&mut writer, &copy).await?, ack);
+    assert_eq!(
+        source.query_row("SELECT count(*) FROM server_items", [], |r| r
+            .get::<_, i64>(0))?,
+        0
+    );
+    let future = now + 3_600_000;
+    assert_eq!(server.maintain_at(future).await?, (1, 1));
+    sc_core::collect(&client.join("client.db"), &core.cas, future)?;
+    assert!(!core.cas.path(blob).exists());
+    assert!(
+        !sc_storage::Cas::new(dir.join("server/cas"))?
+            .path(blob)
+            .exists()
+    );
+    assert!(
+        Msg::PurgeItems {
+            item_ids: vec![id; 101]
+        }
+        .encode()
+        .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn retention_is_opt_in_on_upgrade_and_protects_head_and_favorites() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let dir = root.path().join("server");
+    let bind = "127.0.0.1:0".parse()?;
+    let server = run_server(&dir, bind).await?;
+    let db = rusqlite::Connection::open(dir.join("server.db"))?;
+    assert_eq!(
+        db.query_row("SELECT enabled FROM space_policies", [], |r| r
+            .get::<_, i64>(0))?,
+        1
+    );
+    server.shutdown().await?;
+    db.execute("DELETE FROM space_policies", [])?;
+    let server = run_server(&dir, bind).await?;
+    let t =
+        Transport::new(pair(&server.pairing_uri(&server.address.to_string()).await?, "a").await?)?;
+    let mut policy = t.policy().await?;
+    assert!(!policy.enabled);
+    let now = 100 * 86_400_000_i64;
+    for n in 1..=8_u8 {
+        let ts = if n <= 4 || n == 8 {
+            0
+        } else {
+            now - 10 + i64::from(n)
+        };
+        db.execute("INSERT INTO server_items(space_id,item_id,record_rev,deleted,item_cbor,updated_at_ms,accessed_at_ms,pinned,starred)
+            VALUES(?,?,?,?,x'',?,?,?,?)",rusqlite::params![t.credentials.space.0,[n;32],n,n==1 || n==7,ts,ts,n==3,n==4])?;
+    }
+    db.execute("UPDATE spaces SET event_seq=8,head_item_id=?", [[8_u8; 32]])?;
+    let items = || {
+        db.prepare("SELECT item_id FROM server_items ORDER BY item_id")?
+            .query_map([], |r| Ok(r.get::<_, [u8; 32]>(0)?[0]))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+    };
+    server.maintain_at(now).await?;
+    assert_eq!(items()?.len(), 8);
+    policy.enabled = true;
+    policy.max_items = 5;
+    assert_eq!(
+        t.set_policy(policy).await?.policy_rev,
+        policy.policy_rev + 1
+    );
+    assert!(t.set_policy(policy).await.is_err());
+    server.maintain_at(now).await?;
+    assert_eq!(items()?, [3, 4, 5, 6, 7, 8]);
+    let mut policy = t.policy().await?;
+    policy.max_items = 4;
+    t.set_policy(policy).await?;
+    server.maintain_at(now).await?;
+    assert_eq!(items()?, [3, 4, 6, 7, 8]);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM server_events WHERE device_id IS NULL",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        3
+    );
+    Ok(())
+}

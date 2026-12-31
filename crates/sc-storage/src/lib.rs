@@ -6,8 +6,8 @@ mod lease;
 
 pub use cas::{Cas, Transfer};
 pub use database::{
-    UPLOAD_TTL_SECS, Upload, add_root, begin_upload, open, remove_root, seal, seal_in,
-    seal_manifest_in,
+    UPLOAD_TTL_SECS, Upload, add_root, begin_upload, open, remove_root, remove_roots, seal,
+    seal_in, seal_manifest_in,
 };
 pub use gc::{mark, mark_in, sweep, sweep_limited};
 pub use lease::SnapshotLease;

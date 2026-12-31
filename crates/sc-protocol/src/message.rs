@@ -50,6 +50,13 @@ pub enum WireMessage {
         became_head: bool,
         head_item_id: Option<ItemId>,
     },
+    PurgeItems {
+        item_ids: Vec<ItemId>,
+    },
+    PurgeAck {
+        event_seq: EventSeq,
+        purged: u8,
+    },
     SetHead {
         item_id: ItemId,
         expected_head_rev: HeadRev,
@@ -171,6 +178,28 @@ impl WireMessage {
                 e.u8(4)?.bool(*became_head)?;
                 e.u8(5)?
                     .encode(head_item_id.map(|id| ByteArray::from(id.0)))?;
+            }
+            Self::PurgeItems { item_ids } => {
+                if !(1..=crate::PURGE_LIMIT).contains(&item_ids.len()) {
+                    return Err(crate::Error::Limit);
+                }
+                e.map(2)?
+                    .u8(0)?
+                    .u8(14)?
+                    .u8(1)?
+                    .array(item_ids.len() as u64)?;
+                for id in item_ids {
+                    e.bytes(&id.0)?;
+                }
+            }
+            Self::PurgeAck { event_seq, purged } => {
+                e.map(3)?
+                    .u8(0)?
+                    .u8(15)?
+                    .u8(1)?
+                    .i64(event_seq.get())?
+                    .u8(2)?
+                    .u8(*purged)?;
             }
             Self::SetHead {
                 item_id,

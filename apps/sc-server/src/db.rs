@@ -7,6 +7,13 @@ use sc_protocol::{
     encode_item,
 };
 
+fn owner(space: SpaceId, item: ItemId) -> [u8; 48] {
+    let mut owner = [0; 48];
+    owner[..16].copy_from_slice(&space.0);
+    owner[16..].copy_from_slice(&item.0);
+    owner
+}
+
 pub fn sealed(db: &Connection, space: SpaceId, id: BlobId) -> Result<bool> {
     Ok(db
         .prepare_cached(
@@ -290,6 +297,12 @@ pub fn process(
         return Ok(error(403, "encrypted space"));
     }
     let now = now_ms();
+    if let Msg::PurgeItems { item_ids } = msg {
+        if !crate::policy::authorized(&tx, peer)? {
+            return Ok(error(403, "not authorized to purge"));
+        }
+        return purge(tx, app, sid, Some(peer.id), connection, &item_ids, now);
+    }
     let seq = EventSeq::try_from(
         space
             .state
@@ -323,7 +336,7 @@ pub fn process(
                 if !sealed(&tx, sid, blob)? || size != object_size(&tx, app, blob)? {
                     return Ok(error(422, "invalid ciphertext object"));
                 }
-                sc_storage::add_root(&tx, &id.0, blob)?;
+                sc_storage::add_root(&tx, &owner(sid, id), blob)?;
             }
             op = Some(op_id);
             let key = (client_ts_ms.clamp(now - 5000, now + 1000), seq.get());
@@ -367,7 +380,7 @@ pub fn process(
                     if actual != size {
                         return Ok(error(422, "blob size mismatch"));
                     }
-                    sc_storage::add_root(&tx, &id.0, blob)?;
+                    sc_storage::add_root(&tx, &owner(sid, id), blob)?;
                 }
             }
             op = Some(op_id);
@@ -597,7 +610,17 @@ pub fn initialize(db: &mut Connection, encrypted: bool) -> Result<()> {
     if legacy_tree {
         tx.execute("ALTER TABLE tree_nodes RENAME TO old_tree_nodes", [])?;
     }
+    let legacy_events=tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('server_events') WHERE name='device_id' AND [notnull]=1)",[],|r|r.get::<_,bool>(0))?;
+    if legacy_events {
+        tx.execute("ALTER TABLE server_events RENAME TO old_events", [])?;
+    }
     tx.execute_batch(include_str!("schema.sql"))?;
+    if legacy_events {
+        tx.execute_batch(
+            "INSERT INTO server_events SELECT * FROM old_events; DROP TABLE old_events;",
+        )?;
+    }
+    tx.execute("INSERT OR IGNORE INTO space_policies(space_id) SELECT space_id FROM spaces WHERE space_mode=0",[])?;
     tx.execute("INSERT INTO spaces(space_id,space_mode) SELECT randomblob(16),? WHERE NOT EXISTS (SELECT 1 FROM spaces)",[encrypted])?;
     let (mode, count) = tx.query_row("SELECT space_mode,count(*) FROM spaces", [], |r| {
         Ok((r.get::<_, bool>(0)?, r.get::<_, u32>(1)?))
@@ -617,6 +640,14 @@ pub fn initialize(db: &mut Connection, encrypted: bool) -> Result<()> {
             UNION SELECT e.child_id,o.space_id FROM owned o JOIN blob_edges e ON e.parent_id=o.blob_id
         ) INSERT INTO blob_spaces SELECT blob_id,space_id FROM owned;")?;
     }
+    // Expand one legacy owner into every space that still references it.
+    // CAST is required because SQLite concatenation yields TEXT for BLOBs.
+    tx.execute_batch(
+        "INSERT OR IGNORE INTO blob_roots(owner,blob_id,removed_seq)
+        SELECT CAST(i.space_id || r.owner AS BLOB),r.blob_id,r.removed_seq
+        FROM blob_roots r JOIN server_items i ON r.owner=i.item_id WHERE length(r.owner)=32;
+        DELETE FROM blob_roots WHERE length(owner)=32;",
+    )?;
     if legacy_tree {
         tx.execute_batch(
             "INSERT INTO tree_nodes(space_id,blob_id,directory,logical_bytes,entries,depth)
@@ -641,4 +672,158 @@ pub fn initialize(db: &mut Connection, encrypted: bool) -> Result<()> {
     }
     tx.commit()?;
     Ok(())
+}
+
+/// Both manual deletion and retention hold the writer lock from authorization
+/// or selection through publication. Each tombstone has its own log position.
+pub(super) fn purge(
+    tx: rusqlite::Transaction<'_>,
+    app: &App,
+    sid: SpaceId,
+    source: Option<DeviceId>,
+    connection: u64,
+    ids: &[ItemId],
+    now: i64,
+) -> Result<Msg> {
+    ensure!(ids.len() <= sc_protocol::PURGE_LIMIT, "purge limit");
+    let mut space = space(&tx, sid)?;
+    ensure!(space.state.mode == SpaceMode::Plain, "plain spaces only");
+    let mut events = Vec::new();
+    let mut floor = 0;
+    for id in ids {
+        let Some(rev) = tx
+            .query_row(
+                "DELETE FROM server_items WHERE space_id=? AND item_id=? RETURNING record_rev",
+                params![sid.0, id.0],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+        else {
+            continue;
+        };
+        floor = floor.max(rev);
+        let seq = EventSeq::try_from(
+            space
+                .state
+                .event_seq
+                .get()
+                .checked_add(1)
+                .ok_or(Invalid::EventSeq)?,
+        )?;
+        space.state.event_seq = seq;
+        sc_storage::remove_roots(&tx, &owner(sid, *id), seq)?;
+        if space.head == Some(*id) {
+            space.head = None;
+            space.state.head_rev.0 += 1;
+            space.key = (now, seq.get());
+        }
+        let change = Change {
+            event_seq: seq,
+            item_id: *id,
+            item: None,
+            op_id: None,
+            encrypted: None,
+            meta: RecordMeta {
+                deleted: true,
+                ..Default::default()
+            },
+        };
+        tx.execute(
+            "INSERT INTO server_events VALUES(?,?,NULL,?,?,?)",
+            params![
+                sid.0,
+                seq.get(),
+                source.map(|d| d.0),
+                id.0,
+                space.batch(vec![change.clone()], false).encode()?
+            ],
+        )?;
+        events.push(change);
+    }
+    let seq = space.state.event_seq;
+    let ack = Msg::PurgeAck {
+        event_seq: seq,
+        purged: events.len() as u8,
+    };
+    if !events.is_empty() {
+        // Remove a complete prefix through the newest purged revision. Missing
+        // cursor+1 forces SnapshotRequired, even during an older leased replay.
+        tx.execute(
+            "DELETE FROM server_events WHERE space_id=? AND event_seq<=?",
+            params![sid.0, floor],
+        )?;
+        tx.execute("UPDATE spaces SET event_seq=?,head_rev=?,head_item_id=?,head_ts_ms=?,head_seq=? WHERE space_id=?",
+            params![seq.get(),space.state.head_rev.0 as i64,space.head.map(|id|id.0),space.key.0,space.key.1,sid.0])?;
+        let frame = space.batch(events, false).encode()?;
+        tx.commit()?;
+        let _ = app.changes.send((sid, connection, seq, frame.into()));
+    }
+    Ok(ack)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sc_storage::SnapshotLease;
+    #[test]
+    fn legacy_shared_root_and_lease_expand_per_space() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("server.db");
+        let mut db = sc_storage::open(&path)?;
+        initialize(&mut db, false)?;
+        let a = SpaceId(db.query_row("SELECT space_id FROM spaces", [], |r| r.get(0))?);
+        let b = SpaceId([2; 16]);
+        let item = ItemId([3; 32]);
+        let blob = BlobId([4; 32]);
+        db.execute("INSERT INTO spaces(space_id) VALUES(?)", [b.0])?;
+        db.execute_batch("DELETE FROM space_policies;
+            DROP INDEX lease_cut; ALTER TABLE snapshot_leases DROP COLUMN space_id;
+            INSERT INTO snapshot_leases VALUES(zeroblob(16),1,100);
+            INSERT INTO server_items(space_id,item_id,record_rev,item_cbor,updated_at_ms,accessed_at_ms)
+                SELECT space_id,zeroblob(32),2,x'',0,0 FROM spaces;
+            INSERT INTO server_events SELECT space_id,2,NULL,NULL,zeroblob(32),x'' FROM spaces;")?;
+        db.execute(
+            "INSERT INTO devices VALUES(zeroblob(16),?,'test',zeroblob(32),NULL)",
+            [a.0],
+        )?;
+        db.execute(
+            "INSERT INTO snapshots VALUES(zeroblob(16),zeroblob(16),?,1)",
+            [a.0],
+        )?;
+        db.execute("UPDATE server_items SET item_id=?", [item.0])?;
+        db.execute("INSERT INTO blobs VALUES(?,1,0)", [blob.0])?;
+        sc_storage::add_root(&db, &item.0, blob)?;
+        drop(db);
+        let mut db = sc_storage::open(&path)?;
+        initialize(&mut db, false)?;
+        initialize(&mut db, false)?;
+        assert_eq!(
+            db.query_row("SELECT sum(enabled) FROM space_policies", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM blob_roots WHERE length(owner)=48",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            2
+        );
+        let through = EventSeq::try_from(2_i64)?;
+        assert_eq!(crate::snapshots::compact(&mut db, a, through, 10)?, 0);
+        assert_eq!(crate::snapshots::compact(&mut db, b, through, 10)?, 1);
+        assert!(SnapshotLease::oldest_cut_in(&db, Some(b), 10)?.is_none());
+        sc_storage::remove_roots(&db, &owner(b, item), through)?;
+        assert_eq!(sc_storage::mark(&mut db, 10)?, 0);
+        assert_eq!(
+            db.query_row("SELECT owner FROM blob_roots", [], |r| r
+                .get::<_, [u8; 48]>(0))?,
+            owner(a, item)
+        );
+        sc_storage::remove_roots(&db, &owner(a, item), through)?;
+        assert_eq!(sc_storage::mark(&mut db, 10)?, 0);
+        assert_eq!(sc_storage::mark(&mut db, 100)?, 1);
+        Ok(())
+    }
 }

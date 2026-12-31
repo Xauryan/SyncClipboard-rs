@@ -24,6 +24,7 @@ CREATE INDEX IF NOT EXISTS roots_by_blob ON blob_roots(blob_id);
 
 CREATE TABLE IF NOT EXISTS snapshot_leases (
     lease_id BLOB PRIMARY KEY DEFAULT (randomblob(16)),
+    space_id BLOB CHECK(space_id IS NULL OR length(space_id)=16),
     cut_seq INTEGER NOT NULL CHECK(cut_seq >= 0),
     expires_at INTEGER NOT NULL
 ) WITHOUT ROWID;

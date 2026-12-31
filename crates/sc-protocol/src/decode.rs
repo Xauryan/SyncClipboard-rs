@@ -244,6 +244,41 @@ pub(crate) fn message(d: &mut Decoder<'_>, len: usize) -> Result<WireMessage> {
                 is_live: required(live)?,
             }
         }
+        14 => {
+            let mut items = None;
+            while let Some(k) = keys.next(d)? {
+                if k == 1 {
+                    let len = d.array()?.ok_or(Error::Limit)?;
+                    if !(1..=crate::PURGE_LIMIT as u64).contains(&len) {
+                        return Err(Error::Limit);
+                    }
+                    let mut ids = Vec::with_capacity(len as usize);
+                    for _ in 0..len {
+                        ids.push(ItemId(id(d)?));
+                    }
+                    items = Some(ids);
+                } else {
+                    check_unknown(d, 1)?;
+                }
+            }
+            WireMessage::PurgeItems {
+                item_ids: required(items)?,
+            }
+        }
+        15 => {
+            let (mut seq, mut count) = (None, None);
+            while let Some(k) = keys.next(d)? {
+                match k {
+                    1 => seq = Some(EventSeq::try_from(d.u64()?)?),
+                    2 => count = Some(d.u8()?),
+                    _ => check_unknown(d, 1)?,
+                }
+            }
+            WireMessage::PurgeAck {
+                event_seq: required(seq)?,
+                purged: required(count)?,
+            }
+        }
         _ => return Err(Error::Invalid("message kind")),
     })
 }

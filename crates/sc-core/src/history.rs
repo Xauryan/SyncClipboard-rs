@@ -150,6 +150,16 @@ pub(super) fn put(
                 params![space.0, id],
             )?;
         }
+        if !stage
+            && !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM client_items WHERE item_id=?1
+            UNION ALL SELECT 1 FROM pending_ops WHERE item_id=?1)",
+                [id],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            sc_storage::remove_roots(db, &id, change.event_seq)?;
+        }
         return Ok(row.is_some());
     };
     ensure!(item.item_id() == change.item_id, "item digest mismatch");
