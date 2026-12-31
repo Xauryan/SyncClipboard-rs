@@ -7,6 +7,7 @@ COPY crates ./crates
 RUN target="$(rustc -vV | sed -n 's/^host: //p')" && \
     RUSTFLAGS="-C target-feature=+crt-static" cargo build -j 4 --locked --release --target "$target" -p sc-server && \
     cp "target/$target/release/sc-server" /sc-server && \
+    test "$(wc -c < /sc-server)" -lt 12582912 && \
     ! readelf -l /sc-server | grep -q INTERP
 RUN mkdir -p /rootfs/data && chmod 0700 /rootfs/data && chown 65532:65532 /rootfs/data
 
