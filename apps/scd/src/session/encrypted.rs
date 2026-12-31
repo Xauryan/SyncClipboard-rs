@@ -230,6 +230,7 @@ impl Session {
                 }
                 if previous && self.server.is_none() {
                     self.start_server(root, self.config.listen_mode).await?;
+                    self.advertise();
                 }
                 return Err(e);
             }
@@ -252,6 +253,7 @@ impl Session {
             client.stop().await;
         }
         self.config = config;
+        self.advertise();
         tmp.persist(root.join("config.json"))?;
         // The authenticated profile is already durable if initialization is interrupted.
         let rotate = if admin {

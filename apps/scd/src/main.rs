@@ -258,6 +258,9 @@ impl Daemon {
                 ));
             }
             Request::Stop | Request::Ping => return Ok(Response::Ok),
+            Request::DiscoverLan => {
+                return Ok(Response::LanServices(sc_client::mdns::discover().await?));
+            }
             Request::OpenWebAdmin => {
                 anyhow::bail!(
                     "Web administration is disabled on the built-in server. Use native settings."

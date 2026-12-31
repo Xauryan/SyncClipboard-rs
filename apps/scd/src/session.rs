@@ -82,6 +82,7 @@ impl Profile {
 pub struct Session {
     pub config: Config,
     server: Option<Supervisor>,
+    advertisements: tokio::task::JoinSet<()>,
     profile: Profile,
     bind: SocketAddr,
     capture: watch::Sender<Option<Client>>,
@@ -126,6 +127,7 @@ impl Session {
             config,
             profile,
             server: None,
+            advertisements: tokio::task::JoinSet::new(),
             bind,
             capture,
         };
@@ -161,6 +163,7 @@ impl Session {
         }
         stage(root, &session.config)?.persist(&path)?;
         session.attach();
+        session.advertise();
         Ok(session)
     }
 
@@ -326,7 +329,24 @@ impl Session {
         self.server = Some(server);
         Ok(())
     }
+    fn advertise(&mut self) {
+        self.advertisements = tokio::task::JoinSet::new();
+        if self.config.lan_mdns_enabled
+            && self.config.listen_mode == ListenMode::Lan
+            && let Some(server) = &self.server
+            && let Some(address) = server.advertised().and_then(|ep| ep.parse().ok())
+        {
+            let running = server.running.clone();
+            self.advertisements.spawn(async move {
+                if let Err(e) = sc_client::mdns::advertise(address, running).await {
+                    eprintln!("LAN discovery: {e}");
+                }
+            });
+        }
+    }
+
     pub async fn shutdown(&mut self) {
+        self.advertisements.shutdown().await;
         if let Some(server) = self.server.take() {
             server.shutdown().await;
         }
@@ -398,6 +418,7 @@ impl Session {
                     self.start_server(root, old.listen_mode)
                         .await
                         .context("restore previous listener")?;
+                    self.advertise();
                 }
             } else if change_endpoint
                 && let (Some(ep), Profile::Plain(client) | Profile::Vault(client)) =
@@ -412,6 +433,9 @@ impl Session {
             self.shutdown().await;
         }
         self.config = next;
+        if restart || old.lan_mdns_enabled != self.config.lan_mdns_enabled {
+            self.advertise();
+        }
         self.clipboard_settings();
         if self.paused() != old.pause_until_ms.is_some() || restart {
             let paused = self.paused();

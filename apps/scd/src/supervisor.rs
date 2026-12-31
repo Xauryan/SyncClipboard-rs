@@ -29,7 +29,7 @@ pub struct Supervisor {
     pub space: SpaceId,
     mode: SpaceMode,
     requests: mpsc::Sender<Request>,
-    running: watch::Receiver<bool>,
+    pub running: watch::Receiver<bool>,
     stop: oneshot::Sender<()>,
     task: JoinHandle<()>,
 }
