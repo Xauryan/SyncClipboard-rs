@@ -1,0 +1,11 @@
+name = "sc-push-relay"
+main = "worker.js"
+compatibility_date = "2025-09-01"
+workers_dev = true
+
+# Set FCM_SERVICE_ACCOUNT and FCM_DEVICES as Worker secrets, never [vars].
+# Pick a namespace ID unique within your Cloudflare account.
+[[ratelimits]]
+name = "WAKE_LIMIT"
+namespace_id = "57101"
+simple = { limit = 6, period = 60 }

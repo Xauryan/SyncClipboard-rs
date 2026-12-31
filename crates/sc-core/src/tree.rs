@@ -2,6 +2,7 @@
 //! of the physical transfer graph before touching the destination.
 mod directory;
 mod materialize;
+pub mod preflight;
 use anyhow::{Context, Result, ensure};
 use directory::Directory;
 pub use materialize::{Target, TreeMaterializer};

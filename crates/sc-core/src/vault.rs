@@ -2,6 +2,7 @@
 //! No device secret, SRK, or recovery seed is serialized without a local seal.
 mod stream;
 pub use stream::wire_len;
+pub mod envelope;
 mod history;
 use anyhow::{Context, Result, ensure};
 use chacha20poly1305::{

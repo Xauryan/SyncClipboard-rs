@@ -761,3 +761,4 @@ pub fn collect(path: &Path, cas: &Cas, now: i64) -> Result<()> {
     sc_storage::sweep_limited(&mut db, cas, 500)?;
     Ok(())
 }
+pub mod cf_html;
