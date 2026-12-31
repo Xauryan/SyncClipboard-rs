@@ -1,133 +1,181 @@
 package dev.syncclip
 
-import android.Manifest
 import android.content.Intent
-import android.content.pm.PackageManager
-import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.distinctUntilChanged
-import org.json.JSONArray
 import org.json.JSONObject
 
-// All activity instances share the engine. Queue even the final hide across
-// recreation. Blocking patch reception must stay off this serial dispatcher.
+// Keep show/hide, lease changes and ordered history actions off the main thread.
 internal class UiActions(private val dispatch: (String) -> Unit) {
     @OptIn(ExperimentalCoroutinesApi::class)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
     fun enqueue(operation: () -> Unit) = scope.launch { operation() }
     fun post(json: String) = enqueue { dispatch(json) }
 }
-private val actions = UiActions { Native.uiSendAction(it) }
+internal val actions = UiActions { Native.uiSendAction(it) }
+
+internal fun control(name: String, payload: Any? = null): JSONObject? {
+    val request = if (payload == null) JSONObject.quote(name) else JSONObject().put(name, payload).toString()
+    return Native.control(request)?.let(::JSONObject)
+}
+
+internal enum class Page(val title: String) {
+    History("剪贴板"), Settings("同步设置"), Devices("设备管理"), Vault("加密空间")
+}
+
+internal class Panel(private val scope: CoroutineScope) {
+    var page by mutableStateOf(Page.History)
+    var state by mutableStateOf(JSONObject())
+    var caps by mutableStateOf<JSONObject?>(null)
+    var pending by mutableStateOf(emptyList<String>())
+    var push by mutableStateOf("仅前台或常规连接同步")
+    var error by mutableStateOf<String?>(null)
+    var busy by mutableStateOf(false)
+    var refresh by mutableIntStateOf(0)
+    var mirror by mutableStateOf(Mirror())
+    val vault get() = state.optJSONObject("vault") ?: JSONObject()
+    val encrypted get() = vault.optBoolean("exists")
+    val admin get() = vault.optBoolean("admin")
+    val paused get() = state.optLong("pause_until_ms") > System.currentTimeMillis()
+
+    fun <T : Any> run(failure: String, work: () -> T?, done: (T) -> Unit = {}) {
+        if (busy) return
+        busy = true
+        scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) { work() }
+                if (result == null || result == false) error = failure else done(result)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                error = failure
+            } finally {
+                busy = false
+                refresh++
+            }
+        }
+    }
+}
 
 class MainActivity : ComponentActivity() {
     private var panelVisible by mutableStateOf(false)
+    private var paired by mutableStateOf(false)
+    private var ready by mutableStateOf(false)
+    private var lease: EngineLifecycle.Lease? = null
     override fun onStart() { super.onStart(); panelVisible = true }
     override fun onStop() {
         panelVisible = false
         if (paired) actions.post("\"WindowHidden\"")
         super.onStop()
     }
+    override fun onDestroy() {
+        actions.enqueue { lease?.close(); lease = null }
+        super.onDestroy()
+    }
 
-    // Only the UI action queue touches this lease, including late completions
-    // during a configuration change. Hide is dispatched before final release.
-    private var lease: EngineLifecycle.Lease? = null
-    private var paired by mutableStateOf(false)
-
-    private fun connect(invitation: String = "", complete: (Boolean) -> Unit) {
+    private fun connect(panel: Panel, open: OpenProfile? = null) {
+        ready = false
         actions.enqueue {
-            if (lease == null) lease = Engine.acquire(applicationContext, invitation)
+            ExportProvider.cleanup(applicationContext)
+            if (lease == null) lease = if (open == null) Engine.acquire(applicationContext) else open(applicationContext)
+            val state = Native.status()?.let(::JSONObject)
             val connected = lease != null
             runOnUiThread {
                 if (!isDestroyed) {
                     paired = connected
-                    complete(connected)
+                    ready = true
+                    panel.state = state ?: JSONObject()
+                    if (state == null) panel.error = "无法读取本机配置，请检查设备存储。"
+                    else if (!connected && open != null) panel.error = if (panel.encrypted)
+                        "无法解锁，请检查口令或本机密钥。" else "配对失败，请检查服务地址、指纹、邀请有效期和空间类型。"
                 }
             }
         }
     }
 
-    override fun onDestroy() {
+    private fun lock(panel: Panel) {
+        ready = false
+        stopService(Intent(this, SyncForegroundService::class.java))
         actions.enqueue {
-            lease?.close()
-            lease = null
+            val locked = Engine.lock()
+            if (locked) lease = null
+            val state = Native.status()?.let(::JSONObject)
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                ready = true
+                if (!locked) panel.error = "无法锁定空间，请重试。"
+                else {
+                    paired = false
+                    panel.mirror = Mirror()
+                    panel.caps = null
+                    panel.pending = emptyList()
+                    panel.page = Page.History
+                    panel.state = state ?: JSONObject()
+                }
+            }
         }
-        super.onDestroy()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         setContent {
-            MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
+            val scope = rememberCoroutineScope()
+            val panel = remember { Panel(scope) }
+            LaunchedEffect(panel.mirror) {
+                panel.mirror.zoom = getSharedPreferences("history", MODE_PRIVATE).getInt("zoom", 100).coerceIn(50, 200)
+            }
+            val sensitive = !paired || panel.encrypted || panel.page == Page.Devices
+            SideEffect {
+                if (sensitive) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
+            val colors = if (isSystemInDarkTheme()) darkColorScheme(primary = Color(0xff81ddc9))
+                else lightColorScheme(primary = Color(0xff006b5b), primaryContainer = Color(0xffb6f1e3))
+            MaterialTheme(colorScheme = colors) {
                 Surface(Modifier.fillMaxSize()) {
-                    var ready by remember { mutableStateOf(false) }
-                    var settings by remember { mutableStateOf(false) }
-                    val mirror = remember { Mirror() }
-                    var capability by remember { mutableStateOf("后台监听未启动") }
-                    DisposableEffect(Unit) {
-                        val unsubscribe = SyncForegroundService.observe { capability = it }
-                        onDispose { unsubscribe() }
-                    }
-                    LaunchedEffect(Unit) { connect { ready = true } }
-                    LaunchedEffect(panelVisible, paired) {
-                        if (!panelVisible || !paired) return@LaunchedEffect
-                        actions.post("\"WindowShown\"").join()
-                        mirror.search()
-                        while (isActive) {
-                            val json = withContext(Dispatchers.IO) { Native.uiPollPatch(30_000) }
-                            if (json == null) { delay(150); continue }
-                            if (json == "\"ShouldExit\"") break
-                            mirror.apply(JSONObject(json))
+                    LaunchedEffect(Unit) { connect(panel) }
+                    if (panelVisible && ready && paired) Observe(panel)
+                    Column(Modifier.safeDrawingPadding().imePadding().padding(horizontal = 16.dp)) {
+                        Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(if (!paired) "SyncClipboard" else panel.page.title,
+                                style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
+                            if (paired && ready) TextButton(onClick = {
+                                panel.page = if (panel.page == Page.History) Page.Settings else Page.History
+                            }) { Text(if (panel.page == Page.History) "设置" else "历史") }
                         }
-                    }
-                    Column(Modifier.safeDrawingPadding().imePadding().padding(horizontal = 18.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                            Text(if (settings || !paired) "同步设置" else "剪贴板", style = MaterialTheme.typography.headlineMedium,
-                                modifier = Modifier.weight(1f).padding(vertical = 18.dp))
-                            if (paired) TextButton(onClick = { settings = !settings }) {
-                                Text(if (settings) "历史" else "设置")
-                            }
-                        }
-                        if (paired) Text("${mirror.status} · $capability", color = MaterialTheme.colorScheme.primary)
-                        when {
-                            !ready -> LinearProgressIndicator(Modifier.fillMaxWidth())
-                            !paired -> Pairing { uri ->
-                                ready = false
-                                connect(uri) { success ->
-                                    ready = true
-                                    if (!success) mirror.message = "配对失败，请检查邀请链接和网络"
+                        if (!ready || panel.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                        if (panelVisible && ready) {
+                            if (!paired) Pairing(panel) { connect(panel, it) }
+                            else {
+                                if (panel.page != Page.History) BackHandler {
+                                    panel.page = if (panel.page == Page.Settings) Page.History else Page.Settings
+                                }
+                                StatusLine(panel)
+                                when (panel.page) {
+                                    Page.History -> History(panel)
+                                    Page.Settings -> Settings(panel)
+                                    Page.Devices -> Devices(panel)
+                                    Page.Vault -> VaultSettings(panel) { lock(panel) }
                                 }
                             }
-                            settings -> {
-                                BackHandler { settings = false }
-                                Settings()
-                            }
-                            else -> History(mirror)
                         }
-                        mirror.message?.let { message ->
-                            AlertDialog(onDismissRequest = { mirror.message = null }, text = { Text(message) },
-                                confirmButton = { TextButton(onClick = { mirror.message = null }) { Text("知道了") } })
+                        (panel.error ?: panel.mirror.message)?.let { message ->
+                            fun clear() { panel.error = null; panel.mirror.message = null }
+                            AlertDialog(onDismissRequest = ::clear, text = { Text(message) },
+                                confirmButton = { TextButton(onClick = ::clear) { Text("知道了") } })
                         }
                     }
                 }
@@ -135,153 +183,77 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    @Composable private fun Pairing(pair: (String) -> Unit) {
-        var uri by remember { mutableStateOf("") }
-        Text("将另一台设备生成的一次性邀请链接粘贴到下方。")
-        OutlinedTextField(uri, { uri = it }, Modifier.fillMaxWidth().padding(vertical = 16.dp),
-            label = { Text("配对邀请") }, singleLine = true, visualTransformation = PasswordVisualTransformation())
-        Button(onClick = { pair(uri.trim()); uri = "" }, enabled = uri.isNotBlank()) { Text("配对此设备") }
-    }
-
-    @Composable private fun Settings() {
-        var root by remember { mutableStateOf(false) }
-        var message by remember { mutableStateOf("") }
-        fun startSync(notifications: Boolean) {
-            startForegroundService(Intent(this@MainActivity, SyncForegroundService::class.java).putExtra("root", root))
-            message = if (notifications) "" else "通知权限未开启，可在此查看同步状态"
-        }
-        val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
-            granted -> startSync(granted)
-        }
-        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Text("后台同步", style = MaterialTheme.typography.titleLarge)
-            Text("启用后会向已配对设备同步本用户的剪贴板。锁定的敏感内容会跳过。仅在你信任的设备上授权。")
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Switch(root, { root = it })
-                Text("允许本次启动申请 Root", Modifier.padding(start = 12.dp))
+    @Composable private fun Observe(panel: Panel) {
+        val mirror = panel.mirror
+        LaunchedEffect(mirror) {
+            actions.post("\"WindowShown\"").join()
+            mirror.search()
+            mirror.filter()
+            while (isActive) {
+                val json = withContext(Dispatchers.IO) { Native.uiPollPatch(30_000) }
+                if (json == null) { delay(150); continue }
+                if (json == "\"ShouldExit\"") break
+                mirror.apply(JSONObject(json))
             }
-            OutlinedButton(onClick = {
-                message = if (ShizukuBackend.requestPermission()) "授权完成后请启动同步" else "请先启动 Shizuku"
-            }) { Text("申请 Shizuku 权限") }
-            Text("优先使用已允许的 Root，其次使用已授权的 Shizuku。没有特权时，可使用磁贴、桌面小组件、系统分享或选中文本。")
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Button(onClick = {
-                    if (Build.VERSION.SDK_INT >= 33 &&
-                        checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                        notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-                    } else startSync(true)
-                }) { Text("启动同步") }
-                OutlinedButton(onClick = {
-                    stopService(Intent(this@MainActivity, SyncForegroundService::class.java))
-                    message = ""
-                }) { Text("停止同步") }
-            }
-            if (message.isNotBlank()) Text(message)
         }
-    }
-
-    @Composable private fun ColumnScope.History(mirror: Mirror) {
-        val list = rememberLazyListState()
-        val scope = rememberCoroutineScope()
-        LaunchedEffect(list) {
-            snapshotFlow { list.firstVisibleItemIndex to list.layoutInfo.visibleItemsInfo.size }
-                .distinctUntilChanged().collect { (first, count) ->
-                    mirror.send("ViewportChanged", JSONObject().put("first_index", first).put("visible_count", count))
+        LaunchedEffect(panel.refresh) {
+            while (isActive) {
+                withContext(Dispatchers.IO) { Native.status()?.let(::JSONObject) }?.let { panel.state = it }
+                if (panel.admin && !panel.paused) {
+                    val list = withContext(Dispatchers.IO) { control("VaultInfo") }
+                        ?.optJSONObject("Vault")?.optJSONArray("pending_devices")
+                    panel.pending = if (list == null) emptyList()
+                        else List(list.length()) { list.getJSONObject(it).getString("device_id") }
                 }
-        }
-        OutlinedTextField(mirror.query, { mirror.query = it; mirror.search() },
-            Modifier.fillMaxWidth().padding(vertical = 12.dp), singleLine = true, label = { Text("搜索历史") })
-        LazyColumn(state = list, modifier = Modifier.weight(1f)) {
-            items(mirror.rows, key = { it.id.toString() }) { row ->
-                ListItem(modifier = Modifier.clickable {
-                    mirror.selected = row.id.toString()
-                    mirror.send("Select", row.id)
-                }, headlineContent = { Text(row.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    supportingContent = { Text(row.preview, maxLines = 3, overflow = TextOverflow.Ellipsis) },
-                    trailingContent = { Text(row.badges) })
-                HorizontalDivider()
+                delay(5000)
             }
-            if (mirror.rows.isEmpty()) item { Text("暂无匹配的记录", Modifier.padding(vertical = 24.dp)) }
         }
-        mirror.rows.firstOrNull { it.id.toString() == mirror.selected }?.let { row ->
-            BackHandler { mirror.selected = null }
-            Card(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
-                Column(Modifier.padding(14.dp)) {
-                    SelectionContainer {
-                        Text(row.preview, Modifier.heightIn(max = 128.dp).verticalScroll(rememberScrollState()))
-                    }
-                    Row {
-                        TextButton(onClick = { mirror.send("ToggleStar", row.id) }) { Text("星标") }
-                        TextButton(onClick = { mirror.send("TogglePin", row.id) }) { Text("置顶") }
-                        TextButton(onClick = {
-                            mirror.send("Activate", JSONObject().put("item_id", row.id).put("plain_text_only", false))
-                        }) { Text("激活") }
-                        TextButton(onClick = {
-                            scope.launch {
-                                val uri = withContext(Dispatchers.IO) { ExportProvider.export(applicationContext, row.hex) }
-                                if (uri == null) { mirror.message = "暂时无法导出此条目"; return@launch }
-                                startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
-                                    type = "application/octet-stream"
-                                    putExtra(Intent.EXTRA_STREAM, uri)
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                }, "分享副本"))
-                            }
-                        }) { Text("分享") }
-                    }
-                }
+        LaunchedEffect(panel.mirror.online, panel.paused) {
+            if (panel.paused) return@LaunchedEffect
+            val caps = withContext(Dispatchers.IO) { control("Capabilities") }?.optJSONObject("Capabilities")
+                ?: return@LaunchedEffect
+            panel.caps = caps
+            val options = caps.optJSONObject("fcm")?.let {
+                PushOptions(it.optString("project_id"), it.optString("application_id"),
+                    it.optString("api_key"), it.optString("gcm_sender_id"))
+            }
+            val server = withContext(Dispatchers.IO) { Engine.serverId() } ?: return@LaunchedEffect
+            (application as? PushProvider)?.configurePush(server, options) { mode ->
+                runOnUiThread { if (!isDestroyed) panel.push = mode }
             }
         }
     }
 }
 
-// Only the native row mirror and transient interaction state live here.
-// The Rust session owns query generation, cursors, ordering and mutations.
-private class RowView(json: JSONObject) {
-    val id: JSONArray = json.getJSONArray("item_id")
-    val hex get() = (0 until id.length()).joinToString("") { "%02x".format(id.getInt(it)) }
-    val preview: String = json.getString("preview")
-    val title: String = if (!json.isNull("title")) json.getString("title") else when (json.getString("kind")) {
-        "Image" -> "图片"
-        "File" -> "文件"
-        else -> "文本"
+@Composable private fun StatusLine(panel: Panel) {
+    val prefix = if (panel.encrypted) "加密空间" else "标准空间"
+    val status = if (panel.paused) "已暂停" else panel.mirror.status
+    Text("$prefix · $status", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
+    if (panel.encrypted && panel.vault.optInt("key_epoch") == 0) {
+        TextButton(onClick = { panel.page = Page.Vault }) {
+            Text(if (panel.admin) "尚未生成内容密钥，前往初始化" else "等待管理员批准 · 查看本机指纹")
+        }
     }
-    val badges = (if (json.getBoolean("pinned")) "↑ " else "") + (if (json.getBoolean("starred")) "★" else "")
+    val device = panel.pending.firstOrNull()
+    if (device != null && !panel.paused) Card(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
+            Text("有 ${panel.pending.size} 台设备申请加入，请与对方核对指纹")
+            Text(device, style = MaterialTheme.typography.bodySmall)
+            Row {
+                TextButton(enabled = !panel.busy, onClick = {
+                    panel.run("审批失败，请刷新后重试。", { control("VaultApprove", device) }) {
+                        panel.pending = panel.pending - device
+                    }
+                }) { Text("指纹一致，批准") }
+                TextButton(onClick = { panel.page = Page.Devices }) { Text("查看全部") }
+            }
+        }
+    }
 }
 
-private class Mirror {
-    val rows = mutableStateListOf<RowView>()
-    var selected by mutableStateOf<String?>(null)
-    var query by mutableStateOf("")
-    var status by mutableStateOf("正在连接…")
-    var message by mutableStateOf<String?>(null)
-    private var revision = 0L
-    private var sequence = 0L
-    fun send(name: String, payload: Any) {
-        actions.post(JSONObject().put(name, payload).toString())
-    }
-    fun search() = send("SetQuery", JSONObject().put("query_id", ++sequence).put("text", query))
-    private fun append(data: JSONArray) {
-        for (i in 0 until data.length()) rows.add(RowView(data.getJSONObject(i)))
-    }
-
-    fun apply(patch: JSONObject) {
-        patch.optJSONObject("StatusUpdated")?.let {
-            status = (if (it.getBoolean("online")) "已连接" else "离线") + " · 待同步 " + it.getLong("pending")
-        }
-        patch.optJSONObject("CommandResult")?.let { if (!it.isNull("error")) message = it.getString("error") }
-        patch.optJSONObject("ResetSnapshot")?.let {
-            revision = it.getLong("revision")
-            rows.clear()
-            append(it.getJSONArray("rows"))
-        }
-        patch.optJSONObject("ApplyPatch")?.let {
-            if (revision != it.getLong("base_revision")) {
-                actions.post("\"RevisionMismatch\"")
-                return
-            }
-            val ops = it.getJSONArray("ops")
-            for (i in 0 until ops.length()) append(ops.getJSONObject(i).getJSONObject("Append").getJSONArray("rows"))
-            revision = it.getLong("new_revision")
-        }
+@Composable internal fun Toggle(title: String, value: Boolean, change: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(title, modifier = Modifier.weight(1f))
+        Switch(value, change)
     }
 }
