@@ -36,7 +36,12 @@ pub fn descriptor(item: &ClipItem) -> Result<(BlobId, u64)> {
 }
 
 pub fn scan(cas: &Cas, path: &Path) -> Result<Scan> {
+    scan_with_limits(cas, path, None)
+}
+
+pub fn scan_with_limits(cas: &Cas, path: &Path, limits: Option<preflight::Limits>) -> Result<Scan> {
     let mut scanner = Scanner {
+        limits,
         cas,
         skipped: Vec::new(),
         size: TreeSize::default(),
@@ -55,6 +60,7 @@ pub fn scan(cas: &Cas, path: &Path) -> Result<Scan> {
 }
 
 struct Scanner<'a> {
+    limits: Option<preflight::Limits>,
     cas: &'a Cas,
     skipped: Vec<PathBuf>,
     size: TreeSize,
@@ -63,6 +69,13 @@ impl Scanner<'_> {
     fn visit(&mut self, dir: Directory, path: &Path, depth: usize) -> Result<(BlobId, u64)> {
         let mut entries = Vec::new();
         for (name, kind) in dir.list()? {
+            if let Some(limits) = self.limits {
+                ensure!(
+                    depth < limits.max_depth
+                        && self.skipped.len() + (self.size.entries as usize) < limits.max_entries,
+                    "directory limits changed"
+                );
+            }
             let Some(is_dir) = kind else {
                 self.skipped.push(path.join(name));
                 continue;
@@ -89,6 +102,12 @@ impl Scanner<'_> {
             bytes: size,
             ..Default::default()
         })?;
+        if let Some(limits) = self.limits {
+            ensure!(
+                size <= limits.max_file_bytes && self.size.bytes <= limits.max_total_bytes,
+                "file limits changed"
+            );
+        }
         let content = if size <= SINGLE_BLOB_LIMIT {
             TreeContent::File {
                 blob: self.cas.import((&mut file).take(size))?,
@@ -204,6 +223,23 @@ impl Graph {
         Ok(size)
     }
 
+    /// Count repeated subtrees by logical expansion, including empty folders.
+    pub fn check_limits(&self, root: BlobId, limits: preflight::Limits) -> Result<()> {
+        let size = self.sizes.get(&root).context("missing tree root")?;
+        ensure!(
+            size.entries <= limits.max_entries as u64
+                && size.depth <= limits.max_depth
+                && size.bytes <= limits.max_total_bytes
+                && self.leaves.values().all(|&n| n <= limits.max_file_bytes)
+                && self
+                    .chunks
+                    .values()
+                    .all(|c| c.size() <= limits.max_file_bytes),
+            "directory over clipboard limits"
+        );
+        Ok(())
+    }
+
     pub fn needed(&self, root: BlobId, known: &HashSet<BlobId>) -> HashSet<BlobId> {
         let mut stack = vec![root];
         let mut needed = HashSet::new();
@@ -256,6 +292,7 @@ mod tests {
         std::fs::write(&path, b"before")?;
         let cas = Cas::new(tmp.path())?;
         let mut scan = Scanner {
+            limits: None,
             cas: &cas,
             skipped: vec![],
             size: TreeSize::default(),

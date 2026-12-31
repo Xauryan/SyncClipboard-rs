@@ -228,3 +228,110 @@ async fn bounded_sync_once_replays_and_releases_the_sleeping_connection() -> Res
     assert!(host.status.borrow().online);
     Ok(())
 }
+
+#[tokio::test]
+async fn clipboard_paths_require_opt_in_and_a_current_head_and_generation() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let server = run_server(root.join("server"), "127.0.0.1:0".parse()?).await?;
+    let mut sender = Client::start(
+        &root.join("sender"),
+        device(&server).await?,
+        Default::default(),
+    )?;
+    let mut receiver = Client::start(
+        &root.join("receiver"),
+        device(&server).await?,
+        Default::default(),
+    )?;
+    wait(&mut sender, |s| s.online).await?;
+    wait(&mut receiver, |s| s.online).await?;
+    let dir = root.join("source");
+    std::fs::create_dir(&dir)?;
+    let path = dir.join("hello.txt");
+    std::fs::write(&path, b"hello")?;
+    let copy_file = || Command::CapturePath(path.clone());
+    let copy_dir = || Command::CapturePath(dir.clone());
+    sender.request(copy_file()).await?;
+    let mut limits = Limits {
+        max_file_bytes: 4,
+        max_depth: 0,
+        ..Default::default()
+    };
+    sender.configure_files(Some(limits));
+    sender.request(copy_file()).await?;
+    limits.max_file_bytes = 5;
+    sender.configure_files(Some(limits));
+    sender.request(copy_dir()).await?;
+    assert_eq!(sender.status.borrow().pending, 0);
+    assert_eq!(sender.status.borrow().cursor, EventSeq::ZERO);
+    assert!(!sender.cas.path(BlobId::digest(b"hello")).exists());
+    receiver.configure_files(Some(limits));
+    sender.request(copy_file()).await?;
+    wait(&mut sender, |s| s.pending == 0 && s.cursor.get() == 1).await?;
+    assert!(
+        sender.writes.borrow().is_none(),
+        "local copy must not be rewritten"
+    );
+    let mut offer = timeout(
+        Duration::from_secs(5),
+        receiver.writes.wait_for(|v| v.is_some()),
+    )
+    .await??
+    .as_ref()
+    .and_then(|w| w.file.clone())
+    .context("file write")?;
+    let _lease = receiver.receive_file(&mut offer).await?;
+    assert_eq!(std::fs::read(&offer.path)?, b"hello");
+    assert!(receiver.current_file(&offer));
+    receiver.clipboard_changed();
+    assert!(
+        !receiver.current_file(&offer),
+        "late publication after local copy"
+    );
+    let before = receiver.status.borrow().cursor;
+    receiver
+        .request(Command::CapturePath(offer.path.clone()))
+        .await?;
+    assert_eq!(receiver.status.borrow().pending, 0);
+    assert_eq!(receiver.status.borrow().cursor, before);
+    limits.max_depth = 1;
+    limits.max_entries = 1;
+    limits.max_total_bytes = 5;
+    sender.configure_files(Some(limits));
+    receiver.configure_files(Some(Limits {
+        max_total_bytes: 4,
+        ..limits
+    }));
+    sender.request(copy_dir()).await?;
+    timeout(Duration::from_secs(5), receiver.writes.changed()).await??;
+    let mut over = receiver
+        .writes
+        .borrow_and_update()
+        .as_ref()
+        .and_then(|w| w.file.clone())
+        .context("oversized directory")?;
+    assert!(over.directory);
+    assert!(receiver.receive_file(&mut over).await.is_err());
+    receiver.configure_files(Some(limits));
+    std::fs::write(&path, b"world")?;
+    sender.request(copy_dir()).await?;
+    timeout(Duration::from_secs(5), receiver.writes.changed()).await??;
+    let mut folder = receiver
+        .writes
+        .borrow_and_update()
+        .as_ref()
+        .and_then(|w| w.file.clone())
+        .context("directory")?;
+    let _folder = receiver.receive_file(&mut folder).await?;
+    assert_eq!(std::fs::read(folder.path.join("hello.txt"))?, b"world");
+    assert!(receiver.current_file(&folder));
+    sender.request(Command::Push("new head".into())).await?;
+    wait(&mut receiver, |s| s.cursor.get() == 4).await?;
+    assert!(
+        !receiver.current_file(&folder),
+        "late publication after remote change"
+    );
+    assert_eq!(std::fs::read(path)?, b"world");
+    Ok(())
+}

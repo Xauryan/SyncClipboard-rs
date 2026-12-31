@@ -1,3 +1,5 @@
+mod clipboard;
+use clipboard::Clipboard;
 mod snapshot;
 #[cfg(test)]
 mod tests;
@@ -7,6 +9,10 @@ use futures_util::{SinkExt, StreamExt};
 use sc_core::vault::{Recovery, StreamKey, wire_len};
 use sc_core::{
     Capture, ContentPolicy, Image, LocalCapture, Notice, SyncCoordinator, Write, files, tree,
+};
+use sc_core::{
+    ClipboardFile,
+    tree::preflight::{Limits, PreflightOutcome, preflight},
 };
 use sc_model::{
     BlobId, ClipItem, EventSeq, HeadRev, IMAGE_LIMIT, ItemId, Mime, OpId, Payload, Representation,
@@ -73,6 +79,8 @@ pub enum Command {
         text: String,
         html: String,
     },
+    CapturePath(PathBuf),
+    Receive(ClipboardFile, PathBuf),
     PushFile(PathBuf),
     PushDir(PathBuf),
     PullDir(PathBuf),
@@ -123,6 +131,7 @@ struct Request {
 
 #[derive(Clone)]
 pub struct Client {
+    clipboard: Arc<Clipboard>,
     requests: mpsc::Sender<Request>,
     actor: tokio::task::AbortHandle,
     sequence: Arc<AtomicU64>,
@@ -269,8 +278,10 @@ impl Client {
                 }
             }
         });
+        let clipboard = Arc::new(Clipboard::new(root)?);
         let actor = tokio::spawn(
             Actor {
+                clipboard: clipboard.clone(),
                 core,
                 transport: transport.clone(),
                 rx,
@@ -291,6 +302,7 @@ impl Client {
         );
         Ok(Self {
             requests,
+            clipboard,
             actor: actor.abort_handle(),
             sequence: Default::default(),
             cas,
@@ -402,6 +414,14 @@ impl Client {
                 "operation unavailable in encrypted spaces"
             );
         }
+        let (command, admission) = if let Command::CapturePath(path) = command {
+            let Some((command, generation, limits)) = self.admit_path(path).await? else {
+                return Ok(String::new());
+            };
+            (command, Some((generation, limits)))
+        } else {
+            (command, None)
+        };
         let command = match command {
             Command::SubmitFile(file, _, name) if vault.is_some() => {
                 files::check_name(&name)?;
@@ -425,7 +445,8 @@ impl Client {
             Command::PushDir(path) => {
                 let cas = self.cas.clone();
                 let (item, graph, skipped) = tokio::task::spawn_blocking(move || -> Result<_> {
-                    let scan = tree::scan(&cas, &path)?;
+                    let scan =
+                        tree::scan_with_limits(&cas, &path, admission.map(|(_, limits)| limits))?;
                     let graph = tree::Graph::load(&cas, tree::descriptor(&scan.item)?.0)?;
                     let skipped = scan
                         .skipped
@@ -469,7 +490,11 @@ impl Client {
             let (command, key, item) = tokio::task::spawn_blocking(move || -> Result<_> {
                 let (mime, name, (key, id, size)) = match &command {
                     Command::PushFile(path) => {
-                        let (file, name, _) = files::open_snapshot(path)?;
+                        let (file, name, size) = files::open_snapshot(path)?;
+                        ensure!(
+                            admission.is_none_or(|(_, l)| size <= l.max_file_bytes),
+                            "file grew during capture"
+                        );
                         (
                             Mime::File,
                             Some(name),
@@ -503,7 +528,14 @@ impl Client {
         } else if bulk {
             tokio::task::spawn_blocking(move || {
                 let item = match &command {
-                    Command::PushFile(path) => files::snapshot(&cas, path)?,
+                    Command::PushFile(path) => {
+                        let (input, name, size) = files::open_snapshot(path)?;
+                        ensure!(
+                            admission.is_none_or(|(_, l)| size <= l.max_file_bytes),
+                            "file grew during capture"
+                        );
+                        files::blob_item(Mime::File, cas.import(input)?, size, Some(name))
+                    }
                     Command::Image(image) => files::store_bytes(&cas, image.mime, &image.bytes)?,
                     Command::Capture { text, .. } | Command::Push(text) => {
                         files::store_bytes(&cas, Mime::Text, text.as_bytes())?
@@ -516,6 +548,11 @@ impl Client {
         } else {
             (command, None)
         };
+        if admission.is_some_and(|(generation, _)| {
+            generation != self.clipboard.generation.load(Ordering::Acquire)
+        }) {
+            return Ok(String::new());
+        }
         let (reply, rx) = oneshot::channel();
         self.requests
             .send(Request {
@@ -541,6 +578,7 @@ struct ImageDownload {
 }
 
 struct Actor {
+    clipboard: Arc<Clipboard>,
     images: JoinSet<ImageDownload>,
     latest_capture: u64,
     core: SyncCoordinator,
@@ -810,7 +848,9 @@ impl Actor {
                         self.core.queue_prepared(item, captured, None, stream)?
                     }
                 }
-                Command::Pull
+                Command::Receive(..) => anyhow::bail!("not connected"),
+                Command::CapturePath(_)
+                | Command::Pull
                 | Command::PullFile(_)
                 | Command::PullDir(_)
                 | Command::PushDir(_)
@@ -948,9 +988,16 @@ impl Actor {
             let _ = reply.send(text.clone().context("head is not available as text"));
         }
         let manual = !self.applies.is_empty();
-        let available = image.is_some() || text.is_some();
-        if (self.core.consume_write(id)? || manual) && available {
+        let wanted = self.core.consume_write(id)? || manual;
+        let file = if wanted && matches!(rep.mime, Mime::File | Mime::Tree) {
+            self.file_offer(id, &item)?
+        } else {
+            None
+        };
+        let available = image.is_some() || text.is_some() || file.is_some();
+        if wanted && available {
             let mut write = self.core.write(text.unwrap_or_default());
+            write.file = file;
             write.image = image;
             write.activated = self.activated.take() == Some(self.core.state()?.head_rev);
             if write.image.is_none() && self.plain_head.take() != Some(self.core.state()?.head_rev)
@@ -1206,8 +1253,10 @@ impl Session {
                         self.syncing=true;
                     } else if matches!(request.command,Command::PurgeItems(_)|Command::Patch{..}|Command::Activate{..}) {
                         self.mutate(actor,request).await?;
+                    } else if let Command::Receive(file,dir)=request.command {
+                        self.receive_file(actor,file,dir,request.reply);
                     } else if let Command::PullDir(dir)=request.command{
-                        self.pull_tree(actor,dir,request.reply);
+                        self.pull_tree(actor,dir,request.reply,None);
                     } else if let Command::PullFile(dir) = request.command {
                         self.pull_file(actor, dir, request.reply);
                     } else {
@@ -1252,11 +1301,13 @@ impl Session {
                             self.uploaded = true;
                         }
                         Transfer::Tree(owner,root,graph,dir,reply)=>{
+                            if reply.is_closed() { continue; }
                             actor.core.pin_tree(owner,&graph,now())?;
                             let cas=actor.core.cas.clone();
                             tokio::task::spawn_blocking(move||{let _=reply.send(materialize_tree(&cas,root,&dir));});
                         }
                         Transfer::File(owner, blob, item, dir, reply) => {
+                            if reply.is_closed() {continue;}
                             actor.core.downloaded(owner, blob)?;
                             actor.update()?;
                             let key=actor.core.stream_key(owner)?;
@@ -1394,7 +1445,7 @@ impl Session {
         });
     }
 
-    fn pull_tree(&mut self, actor: &Actor, dir: PathBuf, reply: Reply) {
+    fn pull_tree(&mut self, actor: &Actor, dir: PathBuf, reply: Reply, limits: Option<Limits>) {
         let selected = (|| -> Result<_> {
             let owner = actor.core.head()?.context("no head")?;
             Ok((owner, tree::descriptor(&actor.core.item(owner)?)?.0))
@@ -1404,7 +1455,11 @@ impl Session {
         self.transfers.spawn(async move {
             let result = async {
                 let (owner, root) = selected?;
-                Ok::<_, anyhow::Error>((owner, root, data.get_tree(&cas, root).await?))
+                Ok::<_, anyhow::Error>((
+                    owner,
+                    root,
+                    data.get_tree_limited(&cas, root, limits).await?,
+                ))
             }
             .await;
             match result {

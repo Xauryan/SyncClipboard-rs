@@ -26,7 +26,7 @@ tokio = { workspace = true, features = ["rt", "macros", "sync", "net", "signal",
 rustix.workspace = true
 futures-util.workspace = true
 zbus = { version = "5", default-features = false, features = ["tokio"] }
-x11rb = { version = "0.13", features = ["xfixes"] }
+x11rb = { version = "0.13", features = ["xfixes", "xtest"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }

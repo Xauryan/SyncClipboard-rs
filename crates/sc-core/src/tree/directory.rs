@@ -49,6 +49,8 @@ mod native {
                     continue;
                 }
                 let stat = statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW)?;
+                #[cfg(target_os = "macos")]
+                ensure!(stat.st_flags & 0x4000_0000 == 0, "cloud placeholder");
                 let kind = match FileType::from_raw_mode(stat.st_mode) {
                     FileType::Directory => Some(true),
                     FileType::RegularFile => Some(false),
@@ -112,6 +114,11 @@ mod native {
             for entry in fs::read_dir(&self.0)? {
                 let entry = entry?;
                 let m = entry.metadata()?;
+                ensure!(
+                    super::super::preflight::windows_skip(m.file_attributes())
+                        != Some(super::super::preflight::SkipReason::CloudPlaceholder),
+                    "cloud placeholder"
+                );
                 let name = entry
                     .file_name()
                     .into_string()

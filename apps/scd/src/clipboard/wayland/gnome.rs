@@ -40,7 +40,7 @@ pub(super) async fn current() -> Result<Read> {
 
 pub(super) async fn run(
     bus: zbus::Connection,
-    reads: Reads,
+    mut reads: Reads,
     mut writes: Writes,
     capability: &watch::Sender<String>,
 ) -> Result<()> {
@@ -65,6 +65,7 @@ pub(super) async fn run(
     loop {
         tokio::select! {
             biased;
+            result = reads.session_changed() => { result?; echo = None; }
             owner = owners.next() => {
                 active = owner.context("clipboard bus disconnected")?.is_some();
                 echo = None;
@@ -72,6 +73,7 @@ pub(super) async fn run(
             }
             event = changes.next(), if active => {
                 event.context("clipboard bus disconnected")?;
+                reads.changed();
                 if !reads.enabled(){echo=None;continue;}
                 let Some(text): Option<String> = bridge_call(proxy.call("ReadText", &())).await? else {
                     echo = None;
@@ -86,7 +88,7 @@ pub(super) async fn run(
             }
             write = writes.recv() => {
                 let Some(write) = write else { return Ok(()) };
-                if !active || write.image.is_some() || !ContentPolicy::default().allows(&write.text, false) {
+                if !active || !reads.valid(&write) || write.image.is_some() || !ContentPolicy::default().allows(&write.text, false) {
                     continue;
                 }
                 echo = bridge_call(proxy.call("WriteText", &(write.text.as_str(),))).await?
@@ -152,6 +154,7 @@ mod tests {
 
     fn write(receipt: u64, text: &str) -> Write {
         Write {
+            file: None,
             receipt,
             activated: false,
             text: text.into(),

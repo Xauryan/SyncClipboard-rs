@@ -37,6 +37,7 @@ async fn native_roundtrip() -> Result<()> {
         sender
             .writes
             .send(Write {
+                file: None,
                 text: text.clone(),
                 receipt: 1,
                 activated: false,
@@ -56,6 +57,7 @@ async fn native_roundtrip() -> Result<()> {
     assert!(png.len() > 65536);
     b.writes
         .send(Write {
+            file: None,
             receipt: 2,
             activated: false,
             text: String::new(),
@@ -71,6 +73,26 @@ async fn native_roundtrip() -> Result<()> {
     };
     assert_eq!(image.mime, Mime::Png);
     assert_eq!(image.bytes.as_ref(), png);
+    let file = std::path::PathBuf::from("/tmp/clipboard 中文 #1.txt");
+    a.writes
+        .send(Write {
+            file: Some(sc_core::ClipboardFile {
+                owner: sc_model::ItemId([7; 32]),
+                head_rev: sc_model::HeadRev(3),
+                generation: 0,
+                directory: false,
+                path: file.clone(),
+            }),
+            receipt: 3,
+            activated: false,
+            text: String::new(),
+            image: None,
+            html: None,
+        })
+        .await?;
+    assert!(
+        matches!(timeout(Duration::from_secs(4),b.reads.recv()).await?,Some(Read::File(path)) if path==file)
+    );
     // Keep the second native owner as an independent observer. Reapplying
     // an unchanged Head must publish a second real selection.
     let dir = tempfile::tempdir()?;

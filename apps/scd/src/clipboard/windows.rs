@@ -17,7 +17,7 @@ use windows_sys::{
             DataExchange::*,
             LibraryLoader::GetModuleHandleW,
             Memory::*,
-            Ole::{CF_DIB, CF_UNICODETEXT},
+            Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT},
         },
         UI::WindowsAndMessaging::*,
     },
@@ -146,7 +146,7 @@ fn messages(
         }
         // Sending the guard also covers cancellation before ready.await finishes.
         let _ = ready.send(CloseOnDrop(window as usize));
-        let png = RegisterClipboardFormatW(w!("PNG"));
+        let formats = Formats::register();
         let exclude = RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
         let history = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
         let cloud = RegisterClipboardFormatW(w!("CanUploadToCloudClipboard"));
@@ -206,11 +206,17 @@ fn messages(
                     let sensitive = sc_core::is_invitation(&write.text);
                     let activated = write.activated;
                     let result = windows_write::commit(
-                        write,
+                        &write,
                         TEXT,
-                        png,
-                        |format, bytes| {
+                        formats.images,
+                        |format, bytes, html| {
                             let guard = Clipboard::open(window)?;
+                            if !reads.valid(&write)
+                                || (write.file.is_some()
+                                    && sequence != GetClipboardSequenceNumber())
+                            {
+                                return Err(io::ErrorKind::Interrupted.into());
+                            }
                             if sensitive {
                                 if exclude == 0 || history == 0 || cloud == 0 {
                                     return Err(io::Error::last_os_error());
@@ -219,10 +225,17 @@ fn messages(
                                 publish(history, &0_u32.to_le_bytes(), false)?;
                                 publish(cloud, &0_u32.to_le_bytes(), false)?;
                             }
-                            let result = publish(format, bytes, !sensitive);
+                            publish(format, bytes, !sensitive)?;
+                            if !html.is_empty() && formats.html != 0 {
+                                publish(formats.html, html, false)?;
+                            }
+                            if let Some(i) = formats.images.iter().position(|&n| n == format)
+                                && formats.aliases[i] != 0
+                            {
+                                publish(formats.aliases[i], bytes, false)?;
+                            }
                             sequence = GetClipboardSequenceNumber();
-                            guard.close()?;
-                            result
+                            guard.close()
                         },
                         paste,
                     );
@@ -245,12 +258,14 @@ fn messages(
                 WM_CLIPBOARDUPDATE => {
                     let current = GetClipboardSequenceNumber();
                     if current == sequence || GetClipboardOwner() == window || !reads.enabled() {
+                        sequence = current;
                         continue;
                     }
+                    reads.changed();
                     if let Ok(guard) = Clipboard::open(window) {
                         sequence = GetClipboardSequenceNumber();
                         if IsClipboardFormatAvailable(exclude) == 0
-                            && let Some(read) = load(png)
+                            && let Some(read) = load(&formats)
                         {
                             drop(guard);
                             if matches!(
@@ -346,8 +361,7 @@ pub(super) fn current() -> Result<Read> {
             exclude != 0 && IsClipboardFormatAvailable(exclude) == 0,
             "sensitive clipboard"
         );
-        load(RegisterClipboardFormatW(w!("PNG")))
-            .ok_or_else(|| anyhow::anyhow!("unsupported clipboard"))
+        load(&Formats::register()).ok_or_else(|| anyhow::anyhow!("unsupported clipboard"))
     }
 }
 
@@ -382,11 +396,78 @@ impl Drop for Clipboard {
     }
 }
 
-fn load(png: u32) -> Option<Read> {
-    if let Some(bytes) = binary(png)
-        && let Some(read) = Read::external(Mime::Png, bytes)
+struct Formats {
+    images: [u32; 3],
+    aliases: [u32; 3],
+    html: u32,
+    effect: u32,
+}
+impl Formats {
+    fn register() -> Self {
+        // SAFETY: Registered format names are static NUL-terminated UTF-16 strings.
+        unsafe {
+            Self {
+                images: [
+                    RegisterClipboardFormatW(w!("PNG")),
+                    RegisterClipboardFormatW(w!("GIF")),
+                    RegisterClipboardFormatW(w!("WebP")),
+                ],
+                aliases: [
+                    0,
+                    RegisterClipboardFormatW(w!("image/gif")),
+                    RegisterClipboardFormatW(w!("image/webp")),
+                ],
+                html: RegisterClipboardFormatW(w!("HTML Format")),
+                effect: RegisterClipboardFormatW(w!("Preferred DropEffect")),
+            }
+        }
+    }
+}
+
+fn load(formats: &Formats) -> Option<Read> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::UI::Shell::DragQueryFileW;
+    // SAFETY: The caller owns the open clipboard until all handles are copied.
+    unsafe {
+        if IsClipboardFormatAvailable(CF_HDROP as u32) != 0 {
+            if formats.effect == 0
+                || (IsClipboardFormatAvailable(formats.effect) != 0
+                    && !windows_write::is_copy(&binary(formats.effect)?))
+            {
+                return None;
+            }
+            let drop = GetClipboardData(CF_HDROP as u32);
+            if drop.is_null() || DragQueryFileW(drop, u32::MAX, null_mut(), 0) != 1 {
+                return None;
+            }
+            let len = DragQueryFileW(drop, 0, null_mut(), 0);
+            if !(1..=32767).contains(&len) {
+                return None;
+            }
+            let mut buf = vec![0; len as usize + 1];
+            if DragQueryFileW(drop, 0, buf.as_mut_ptr(), len + 1) != len {
+                return None;
+            }
+            return Some(Read::File(
+                std::ffi::OsString::from_wide(&buf[..len as usize]).into(),
+            ));
+        }
+    }
+    for (i, mime) in [(1, Mime::Gif), (2, Mime::Webp), (0, Mime::Png)] {
+        for format in [formats.images[i], formats.aliases[i]] {
+            if format != 0
+                && let Some(bytes) = binary(format)
+                && let Some(read) = Read::external(mime, bytes)
+            {
+                return Some(read);
+            }
+        }
+    }
+    if formats.html != 0
+        && let Some(html) = binary(formats.html)
+        && let Some(text) = load_text()
     {
-        return Some(read);
+        return Some(windows_write::rich(text, &html));
     }
     binary(CF_DIB as u32)
         .map(Read::Dib)
@@ -616,6 +697,7 @@ fn modal_menu_drains_writes_and_allows_shutdown() -> Result<()> {
         open_menu();
         let text = "syncclip://pair?v=2&tok=test";
         *pending.lock().expect("slot") = Some(Write {
+            file: None,
             receipt: 1,
             activated: false,
             text: text.into(),

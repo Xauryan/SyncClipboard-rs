@@ -160,6 +160,15 @@ impl Transport {
     }
 
     pub async fn get_tree(&self, cas: &Cas, root: BlobId) -> Result<Graph> {
+        self.get_tree_limited(cas, root, None).await
+    }
+
+    pub(crate) async fn get_tree_limited(
+        &self,
+        cas: &Cas,
+        root: BlobId,
+        limits: Option<sc_core::tree::preflight::Limits>,
+    ) -> Result<Graph> {
         let previous = *self.recent_tree.lock().expect("last directory");
         let cache = cas.clone();
         let known = tokio::task::spawn_blocking(move || {
@@ -197,6 +206,9 @@ impl Transport {
                 }
             })?;
             ensure!(manifests.is_empty(), "unrelated manifests in plan");
+            if let Some(limits) = limits {
+                graph.check_limits(root, limits)?;
+            }
             let mut leaves: HashSet<_> = plan.leaves.into_iter().collect();
             let mut missing = Vec::new();
             for (&id, &size) in &graph.leaves {

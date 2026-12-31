@@ -286,7 +286,7 @@ mod native {
 }
 
 #[cfg(any(windows, test))]
-fn windows_skip(attrs: u32) -> Option<SkipReason> {
+pub(crate) fn windows_skip(attrs: u32) -> Option<SkipReason> {
     const REPARSE_POINT: u32 = 0x400;
     const OFFLINE: u32 = 0x1000;
     const RECALL_ON_OPEN: u32 = 0x0004_0000;

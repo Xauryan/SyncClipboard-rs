@@ -167,6 +167,7 @@ async fn wayland_daemon_sanitizes_html_in_both_directions() -> Result<()> {
     let html = r#"<b onclick="evil()">hello</b><img src="\\evil\smb"><script>evil()</script>"#;
     app.writes
         .send(sc_core::Write {
+            file: None,
             receipt: 1,
             activated: false,
             text: "first".into(),

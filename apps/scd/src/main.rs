@@ -345,6 +345,7 @@ impl Daemon {
                 );
                 self.writes
                     .send(sc_core::Write {
+                        file: None,
                         receipt: 0,
                         activated: false,
                         text: uri,

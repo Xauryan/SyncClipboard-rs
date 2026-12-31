@@ -174,7 +174,29 @@ impl Session {
         self.config.pause_until_ms.is_some()
     }
 
+    fn clipboard_settings(&self) {
+        if let Some(client) = self.client() {
+            let c = &self.config;
+            client.configure_files((c.file_sync_enabled && !self.paused()).then_some(
+                sc_core::tree::preflight::Limits {
+                    max_file_bytes: c.file_sync_max_bytes,
+                    max_total_bytes: c.dir_sync_max_bytes,
+                    max_entries: c.dir_sync_max_entries as usize,
+                    max_depth: if c.dir_sync_enabled {
+                        c.dir_sync_max_depth as usize
+                    } else {
+                        0
+                    },
+                    ..Default::default()
+                },
+            ));
+            #[cfg(target_os = "linux")]
+            scd::clipboard::set_auto_paste(c.auto_paste_enabled);
+        }
+    }
+
     fn attach(&self) {
+        self.clipboard_settings();
         self.capture
             .send_replace(self.client().filter(|_| !self.paused()).cloned());
     }
@@ -390,6 +412,7 @@ impl Session {
             self.shutdown().await;
         }
         self.config = next;
+        self.clipboard_settings();
         if self.paused() != old.pause_until_ms.is_some() || restart {
             let paused = self.paused();
             if paused {

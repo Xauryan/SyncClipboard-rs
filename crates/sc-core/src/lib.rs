@@ -67,8 +67,19 @@ impl ContentPolicy {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipboardFile {
+    pub owner: ItemId,
+    pub head_rev: HeadRev,
+    pub generation: u64,
+    pub directory: bool,
+    // A validated single component until the receiver materializes it.
+    pub path: std::path::PathBuf,
+}
+
 #[derive(Clone, Debug)]
 pub struct Write {
+    pub file: Option<ClipboardFile>,
     pub receipt: u64,
     pub activated: bool,
     pub text: String,
@@ -703,6 +714,7 @@ impl SyncCoordinator {
         self.writes += 1;
         self.receipt = Some((self.writes, BlobId::digest(text.as_bytes())));
         Write {
+            file: None,
             receipt: self.writes,
             activated: false,
             text,

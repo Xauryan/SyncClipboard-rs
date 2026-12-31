@@ -84,7 +84,21 @@ pub fn open_snapshot(path: &Path) -> Result<(impl Read + use<>, String, u64)> {
         .and_then(|n| n.to_str())
         .context("expected UTF-8 file name")?;
     check_name(name)?;
-    ensure!(path.symlink_metadata()?.is_file(), "expected regular file");
+    let meta = path.symlink_metadata()?;
+    ensure!(meta.is_file(), "expected regular file");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(
+            crate::tree::preflight::windows_skip(meta.file_attributes()).is_none(),
+            "cloud placeholder or reparse point"
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        ensure!(meta.st_flags() & 0x4000_0000 == 0, "cloud placeholder");
+    }
     let mut options = File::options();
     options.read(true);
     #[cfg(unix)]

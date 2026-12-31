@@ -11,12 +11,20 @@ use tokio::sync::{mpsc, watch};
 #[allow(unsafe_code)]
 pub mod macos;
 #[cfg(target_os = "linux")]
+mod uri;
+#[cfg(target_os = "linux")]
 mod wayland;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod windows;
 #[cfg(target_os = "linux")]
 mod x11;
+#[cfg(target_os = "linux")]
+static AUTO_PASTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(target_os = "linux")]
+pub fn set_auto_paste(enabled: bool) {
+    AUTO_PASTE.store(enabled, std::sync::atomic::Ordering::Release);
+}
 
 #[cfg(any(windows, test))]
 mod windows_write;
@@ -29,6 +37,7 @@ pub enum Read {
     Wake,
     #[cfg(target_os = "macos")]
     Tiff(Vec<u8>),
+    File(std::path::PathBuf),
     Text(String),
     Rich(String, Vec<u8>),
     Image(Image),
@@ -65,7 +74,14 @@ struct Data {
 #[cfg(target_os = "linux")]
 impl From<Write> for Data {
     fn from(write: Write) -> Self {
-        if let Some(image) = write.image {
+        if let Some(file) = write.file {
+            Self {
+                sensitive: false,
+                mime: Mime::File,
+                bytes: uri::encode(&file.path).into(),
+                html: None,
+            }
+        } else if let Some(image) = write.image {
             Self {
                 sensitive: false,
                 mime: image.mime,
@@ -110,6 +126,7 @@ impl Read {
                     bytes: bytes.into(),
                 }));
             }
+            Self::File(path) => return Some(Command::CapturePath(path)),
             Self::Text(text) => (text, None),
             Self::Rich(text, html) => {
                 if let Some(html) = sanitize(worker, &html).await {
@@ -118,7 +135,7 @@ impl Read {
                 (text, None)
             }
             Self::Image(image) => return Some(Command::Image(image)),
-            Self::Echo(write) if write.image.is_some() => return None,
+            Self::Echo(write) if write.image.is_some() || write.file.is_some() => return None,
             Self::Echo(write) => (write.text, Some(write.receipt)),
             #[cfg(windows)]
             Self::Dib(data) => {
@@ -155,6 +172,39 @@ struct Reads {
     session: Option<watch::Receiver<Option<Client>>>,
 }
 impl Reads {
+    #[cfg(target_os = "linux")]
+    async fn session_changed(&mut self) -> Result<()> {
+        match &mut self.session {
+            Some(s) => Ok(s.changed().await?),
+            None => std::future::pending().await,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn encrypted(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.borrow().as_ref().is_some_and(Client::encrypted))
+    }
+
+    fn changed(&self) {
+        if let Some(session) = &self.session
+            && let Some(c) = session.borrow().as_ref()
+        {
+            c.clipboard_changed();
+        }
+    }
+    fn valid(&self, write: &Write) -> bool {
+        if write.receipt == 0 && write.file.is_none() {
+            return true;
+        }
+        self.session.as_ref().is_none_or(|session| {
+            session
+                .borrow()
+                .as_ref()
+                .is_some_and(|c| write.file.as_ref().is_none_or(|file| c.current_file(file)))
+        })
+    }
     fn enabled(&self) -> bool {
         self.session.as_ref().is_none_or(|session| {
             session
@@ -232,12 +282,25 @@ impl ClipboardPort {
         worker: &Worker,
     ) -> Result<()> {
         let mut current = sessions.borrow_and_update().clone();
+        let mut transfers = tokio::task::JoinSet::<Option<(Write, tempfile::TempDir)>>::new();
+        // Retain only the active and immediately preceding paste targets.
+        let mut cache = std::collections::VecDeque::new();
         loop {
             tokio::select! {
                 biased;
                 changed=sessions.changed()=>{
                     changed?;
+                    transfers.abort_all();
+                    cache.clear();
                     current=sessions.borrow_and_update().clone();
+                }
+                Some(Ok(Some((write,dir))))=transfers.join_next(), if !transfers.is_empty()=>{
+                    if let Some(client) = &current && write.file.as_ref().is_some_and(|file| client.current_file(file))
+                        && !sessions.has_changed()? && !client.writes.has_changed()? {
+                        self.writes.send(write).await?;
+                        cache.push_back(dir);
+                        if cache.len() > 2 { cache.pop_front(); }
+                    }
                 }
                 read=self.reads.recv()=>{
                     let Some(read)=read else {return Ok(())};
@@ -248,6 +311,10 @@ impl ClipboardPort {
                         continue;
                     }
                     let Some(client)=&current else {continue};
+                    if !matches!(read,Read::Echo(_)) {
+                        client.clipboard_changed();
+                        transfers.abort_all();
+                    }
                     if let Some(command)=prepare(read,worker,client.encrypted()).await
                         && !sessions.has_changed()? && let Err(error)=client.request(command).await{
                         eprintln!("capture: {error}");
@@ -258,9 +325,18 @@ impl ClipboardPort {
                     None=>std::future::pending().await,
                 }}=>{
                     if result.is_err() { current=None; continue; }
+                    transfers.abort_all();
                     let Some(client)=&mut current else{continue};
                     let next=client.writes.borrow_and_update().clone();
                     if let Some(mut write)=next {
+                        if write.file.is_some() {
+                            let client = client.clone();
+                            transfers.spawn(async move {
+                                let cache = client.receive_file(write.file.as_mut()?).await.ok()?;
+                                Some((write,cache))
+                            });
+                            continue;
+                        }
                         if client.encrypted(){write.html=None;}
                         if let Some(html)=write.html.take(){write.html=sanitize(worker,html.as_bytes()).await;}
                         #[cfg(windows)]
@@ -384,6 +460,7 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             let data = Data::from(Write {
+                file: None,
                 receipt: 0,
                 activated: false,
                 text: text.into(),

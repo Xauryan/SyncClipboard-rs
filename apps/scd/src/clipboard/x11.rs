@@ -13,6 +13,7 @@ use x11rb::{
         Event,
         xfixes::{ConnectionExt as _, SelectionEventMask},
         xproto::*,
+        xtest::ConnectionExt as _,
     },
     rust_connection::RustConnection,
     wrapper::ConnectionExt as _,
@@ -24,6 +25,8 @@ x11rb::atom_manager! {
         TEXT: b"text/plain;charset=utf-8",
         PNG: b"image/png", JPEG: b"image/jpeg", GIF: b"image/gif", WEBP: b"image/webp", HTML: b"text/html",
         SENSITIVE: b"x-kde-passwordManagerHint",
+        URI: b"text/uri-list",
+        GNOME: b"x-special/gnome-copied-files",
     }
 }
 
@@ -53,7 +56,7 @@ struct Selection {
 }
 
 pub(super) async fn run(
-    reads: Reads,
+    mut reads: Reads,
     mut writes: Writes,
     state: &watch::Sender<String>,
 ) -> Result<()> {
@@ -74,12 +77,26 @@ pub(super) async fn run(
         eprintln!("X11 hotkey: {e}");
     }
     let fd = monitor(conn.stream().as_fd())?;
+    let mut private = false;
+    let mut target = None;
+    let mut owner = conn.get_selection_owner(atoms.CLIPBOARD)?.reply()?.owner;
+    let mut timestamp = CURRENT_TIME;
     state.send_replace("x11".into());
     loop {
         while let Some(event) = selection.conn.poll_for_event()? {
             if matches!(event, Event::KeyPress(_)) {
+                target = Some(selection.conn.get_input_focus()?.reply()?.focus);
                 reads.sender.send(Read::Show).await?;
                 continue;
+            }
+            if let Event::XfixesSelectionNotify(e) = &event
+                && e.selection == atoms.CLIPBOARD
+            {
+                owner = e.owner;
+                timestamp = e.selection_timestamp;
+                if owner != window {
+                    reads.changed();
+                }
             }
             if !reads.enabled() {
                 selection.incoming = None;
@@ -96,12 +113,33 @@ pub(super) async fn run(
         }
         selection.conn.flush()?;
         tokio::select! {
+            biased;
+            result = reads.session_changed() => {
+                result?;
+                selection.incoming = None;
+                if private {
+                    selection.data = None;
+                    selection.outgoing.clear();
+                    private = false;
+                }
+            }
             ready = fd.readable() => ready?.clear_ready(),
             write = writes.recv() => {
                 let Some(write) = write else { return Ok(()) };
+                if !reads.valid(&write) { continue; }
+                let time = if write.file.is_some() {
+                    if selection.conn.get_selection_owner(atoms.CLIPBOARD)?.reply()?.owner != owner || !reads.valid(&write) {continue;}
+                    timestamp
+                } else {CURRENT_TIME};
+                let paste = write.activated && AUTO_PASTE.load(std::sync::atomic::Ordering::Acquire);
                 selection.incoming = None;
+                selection.conn.set_selection_owner(window,atoms.CLIPBOARD,time)?.check()?;
+                if selection.conn.get_selection_owner(atoms.CLIPBOARD)?.reply()?.owner != window {continue;}
+                private = reads.encrypted();
                 selection.data = Some(write.into());
-                selection.conn.set_selection_owner(window, atoms.CLIPBOARD, CURRENT_TIME)?.check()?;
+                if paste && let Err(e) = selection.paste(target.take()).await {
+                    eprintln!("X11 auto-paste: {e}");
+                }
             }
         }
     }
@@ -157,6 +195,94 @@ impl Selection {
         ))
     }
 
+    async fn paste(&self, target: Option<Window>) -> Result<()> {
+        let conn = &self.conn;
+        let focus = || -> Result<_> { Ok(conn.get_input_focus()?.reply()?.focus) };
+        let window = target.unwrap_or(focus()?);
+        if window <= 1 {
+            return Ok(());
+        }
+        let mut terminal = false;
+        let mut parent = window;
+        for _ in 0..8 {
+            let class = conn
+                .get_property(false, parent, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)?
+                .reply()?;
+            if !class.value.is_empty() {
+                if class.value.split(|&c| c == 0).any(|s| {
+                    s.eq_ignore_ascii_case(b"sc-ui-linux")
+                        || s.eq_ignore_ascii_case(b"syncclipboard")
+                }) {
+                    return Ok(());
+                }
+                terminal = is_terminal(&class.value);
+                break;
+            }
+            parent = conn.query_tree(parent)?.reply()?.parent;
+            if parent == NONE {
+                break;
+            }
+        }
+        let min = conn.setup().min_keycode;
+        let keys = conn
+            .get_keyboard_mapping(min, conn.setup().max_keycode - min + 1)?
+            .reply()?;
+        let key = |symbol| {
+            keys.keysyms
+                .chunks(keys.keysyms_per_keycode as usize)
+                .position(|row| row.first() == Some(&symbol))
+                .map(|n| n as u8 + min)
+        };
+        let (Some(ctrl), Some(v)) = (key(0xffe3), key(b'v' as u32)) else {
+            return Ok(());
+        };
+        let mut chord = vec![ctrl];
+        if terminal {
+            let Some(shift) = key(0xffe1) else {
+                return Ok(());
+            };
+            chord.push(shift);
+        }
+        chord.push(v);
+        let modifiers = conn.get_modifier_mapping()?.reply()?.keycodes;
+        for _ in 0..30 {
+            let state = conn.query_keymap()?.reply()?.keys;
+            if modifiers
+                .iter()
+                .chain([&v])
+                .any(|&c| c != 0 && state[(c / 8) as usize] & (1 << (c % 8)) != 0)
+                || focus()? != window
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                continue;
+            }
+            if conn
+                .get_selection_owner(self.atoms.CLIPBOARD)?
+                .reply()?
+                .owner
+                != self.window
+                || focus()? != window
+            {
+                return Ok(());
+            }
+            // Queue all releases before checking replies. No copy chord is synthesized.
+            let mut requests = Vec::new();
+            for (kind, code) in chord
+                .iter()
+                .map(|c| (KEY_PRESS_EVENT, c))
+                .chain(chord.iter().rev().map(|c| (KEY_RELEASE_EVENT, c)))
+            {
+                requests.push(conn.xtest_fake_input(kind, *code, CURRENT_TIME, NONE, 0, 0, 0)?);
+            }
+            conn.flush()?;
+            for request in requests {
+                request.check()?;
+            }
+            break;
+        }
+        Ok(())
+    }
+
     fn formats(&self) -> [(Atom, Mime); 6] {
         let a = self.atoms;
         [
@@ -171,6 +297,9 @@ impl Selection {
 
     fn offered(&self, atom: Atom) -> Option<Arc<[u8]>> {
         let data = self.data.as_ref()?;
+        if data.mime == Mime::File {
+            return (atom == self.atoms.URI).then(|| data.bytes.clone());
+        }
         if atom == self.atoms.SENSITIVE && data.sensitive {
             return Some(Arc::from(b"secret".as_slice()));
         }
@@ -208,6 +337,10 @@ impl Selection {
     }
 
     fn decode(&self, target: Atom, data: Vec<u8>) -> Reply {
+        if target == self.atoms.URI || target == self.atoms.GNOME {
+            return uri::parse(&data, target == self.atoms.GNOME)
+                .map_or(Reply::Rejected("unsupported file selection"), Reply::Data);
+        }
         self.formats()
             .into_iter()
             .find(|(atom, _)| *atom == target)
@@ -245,7 +378,11 @@ impl Selection {
                     if targets.contains(&a.SENSITIVE) {
                         return Ok(Reply::Rejected("sensitive clipboard"));
                     }
-                    if let Some((target, _)) = self
+                    if targets.contains(&a.GNOME) {
+                        self.convert(a.GNOME)?;
+                    } else if targets.contains(&a.URI) {
+                        self.convert(a.URI)?;
+                    } else if let Some((target, _)) = self
                         .formats()
                         .into_iter()
                         .find(|(t, _)| targets.contains(t))
@@ -340,11 +477,11 @@ impl Selection {
             property = NONE;
         } else if e.target == a.TARGETS {
             let mut targets = vec![a.TARGETS];
-            for target in self
-                .formats()
-                .map(|(atom, _)| atom)
-                .into_iter()
-                .chain([a.HTML, a.SENSITIVE])
+            for target in
+                self.formats()
+                    .map(|(atom, _)| atom)
+                    .into_iter()
+                    .chain([a.HTML, a.SENSITIVE, a.URI])
             {
                 if self.offered(target).is_some() {
                     targets.push(target);
@@ -417,6 +554,54 @@ impl Selection {
         )?;
         Ok(())
     }
+}
+
+fn is_terminal(wm_class: &[u8]) -> bool {
+    const TERMINALS: &[&str] = &[
+        "alacritty",
+        "kitty",
+        "foot",
+        "footclient",
+        "wezterm",
+        "org.wezfurlong.wezterm",
+        "konsole",
+        "gnome-terminal",
+        "gnome-terminal-server",
+        "gnome-terminal-window",
+        "xterm",
+        "uxterm",
+        "st",
+        "st-256color",
+        "xfce4-terminal",
+        "tilix",
+        "org.gnome.console",
+        "kgx",
+        "urxvt",
+        "ghostty",
+        "com.mitchellh.ghostty",
+    ];
+    wm_class.split(|&b| b == 0).any(|field| {
+        TERMINALS
+            .iter()
+            .any(|s| field.eq_ignore_ascii_case(s.as_bytes()))
+    })
+}
+
+#[test]
+fn terminal_matching_uses_complete_class_fields() {
+    for name in [
+        "Alacritty",
+        "kitty",
+        "foot",
+        "org.wezfurlong.wezterm",
+        "Konsole",
+        "Gnome-terminal",
+        "XTerm",
+        "st",
+    ] {
+        assert!(is_terminal(format!("app\0{name}\0").as_bytes()));
+    }
+    assert!(!is_terminal(b"test\0firefox\0"));
 }
 
 fn hotkey(conn: &RustConnection, root: Window) -> Result<()> {
@@ -495,5 +680,64 @@ async fn current_rejects_unusable_selections_promptly() -> Result<()> {
             "{reason}"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated Xvfb display with XTEST"]
+async fn xtest_pastes_only_to_the_saved_focus_and_selects_the_terminal_chord() -> Result<()> {
+    let (selection, root) = Selection::open()?;
+    let conn = &selection.conn;
+    let target = conn.generate_id()?;
+    conn.create_window(
+        0,
+        target,
+        root,
+        0,
+        0,
+        4,
+        4,
+        0,
+        WindowClass::INPUT_ONLY,
+        0,
+        &CreateWindowAux::new().event_mask(EventMask::KEY_PRESS | EventMask::KEY_RELEASE),
+    )?
+    .check()?;
+    conn.map_window(target)?.check()?;
+    conn.set_input_focus(InputFocus::PARENT, target, CURRENT_TIME)?
+        .check()?;
+    conn.set_selection_owner(selection.window, selection.atoms.CLIPBOARD, CURRENT_TIME)?
+        .check()?;
+    for (class, expected) in [
+        ("editor", vec![0xffe3, 0x76]),
+        ("Alacritty", vec![0xffe3, 0xffe1, 0x76]),
+    ] {
+        conn.change_property8(
+            PropMode::REPLACE,
+            target,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            format!("test\0{class}\0").as_bytes(),
+        )?
+        .check()?;
+        selection.paste(Some(target)).await?;
+        let mut presses = Vec::new();
+        let mut releases = Vec::new();
+        while let Some(event) = conn.poll_for_event()? {
+            let (detail, out) = match event {
+                Event::KeyPress(e) => (e.detail, &mut presses),
+                Event::KeyRelease(e) => (e.detail, &mut releases),
+                _ => continue,
+            };
+            out.push(conn.get_keyboard_mapping(detail, 1)?.reply()?.keysyms[0]);
+        }
+        assert_eq!(presses, expected);
+        releases.reverse();
+        assert_eq!(releases, presses);
+    }
+    conn.set_input_focus(InputFocus::POINTER_ROOT, root, CURRENT_TIME)?
+        .check()?;
+    selection.paste(Some(target)).await?;
+    assert!(conn.poll_for_event()?.is_none());
     Ok(())
 }

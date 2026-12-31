@@ -4,7 +4,7 @@ use sc_core::ContentPolicy;
 use std::{
     collections::HashMap,
     os::fd::{AsFd, AsRawFd, OwnedFd},
-    sync::Arc,
+    sync::{Arc, Weak},
     time::Duration,
 };
 use tokio::{
@@ -26,6 +26,9 @@ const IMAGES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"]
 
 impl Data {
     fn for_type(&self, name: &str) -> Option<Arc<[u8]>> {
+        if self.mime == Mime::File {
+            return (name == uri::LIST).then(|| self.bytes.clone());
+        }
         if self.sensitive && name == "x-kde-passwordManagerHint" {
             return Some(Arc::from(b"secret".as_slice()));
         }
@@ -65,7 +68,10 @@ impl State {
         match self.sampling {
             Sampling::Taken => return None,
             Sampling::Once => self.sampling = Sampling::Taken,
-            Sampling::Monitor => self.cancel_read(),
+            Sampling::Monitor => {
+                self.reads.changed();
+                self.cancel_read();
+            }
         }
         let formats = self.offers.remove(&id?)?;
         if !self.reads.enabled() {
@@ -77,20 +83,28 @@ impl State {
         {
             return None;
         }
-        let mime = IMAGES
+        let mime = [uri::GNOME, uri::LIST]
             .iter()
+            .chain(IMAGES.iter())
             .chain(TEXT.iter())
             .find_map(|name| formats.iter().find(|s| s.eq_ignore_ascii_case(name)))?
             .clone();
         let (writer, reader) = pipe::pipe().ok()?;
         let writer = writer.into_blocking_fd().ok()?;
         let reads = self.reads.sender.clone();
+        let files = [uri::GNOME, uri::LIST]
+            .iter()
+            .find(|s| s.eq_ignore_ascii_case(&mime))
+            .copied();
         let kind = mime
             .to_ascii_lowercase()
             .parse::<Mime>()
             .unwrap_or(Mime::Text);
         let mut pipes = vec![(mime, writer)];
-        let html = if kind == Mime::Text && formats.iter().any(|s| s == Mime::Html.as_str()) {
+        let html = if files.is_none()
+            && kind == Mime::Text
+            && formats.iter().any(|s| s == Mime::Html.as_str())
+        {
             let (writer, reader) = pipe::pipe().ok()?;
             pipes.push((Mime::Html.as_str().into(), writer.into_blocking_fd().ok()?));
             Some(reader)
@@ -98,6 +112,14 @@ impl State {
             None
         };
         self.reading = Some(tokio::spawn(async move {
+            if let Some(format) = files {
+                if let Some(bytes) = read_pipe(reader, 65536).await
+                    && let Some(read) = uri::parse(&bytes, format == uri::GNOME)
+                {
+                    let _ = reads.send(read).await;
+                }
+                return;
+            }
             let cap = if kind.compressed_media() {
                 IMAGE_LIMIT
             } else {
@@ -183,12 +205,12 @@ macro_rules! handlers {
             }
         }
 
-        impl Dispatch<Source, Arc<Data>> for State {
-            fn event(_: &mut State, p: &Source, event: source::Event, data: &Arc<Data>,
+        impl Dispatch<Source, Weak<Data>> for State {
+            fn event(_: &mut State, p: &Source, event: source::Event, data: &Weak<Data>,
                      _: &Connection, _: &QueueHandle<Self>) {
                 match event {
                     source::Event::Send { mime_type, fd } => {
-                        let Some(bytes) = data.for_type(&mime_type) else { return };
+                        let Some(bytes) = data.upgrade().and_then(|d|d.for_type(&mime_type)) else { return };
                         tokio::spawn(async move {
                             if let Ok(mut writer) = pipe::Sender::from_owned_fd(fd) {
                                 let _ = timeout(Duration::from_secs(10), writer.write_all(&bytes)).await;
@@ -202,9 +224,9 @@ macro_rules! handlers {
         }
 
         pub(super) fn publish(manager: &Manager, device: &Device, q: &QueueHandle<State>,
-                              data: Arc<Data>, marker: &str) {
-            let source = manager.create_data_source(q, data.clone());
-            if data.mime == Mime::Text {
+                              data: &Arc<Data>, marker: &str) {
+            let source = manager.create_data_source(q, Arc::downgrade(data));
+            if data.mime == Mime::File { source.offer(uri::LIST.into()); } else if data.mime == Mime::Text {
                 for mime in TEXT { source.offer(mime.into()); }
                 if data.html.is_some() { source.offer(Mime::Html.as_str().into()); }
             } else { source.offer(data.mime.as_str().into()); }
@@ -321,6 +343,8 @@ async fn listen(
             fd.as_raw_fd()
         ),
     };
+    let mut published = None;
+    let mut private = false;
     capability.send_replace(name.into());
     loop {
         queue.dispatch_pending(&mut state)?;
@@ -338,6 +362,15 @@ async fn listen(
             continue;
         };
         tokio::select! {
+            biased;
+            result = state.reads.session_changed() => {
+                result?;
+                state.cancel_read();
+                if private {
+                    published.take();
+                    private = false;
+                }
+            }
             ready = fd.readable() => {
                 ready?.clear_ready();
                 match guard.read() {
@@ -349,8 +382,10 @@ async fn listen(
             write = writes.recv() => {
                 drop(guard);
                 let Some(write) = write else { return Ok(()) };
+                if !state.reads.valid(&write) { continue; }
                 state.cancel_read();
-                let data = Arc::new(Data::from(write));
+                private = state.reads.encrypted();
+                let data = published.insert(Arc::new(Data::from(write)));
                 match &backend {
                     Backend::Ext(m, d) => ext::publish(m, d, &q, data, &state.marker),
                     Backend::Wlr(m, d) => wlr::publish(m, d, &q, data, &state.marker),
@@ -423,7 +458,7 @@ async fn current_rejects_unusable_selections_promptly() -> Result<()> {
                 bytes: Arc::from(b"text".as_slice()),
                 html: None,
             });
-            ext::publish(&manager, &device, &q, data, &state.marker);
+            ext::publish(&manager, &device, &q, &data, &state.marker);
         } else {
             device.set_selection(None);
         }

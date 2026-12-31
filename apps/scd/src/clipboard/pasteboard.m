@@ -34,6 +34,19 @@ static void sample(void) {
             observed = change;
             return;
         }
+        if ([available containsObject:NSPasteboardTypeFileURL]) {
+            NSArray *items = board.pasteboardItems;
+            if (items.count != 1) { observed = change; return; }
+            NSString *value = [items.firstObject stringForType:NSPasteboardTypeFileURL];
+            NSURL *url = value ? [NSURL URLWithString:value] : nil;
+            if (!url.isFileURL || (url.host.length && ![url.host isEqualToString:@"localhost"])) {
+                observed = change;
+                return;
+            }
+            const char *path = url.fileSystemRepresentation;
+            if (path && board.changeCount == change && sink(9, path, strlen(path))) observed = change;
+            return;
+        }
         NSArray *types = @[NSPasteboardTypePNG, @"public.jpeg", @"com.compuserve.gif",
                            @"org.webmproject.webp", NSPasteboardTypeTIFF, NSPasteboardTypeString];
         NSString *type = [board availableTypeFromArray:types];
@@ -106,12 +119,25 @@ void sc_mac_install(Sink callback) {
     });
 }
 
-void sc_mac_write(int kind, const void *bytes, size_t len, const void *html, size_t htmlLen) {
+void sc_mac_write(int kind, const void *bytes, size_t len, const void *html, size_t htmlLen, const void *write) {
     @autoreleasepool {
         NSData *data = [NSData dataWithBytes:bytes length:len];
         NSData *markup = htmlLen ? [NSData dataWithBytes:html length:htmlLen] : nil;
-        dispatch_async(dispatch_get_main_queue(), ^{
+        // The daemon calls from its worker thread. Verify both the session
+        // and the native change counter on the main thread at publication.
+        dispatch_sync(dispatch_get_main_queue(), ^{
             NSPasteboard *board = NSPasteboard.generalPasteboard;
+            if (!sink(10, write, 0)) return;
+            if (kind == 9) {
+                if (board.changeCount != observed) return;
+                NSString *path = [NSFileManager.defaultManager stringWithFileSystemRepresentation:data.bytes length:data.length];
+                if (!path) return;
+                NSURL *url = [NSURL fileURLWithPath:path];
+                if (board.changeCount != observed || !sink(10, write, 0)) return;
+                [board clearContents];
+                if ([board writeObjects:@[url]]) observed = board.changeCount;
+                return;
+            }
             NSArray *types = @[NSPasteboardTypePNG, @"public.jpeg", @"com.compuserve.gif",
                                @"org.webmproject.webp", NSPasteboardTypeTIFF, NSPasteboardTypeString];
             NSInteger change = [board clearContents];
