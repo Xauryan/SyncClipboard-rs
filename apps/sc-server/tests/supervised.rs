@@ -47,13 +47,14 @@ fn supervised_binary_bootstrap_and_offline_invite() -> Result<()> {
     let Message::LocalInvitation { token, .. } = read()? else {
         anyhow::bail!("bootstrap")
     };
-    input.write_all(
-        &Message::IssueInvitation {
+    let issue = |ttl_secs| {
+        Message::IssueInvitation {
             endpoint: address.clone(),
-            ttl_secs: 300,
+            ttl_secs,
         }
-        .frame()?,
-    )?;
+        .frame()
+    };
+    input.write_all(&issue(300)?)?;
     assert!(matches!(read()?, Message::LocalInvitation { .. }));
     let invite = Command::new(env!("CARGO_BIN_EXE_sc-server"))
         .arg("invite")
@@ -65,6 +66,15 @@ fn supervised_binary_bootstrap_and_offline_invite() -> Result<()> {
     assert!(invite.status.success());
     let uri = PairingUri::parse(std::str::from_utf8(&invite.stdout)?.trim())?;
     assert_eq!((uri.space_id, uri.pin), (space_id, spki_pin));
+    input.write_all(&issue(0)?)?;
+    assert!(matches!(read()?, Message::Rejected { code: 400 }));
+    // Bootstrap, one supervised invite and one CLI invite are already active.
+    for _ in 3..10 {
+        input.write_all(&issue(300)?)?;
+        assert!(matches!(read()?, Message::LocalInvitation { .. }));
+    }
+    input.write_all(&issue(300)?)?;
+    assert!(matches!(read()?, Message::Rejected { code: 429 }));
     drop(input);
     stdout.read_to_end(&mut output)?;
     let result = child.wait_with_output()?;

@@ -1,8 +1,9 @@
 use super::*;
 use std::collections::HashMap;
+use tokio::sync::watch;
 use zbus::{Connection, connection::Builder, zvariant::Value};
 
-struct Tray;
+struct Tray(watch::Receiver<Option<Client>>);
 
 #[zbus::interface(name = "org.kde.StatusNotifierItem")]
 impl Tray {
@@ -31,10 +32,14 @@ impl Tray {
         zbus::zvariant::ObjectPath::from_static_str_unchecked("/MenuBar")
     }
     fn activate(&self, _x: i32, _y: i32) {
-        dispatch(HISTORY);
+        if let Some(client) = self.0.borrow().as_ref() {
+            show(client);
+        } else {
+            dispatch(HISTORY);
+        }
     }
-    fn secondary_activate(&self, _x: i32, _y: i32) {
-        dispatch(HISTORY);
+    fn secondary_activate(&self, x: i32, y: i32) {
+        self.activate(x, y);
     }
 }
 
@@ -60,11 +65,11 @@ async fn notify(bus: &Connection, summary: &str) -> zbus::Result<()> {
     Ok(())
 }
 
-pub async fn integrate() -> zbus::Result<()> {
+pub async fn integrate(active: watch::Receiver<Option<Client>>) -> zbus::Result<()> {
     let mut state = TRAY_STATE.subscribe();
     let menu = Menu::default();
     let bus = Builder::session()?
-        .serve_at("/StatusNotifierItem", Tray)?
+        .serve_at("/StatusNotifierItem", Tray(active))?
         .serve_at("/MenuBar", menu)?
         .build()
         .await?;
@@ -269,7 +274,7 @@ async fn private_bus_exports_menu_and_live_layout() -> anyhow::Result<()> {
     let mut lines = BufReader::new(child.stdout.take().context("bus pipe")?).lines();
     let address = lines.next_line().await?.context("session address")?;
     let server = Builder::address(address.as_str())?
-        .serve_at("/StatusNotifierItem", Tray)?
+        .serve_at("/StatusNotifierItem", Tray(watch::channel(None).1))?
         .serve_at("/MenuBar", Menu::default())?
         .build()
         .await?;

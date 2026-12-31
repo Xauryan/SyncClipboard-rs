@@ -178,6 +178,8 @@ impl Daemon {
                     tray,
                 )
             };
+            // Keep observing the client and settings during a retry backoff.
+            let mut retry_at = None;
             loop {
                 let event = if let Some(status) = &mut status {
                     let s = status.borrow_and_update();
@@ -212,12 +214,20 @@ impl Daemon {
                         Some(s)=>s.changed().await,
                         None=>std::future::pending().await,
                     }}=>result?,
-                    _=resume_timer(deadline)=>{
-                        let mut session=self.session.lock().await;
-                        if session.config.pause_until_ms==deadline{
-                            let mut config=session.config.clone();
-                            config.pause_until_ms=None;
-                            session.configure(&self.root,config).await?;
+                    _ = async {
+                        match retry_at {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => resume_timer(deadline).await,
+                        }
+                    } => {
+                        let mut session = self.session.lock().await;
+                        if session.config.pause_until_ms != deadline { break; }
+                        let mut config = session.config.clone();
+                        config.pause_until_ms = None;
+                        if let Err(error) = session.configure(&self.root, config).await {
+                            eprintln!("automatic resume: {error:#}");
+                            retry_at = Some(tokio::time::Instant::now() + Duration::from_secs(5));
+                            continue;
                         }
                         break;
                     }
@@ -480,12 +490,16 @@ impl Daemon {
 async fn resume_timer(deadline: Option<i64>) {
     match deadline {
         None | Some(i64::MAX) => std::future::pending().await,
-        Some(end) => {
-            tokio::time::sleep(Duration::from_millis(
-                end.saturating_sub(session::now_ms()).max(0) as u64,
-            ))
-            .await
-        }
+        Some(end) => loop {
+            // Bound each Instant addition, not the persisted pause deadline.
+            const MAX_WAIT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+            let remaining =
+                Duration::from_millis(end.saturating_sub(session::now_ms()).max(0) as u64);
+            tokio::time::sleep(remaining.min(MAX_WAIT)).await;
+            if remaining <= MAX_WAIT {
+                return;
+            }
+        },
     }
 }
 
@@ -504,8 +518,9 @@ async fn daemon(
     let daemon = Arc::new(Daemon::new(root, session, &port));
     #[cfg(target_os = "linux")]
     if !mock {
+        let tray = active.clone();
         tokio::spawn(async move {
-            if let Err(e) = scd::desktop::integrate().await {
+            if let Err(e) = scd::desktop::integrate(tray).await {
                 eprintln!("desktop bus: {e}");
             }
         });
@@ -573,6 +588,53 @@ async fn timed_pause_resumes_and_persists_without_a_wall_clock_wait() -> Result<
     assert!(!daemon.session.lock().await.paused());
     let persisted: sc_ipc::Config =
         serde_json::from_reader(std::fs::File::open(root.join("config.json"))?)?;
+    assert_eq!(persisted.pause_until_ms, None);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn distant_pause_does_not_resume_at_the_first_timer_limit() {
+    let span = Duration::from_secs(366 * 24 * 60 * 60);
+    for deadline in [i64::MAX - 1, i64::MAX] {
+        assert!(timeout(span, resume_timer(Some(deadline))).await.is_err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn timed_resume_retries_after_persist_failure_without_holding_session() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("home");
+    sc_storage::private_dir(&root)?;
+    let (tx, _active) = watch::channel(None);
+    let session = session::Session::open(&root, false, None, tx).await?;
+    let daemon = Daemon::new(root.clone(), session, &ClipboardPort::open(true));
+    let until = session::now_ms() + 60_000;
+    daemon.handle(Request::Pause(until)).await?;
+    let config = root.join("config.json");
+    // A directory in the destination slot makes atomic replacement fail,
+    // even when run as a privileged user.
+    std::fs::remove_file(&config)?;
+    std::fs::create_dir(&config)?;
+    let observe = daemon.observe();
+    tokio::pin!(observe);
+    tokio::select! {biased;
+        result=&mut observe=>result?,
+        _=std::future::ready(())=>{}
+    }
+    tokio::time::advance(Duration::from_secs(61)).await;
+    tokio::select! {biased;
+        result=&mut observe=>result?,
+        _=std::future::ready(())=>{}
+    }
+    assert!(daemon.session.try_lock()?.paused());
+    std::fs::remove_dir(&config)?;
+    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::select! {biased;
+        result=&mut observe=>result?,
+        _=std::future::ready(())=>{}
+    }
+    assert!(!daemon.session.try_lock()?.paused());
+    let persisted: sc_ipc::Config = serde_json::from_reader(std::fs::File::open(config)?)?;
     assert_eq!(persisted.pause_until_ms, None);
     Ok(())
 }

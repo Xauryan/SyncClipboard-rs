@@ -35,6 +35,14 @@ struct Outgoing {
     started: Instant,
 }
 
+// Monitoring ignores rejected selections. A manual read must terminate on
+// rejection and wait only for an outstanding conversion or INCR transfer.
+enum Reply {
+    Pending,
+    Rejected(&'static str),
+    Data(Read),
+}
+
 struct Selection {
     conn: RustConnection,
     window: Window,
@@ -49,24 +57,10 @@ pub(super) async fn run(
     mut writes: Writes,
     state: &watch::Sender<String>,
 ) -> Result<()> {
-    let (conn, screen) = x11rb::connect(None)?;
-    let root = conn.setup().roots[screen].root;
-    let window = conn.generate_id()?;
-    let atoms = Atoms::new(&conn)?.reply()?;
-    conn.create_window(
-        0,
-        window,
-        root,
-        0,
-        0,
-        1,
-        1,
-        0,
-        WindowClass::INPUT_ONLY,
-        0,
-        &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
-    )?
-    .check()?;
+    let (mut selection, root) = Selection::open()?;
+    let conn = &selection.conn;
+    let window = selection.window;
+    let atoms = selection.atoms;
     conn.xfixes_query_version(5, 0)?.reply()?;
     conn.xfixes_select_selection_input(
         window,
@@ -76,18 +70,10 @@ pub(super) async fn run(
             | SelectionEventMask::SELECTION_WINDOW_DESTROY,
     )?
     .check()?;
-    if let Err(e) = hotkey(&conn, root) {
+    if let Err(e) = hotkey(conn, root) {
         eprintln!("X11 hotkey: {e}");
     }
     let fd = monitor(conn.stream().as_fd())?;
-    let mut selection = Selection {
-        conn,
-        window,
-        atoms,
-        data: None,
-        incoming: None,
-        outgoing: HashMap::new(),
-    };
     state.send_replace("x11".into());
     loop {
         while let Some(event) = selection.conn.poll_for_event()? {
@@ -104,13 +90,7 @@ pub(super) async fn run(
                     continue;
                 }
             }
-            if let Some((atom, bytes)) = selection.process(event)?
-                && let Some(mime) = selection
-                    .formats()
-                    .into_iter()
-                    .find_map(|(target, mime)| (target == atom).then_some(mime))
-                && let Some(read) = Read::external(mime, bytes)
-            {
+            if let Reply::Data(read) = selection.process(event)? {
                 reads.sender.send(read).await?;
             }
         }
@@ -128,44 +108,15 @@ pub(super) async fn run(
 }
 
 pub(super) async fn current() -> Result<Read> {
-    let (conn, screen) = x11rb::connect(None)?;
-    let root = conn.setup().roots[screen].root;
-    let window = conn.generate_id()?;
-    let atoms = Atoms::new(&conn)?.reply()?;
-    conn.create_window(
-        0,
-        window,
-        root,
-        0,
-        0,
-        1,
-        1,
-        0,
-        WindowClass::INPUT_ONLY,
-        0,
-        &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
-    )?
-    .check()?;
-    let fd = monitor(conn.stream().as_fd())?;
-    let mut selection = Selection {
-        conn,
-        window,
-        atoms,
-        data: None,
-        incoming: None,
-        outgoing: HashMap::new(),
-    };
-    selection.convert(atoms.TARGETS)?;
+    let (mut selection, _) = Selection::open()?;
+    let fd = monitor(selection.conn.stream().as_fd())?;
+    selection.convert(selection.atoms.TARGETS)?;
     loop {
         while let Some(event) = selection.conn.poll_for_event()? {
-            if let Some((target, bytes)) = selection.process(event)?
-                && let Some((_, mime)) = selection
-                    .formats()
-                    .into_iter()
-                    .find(|(atom, _)| *atom == target)
-            {
-                return Read::external(mime, bytes)
-                    .ok_or_else(|| anyhow::anyhow!("unsupported clipboard"));
+            match selection.process(event)? {
+                Reply::Pending => {}
+                Reply::Rejected(reason) => anyhow::bail!(reason),
+                Reply::Data(read) => return Ok(read),
             }
         }
         selection.conn.flush()?;
@@ -174,6 +125,38 @@ pub(super) async fn current() -> Result<Read> {
 }
 
 impl Selection {
+    fn open() -> Result<(Self, Window)> {
+        let (conn, screen) = x11rb::connect(None)?;
+        let root = conn.setup().roots[screen].root;
+        let window = conn.generate_id()?;
+        let atoms = Atoms::new(&conn)?.reply()?;
+        conn.create_window(
+            0,
+            window,
+            root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_ONLY,
+            0,
+            &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+        )?
+        .check()?;
+        Ok((
+            Self {
+                conn,
+                window,
+                atoms,
+                data: None,
+                incoming: None,
+                outgoing: HashMap::new(),
+            },
+            root,
+        ))
+    }
+
     fn formats(&self) -> [(Atom, Mime); 6] {
         let a = self.atoms;
         [
@@ -224,7 +207,15 @@ impl Selection {
             .reply()?)
     }
 
-    fn process(&mut self, event: Event) -> Result<Option<(Atom, Vec<u8>)>> {
+    fn decode(&self, target: Atom, data: Vec<u8>) -> Reply {
+        self.formats()
+            .into_iter()
+            .find(|(atom, _)| *atom == target)
+            .and_then(|(_, mime)| Read::external(mime, data))
+            .map_or(Reply::Rejected("unsupported clipboard"), Reply::Data)
+    }
+
+    fn process(&mut self, event: Event) -> Result<Reply> {
         let a = self.atoms;
         match event {
             Event::XfixesSelectionNotify(e) if e.selection == a.CLIPBOARD => {
@@ -239,28 +230,36 @@ impl Selection {
                         self.convert(a.UTF8_STRING)?;
                     } else if e.target == a.UTF8_STRING {
                         self.convert(a.TEXT)?;
+                    } else {
+                        return Ok(Reply::Rejected("empty or unsupported clipboard"));
                     }
-                    return Ok(None);
+                    return Ok(Reply::Pending);
                 }
                 let p = self.property()?;
                 if p.bytes_after != 0 {
                     self.conn.delete_property(self.window, a.SYNC_CLIP_DATA)?;
-                    return Ok(None);
+                    return Ok(Reply::Rejected("clipboard too large"));
                 }
                 if e.target == a.TARGETS {
                     let targets = p.value32().into_iter().flatten().collect::<Vec<_>>();
-                    if !targets.contains(&a.SENSITIVE)
-                        && let Some((target, _)) = self
-                            .formats()
-                            .into_iter()
-                            .find(|(t, _)| targets.contains(t))
+                    if targets.contains(&a.SENSITIVE) {
+                        return Ok(Reply::Rejected("sensitive clipboard"));
+                    }
+                    if let Some((target, _)) = self
+                        .formats()
+                        .into_iter()
+                        .find(|(t, _)| targets.contains(t))
                     {
                         self.convert(target)?;
+                    } else {
+                        return Ok(Reply::Rejected("unsupported clipboard"));
                     }
                 } else if p.type_ == a.INCR {
                     self.incoming = Some((e.target, Vec::new()));
                 } else if p.format == 8 && e.target == p.type_ {
-                    return Ok(Some((e.target, p.value)));
+                    return Ok(self.decode(e.target, p.value));
+                } else {
+                    return Ok(Reply::Rejected("invalid clipboard property"));
                 }
             }
             Event::PropertyNotify(e)
@@ -283,8 +282,10 @@ impl Selection {
                 {
                     self.incoming = None;
                     self.conn.delete_property(self.window, e.atom)?;
+                    return Ok(Reply::Rejected("invalid clipboard transfer"));
                 } else if p.value.is_empty() {
-                    return Ok(self.incoming.take());
+                    let (target, bytes) = self.incoming.take().expect("active INCR");
+                    return Ok(self.decode(target, bytes));
                 } else {
                     data.extend_from_slice(&p.value);
                 }
@@ -313,7 +314,7 @@ impl Selection {
             Event::DestroyNotify(e) => self.outgoing.retain(|(window, _), _| *window != e.window),
             _ => {}
         }
-        Ok(None)
+        Ok(Reply::Pending)
     }
 
     fn finish_transfer(&mut self, key: (Window, Atom)) -> Result<()> {
@@ -445,6 +446,54 @@ fn hotkey(conn: &RustConnection, root: Window) -> Result<()> {
             GrabMode::ASYNC,
         )?
         .check()?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated Xvfb display"]
+async fn current_rejects_unusable_selections_promptly() -> Result<()> {
+    let (mut owner, _) = Selection::open()?;
+    let fd = monitor(owner.conn.stream().as_fd())?;
+    for (data, reason) in [
+        (None, "empty"),
+        (Some((Mime::Text, true)), "sensitive"),
+        (Some((Mime::Html, false)), "unsupported"),
+    ] {
+        owner.data = data.map(|(mime, sensitive)| Data {
+            sensitive,
+            mime,
+            bytes: Arc::from(b"text".as_slice()),
+            html: Some(Arc::from(b"<p>text</p>".as_slice())),
+        });
+        owner
+            .conn
+            .set_selection_owner(
+                if owner.data.is_some() {
+                    owner.window
+                } else {
+                    NONE
+                },
+                owner.atoms.CLIPBOARD,
+                CURRENT_TIME,
+            )?
+            .check()?;
+        let read = tokio::time::timeout(Duration::from_secs(2), current());
+        tokio::pin!(read);
+        let result = loop {
+            while let Some(event) = owner.conn.poll_for_event()? {
+                owner.process(event)?;
+            }
+            owner.conn.flush()?;
+            tokio::select! {
+                result = &mut read => break result?,
+                ready = fd.readable() => ready?.clear_ready(),
+            }
+        };
+        assert!(
+            result.is_err_and(|err| err.to_string().contains(reason)),
+            "{reason}"
+        );
     }
     Ok(())
 }

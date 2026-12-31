@@ -65,7 +65,9 @@ impl Server {
                     expires_at_ms: c.expires,
                     admin: c.admin,
                 },
-                Err(_) => Message::Rejected { code: 400 },
+                Err(status) => Message::Rejected {
+                    code: status.as_u16(),
+                },
             })?;
         }
         Ok(())

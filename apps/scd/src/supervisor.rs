@@ -230,6 +230,9 @@ impl Supervisor {
             .await
             .map_err(|_| anyhow::anyhow!("server pipe closed"))?;
         let result = timeout(Duration::from_secs(10), rx).await???;
+        if let Message::Rejected { code } = result {
+            anyhow::bail!("server rejected invitation ({code})");
+        }
         let Message::LocalInvitation {
             invitation_id,
             token,
@@ -237,7 +240,7 @@ impl Supervisor {
             admin,
         } = result
         else {
-            anyhow::bail!("server rejected invitation")
+            anyhow::bail!("unexpected supervisor reply")
         };
         let uri = PairingUri {
             space_id: self.space,

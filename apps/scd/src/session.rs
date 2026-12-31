@@ -20,6 +20,10 @@ pub fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
+async fn set_autostart(enabled: bool) -> Result<()> {
+    tokio::task::spawn_blocking(move || autostart::set(enabled)).await?
+}
+
 fn validate(config: &Config) -> Result<()> {
     config.validate()?;
     if let Some(ep) = &config.endpoint {
@@ -315,7 +319,7 @@ impl Session {
             !old.builtin_server && !next.builtin_server && old.endpoint != next.endpoint;
         let login = next.auto_start;
         if login != old.auto_start {
-            tokio::task::spawn_blocking(move || autostart::set(login)).await??;
+            set_autostart(login).await?;
         }
         let change = async {
             if restart {
@@ -332,7 +336,7 @@ impl Session {
         .await;
         if let Err(error) = change {
             if login != old.auto_start
-                && let Err(e) = autostart::set(old.auto_start)
+                && let Err(e) = set_autostart(old.auto_start).await
             {
                 eprintln!("restore login entry: {e}");
             }

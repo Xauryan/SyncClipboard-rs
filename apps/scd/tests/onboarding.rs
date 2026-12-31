@@ -226,5 +226,17 @@ async fn supervised_onboarding_management_pause_resume_and_purge() -> Result<()>
     synced(&host.root, 3).await?;
     assert_eq!(std::fs::read(host.root.join("device"))?, identity);
     assert!(matches!(request(&host.root,Req::Devices).await?,Res::Devices(d) if d.len()==2));
+    // The built-in server's rejection must reach IPC with its original code.
+    for _ in 0..10 {
+        assert!(matches!(
+            request(&host.root, issue()).await?,
+            Res::Invitation(_)
+        ));
+    }
+    assert!(
+        request(&host.root, issue())
+            .await
+            .is_err_and(|e| e.to_string().contains("429"))
+    );
     host.stop().await
 }

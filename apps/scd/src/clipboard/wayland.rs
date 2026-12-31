@@ -37,7 +37,14 @@ impl Data {
     }
 }
 
+enum Sampling {
+    Monitor,
+    Once,
+    Taken,
+}
+
 struct State {
+    sampling: Sampling,
     marker: String,
     reads: Reads,
     offers: HashMap<ObjectId, Vec<String>>,
@@ -52,8 +59,15 @@ impl State {
         }
     }
 
-    fn receive(&mut self, id: ObjectId) -> Option<Vec<(String, OwnedFd)>> {
-        let formats = self.offers.remove(&id)?;
+    fn selection(&mut self, id: Option<ObjectId>) -> Option<Vec<(String, OwnedFd)>> {
+        // A single dispatch_pending can deliver several selections. Claim
+        // the first even if empty, and never cancel its pipe for a later one.
+        match self.sampling {
+            Sampling::Taken => return None,
+            Sampling::Once => self.sampling = Sampling::Taken,
+            Sampling::Monitor => self.cancel_read(),
+        }
+        let formats = self.offers.remove(&id?)?;
         if !self.reads.enabled() {
             return None;
         }
@@ -151,9 +165,9 @@ macro_rules! handlers {
                      _: &Connection, _: &QueueHandle<Self>) {
                 match event {
                     device::Event::Selection { id } => {
-                        s.cancel_read();
+                        let pipes = s.selection(id.as_ref().map(Proxy::id));
                         if let Some(offer) = id {
-                            if let Some(pipes) = s.receive(offer.id()) {
+                            if let Some(pipes) = pipes {
                                 for (mime, fd) in pipes { offer.receive(mime, fd.as_fd()); }
                             }
                             offer.destroy();
@@ -249,16 +263,32 @@ pub(super) async fn current(capability: &str) -> Result<Read> {
     let (send, mut reads) = mpsc::channel(1);
     let (_writes, rx) = mpsc::channel(1);
     let (state, _) = watch::channel(String::new());
-    tokio::select! {
-        read=reads.recv()=>read.context("clipboard unavailable"),
-        res=run(Reads{sender:send,session:None},rx,&state)=>{res?;anyhow::bail!("clipboard unavailable")}
-    }
+    listen(
+        Reads {
+            sender: send,
+            session: None,
+        },
+        rx,
+        &state,
+        Sampling::Once,
+    )
+    .await?;
+    reads.try_recv().context("unsupported clipboard")
 }
 
 pub(super) async fn run(
     reads: Reads,
+    writes: Writes,
+    capability: &watch::Sender<String>,
+) -> Result<()> {
+    listen(reads, writes, capability, Sampling::Monitor).await
+}
+
+async fn listen(
+    reads: Reads,
     mut writes: Writes,
     capability: &watch::Sender<String>,
+    sampling: Sampling,
 ) -> Result<()> {
     let conn = Connection::connect_to_env()?;
     let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
@@ -271,11 +301,16 @@ pub(super) async fn run(
         let device = manager.get_data_device(&seat, &q, ());
         ("wlr-data-control", Backend::Wlr(manager, device))
     } else {
+        anyhow::ensure!(
+            matches!(sampling, Sampling::Monitor),
+            "clipboard unavailable"
+        );
         let bus = timeout(Duration::from_secs(3), zbus::Connection::session()).await??;
         return gnome::run(bus, reads, writes, capability).await;
     };
     let fd = monitor(conn.as_fd())?;
     let mut state = State {
+        sampling,
         reads,
         offers: HashMap::new(),
         reading: None,
@@ -291,6 +326,14 @@ pub(super) async fn run(
         queue.dispatch_pending(&mut state)?;
         anyhow::ensure!(!state.finished, "Wayland data-control device retired");
         queue.flush()?;
+        if matches!(state.sampling, Sampling::Taken) {
+            state
+                .reading
+                .take()
+                .context("empty, sensitive or unsupported clipboard")?
+                .await?;
+            return Ok(());
+        }
         let Some(guard) = queue.prepare_read() else {
             continue;
         };
@@ -315,4 +358,81 @@ pub(super) async fn run(
             }
         }
     }
+}
+
+#[cfg(test)]
+fn test_state(sampling: Sampling) -> State {
+    State {
+        sampling,
+        reads: Reads {
+            sender: mpsc::channel(1).0,
+            session: None,
+        },
+        marker: "application/x-test".into(),
+        offers: HashMap::new(),
+        reading: None,
+        finished: false,
+    }
+}
+
+#[tokio::test]
+async fn manual_upload_never_reads_a_subsequent_selection() {
+    let id = ObjectId::null();
+    for first in [
+        None,
+        Some(vec![
+            "text/plain".into(),
+            "x-kde-passwordManagerHint".into(),
+        ]),
+        Some(vec!["text/html".into()]),
+        Some(vec!["text/plain".into()]),
+    ] {
+        let mut state = test_state(Sampling::Once);
+        let offer = first.map(|formats| {
+            state.offers.insert(id.clone(), formats);
+            id.clone()
+        });
+        let first_pipes = state.selection(offer);
+        let task = state.reading.as_ref().map(tokio::task::JoinHandle::id);
+        state.offers.insert(id.clone(), vec!["text/plain".into()]);
+        assert!(state.selection(Some(id.clone())).is_none());
+        assert_eq!(
+            state.reading.as_ref().map(tokio::task::JoinHandle::id),
+            task
+        );
+        drop(first_pipes);
+        state.cancel_read();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated Wayland data-control compositor"]
+async fn current_rejects_unusable_selections_promptly() -> Result<()> {
+    let conn = Connection::connect_to_env()?;
+    let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
+    let q = queue.handle();
+    let seat = globals.bind::<wl_seat::WlSeat, _, _>(&q, 1..=1, ())?;
+    let manager = globals.bind::<ext::Manager, _, _>(&q, 1..=1, ())?;
+    let device = manager.get_data_device(&seat, &q, ());
+    let mut state = test_state(Sampling::Monitor);
+    for offer in [None, Some((Mime::Text, true)), Some((Mime::Html, false))] {
+        if let Some((mime, sensitive)) = offer {
+            let data = Arc::new(Data {
+                mime,
+                sensitive,
+                bytes: Arc::from(b"text".as_slice()),
+                html: None,
+            });
+            ext::publish(&manager, &device, &q, data, &state.marker);
+        } else {
+            device.set_selection(None);
+        }
+        queue.roundtrip(&mut state)?;
+        let result = timeout(Duration::from_secs(2), current("ext-data-control")).await?;
+        assert!(
+            result.is_err_and(|err| err.to_string().contains("clipboard")),
+            "{offer:?}"
+        );
+    }
+    Ok(())
 }

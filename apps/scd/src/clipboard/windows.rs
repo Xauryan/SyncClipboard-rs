@@ -10,9 +10,12 @@ use std::{
 use tokio::sync::oneshot;
 use windows_sys::{
     Win32::{
-        Foundation::{GlobalFree, HWND},
+        Foundation::{
+            ERROR_CLASS_ALREADY_EXISTS, GetLastError, GlobalFree, HWND, LPARAM, LRESULT, WPARAM,
+        },
         System::{
             DataExchange::*,
+            LibraryLoader::GetModuleHandleW,
             Memory::*,
             Ole::{CF_DIB, CF_UNICODETEXT},
         },
@@ -71,17 +74,44 @@ pub(super) async fn run(
     end.await?
 }
 
-fn messages(
-    reads: Reads,
-    pending: Arc<Mutex<Option<Write>>>,
-    ready: oneshot::Sender<CloseOnDrop>,
-) -> Result<()> {
-    // SAFETY: STATIC is a built-in window class. Creation, dispatch, clipboard
-    // access and destruction all happen on this dedicated owner thread.
+unsafe extern "system" fn clipboard_proc(
+    window: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: Called by the system on the window's owner thread. A menu may
+    // dispatch WM_CLOSE itself. Leave window and tray teardown to messages().
     unsafe {
+        if msg == WM_CLOSE {
+            EndMenu();
+            PostQuitMessage(0);
+            return 0;
+        }
+        DefWindowProcW(window, msg, wparam, lparam)
+    }
+}
+
+fn create_window() -> io::Result<HWND> {
+    // SAFETY: The module owns this process-local class for its lifetime.
+    // Both the callback and the UTF-16 name are static.
+    unsafe {
+        let instance = GetModuleHandleW(null());
+        if instance.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(clipboard_proc),
+            hInstance: instance,
+            lpszClassName: w!("SyncClip.Clipboard.v1"),
+            ..Default::default()
+        };
+        if RegisterClassW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+            return Err(io::Error::last_os_error());
+        }
         let window = CreateWindowExW(
             0,
-            w!("STATIC"),
+            class.lpszClassName,
             null(),
             WS_POPUP,
             0,
@@ -90,12 +120,25 @@ fn messages(
             0,
             null_mut(),
             null_mut(),
-            null_mut(),
+            instance,
             null(),
         );
         if window.is_null() {
-            return Err(io::Error::last_os_error().into());
+            return Err(io::Error::last_os_error());
         }
+        Ok(window)
+    }
+}
+
+fn messages(
+    reads: Reads,
+    pending: Arc<Mutex<Option<Write>>>,
+    ready: oneshot::Sender<CloseOnDrop>,
+) -> Result<()> {
+    let window = create_window()?;
+    // SAFETY: The clipboard, window and tray icon are owned and destroyed
+    // on this dedicated message thread.
+    unsafe {
         if AddClipboardFormatListener(window) == 0 {
             let err = io::Error::last_os_error();
             DestroyWindow(window);
@@ -105,6 +148,8 @@ fn messages(
         let _ = ready.send(CloseOnDrop(window as usize));
         let png = RegisterClipboardFormatW(w!("PNG"));
         let exclude = RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
+        let history = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
+        let cloud = RegisterClipboardFormatW(w!("CanUploadToCloudClipboard"));
         FOREGROUND.store(GetForegroundWindow() as usize, Ordering::Relaxed);
         let hook = SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
@@ -135,7 +180,6 @@ fn messages(
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             match msg.message {
-                WM_CLOSE => break,
                 WM_HOTKEY | TRAY
                     if msg.message == WM_HOTKEY || msg.lParam as u32 == WM_LBUTTONUP =>
                 {
@@ -145,12 +189,17 @@ fn messages(
                     }
                     let _ = reads.sender.try_send(Read::Show);
                 }
-                TRAY if matches!(msg.lParam as u32, WM_RBUTTONUP | WM_CONTEXTMENU) => {
-                    if let Err(e) = popup(window, &reads) {
+                WRITE | TRAY
+                    if msg.message == WRITE
+                        || matches!(msg.lParam as u32, WM_RBUTTONUP | WM_CONTEXTMENU) =>
+                {
+                    if msg.message == TRAY
+                        && let Err(e) = popup(window, &reads)
+                    {
                         eprintln!("tray: {e}");
                     }
-                }
-                WRITE => {
+                    // TrackPopupMenuEx may have dispatched the only WRITE wakeup.
+                    // Drain the coalesced slot here too. A queued duplicate is harmless.
                     let Some(write) = pending.lock().expect("clipboard slot").take() else {
                         continue;
                     };
@@ -163,10 +212,12 @@ fn messages(
                         |format, bytes| {
                             let guard = Clipboard::open(window)?;
                             if sensitive {
-                                if exclude == 0 {
+                                if exclude == 0 || history == 0 || cloud == 0 {
                                     return Err(io::Error::last_os_error());
                                 }
                                 publish(exclude, &1_u32.to_le_bytes(), true)?;
+                                publish(history, &0_u32.to_le_bytes(), false)?;
+                                publish(cloud, &0_u32.to_le_bytes(), false)?;
                             }
                             let result = publish(format, bytes, !sensitive);
                             sequence = GetClipboardSequenceNumber();
@@ -497,4 +548,101 @@ fn paste() -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn nested_close_quits_without_destroying_the_owner_window() -> Result<()> {
+    let window = create_window()?;
+    // SAFETY: Exercise direct WndProc dispatch on a private window and its
+    // owner thread. No user clipboard data or input is accessed.
+    unsafe {
+        SendMessageW(window, WM_CLOSE, 0, 0);
+        assert_ne!(IsWindow(window), 0);
+        let mut msg = MSG::default();
+        assert_ne!(
+            PeekMessageW(&mut msg, null_mut(), WM_QUIT, WM_QUIT, PM_REMOVE),
+            0
+        );
+        assert_eq!(msg.message, WM_QUIT);
+        assert_ne!(DestroyWindow(window), 0);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "opens the tray menu and overwrites the clipboard on an isolated Windows desktop"]
+fn modal_menu_drains_writes_and_allows_shutdown() -> Result<()> {
+    fn wait_for(mut ready: impl FnMut() -> bool) {
+        let start = std::time::Instant::now();
+        while !ready() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "desktop did not respond"
+            );
+            thread::yield_now();
+        }
+    }
+    let (sender, _reads) = mpsc::channel(16);
+    let (init, ready) = oneshot::channel();
+    let pending = Arc::new(Mutex::new(None));
+    let slot = pending.clone();
+    let owner = thread::spawn(move || {
+        messages(
+            Reads {
+                sender,
+                session: None,
+            },
+            slot,
+            init,
+        )
+    });
+    let guard = ready.blocking_recv()?;
+    let window = guard.0 as HWND;
+    // SAFETY: Post only to our own window and open the clipboard under its
+    // normal guard after the hidden window has taken ownership.
+    unsafe {
+        let tid = GetWindowThreadProcessId(window, null_mut());
+        let open_menu = || {
+            assert_ne!(PostMessageW(window, TRAY, 0, WM_RBUTTONUP as isize), 0);
+            let mut info = GUITHREADINFO {
+                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            wait_for(|| {
+                GetGUIThreadInfo(tid, &mut info) != 0
+                    && info.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE) != 0
+            });
+        };
+        open_menu();
+        let text = "syncclip://pair?v=2&tok=test";
+        *pending.lock().expect("slot") = Some(Write {
+            receipt: 1,
+            activated: false,
+            text: text.into(),
+            image: None,
+            html: None,
+        });
+        // Dispatch the wake directly inside the modal loop, leaving no
+        // queued WRITE for GetMessageW when the popup returns.
+        SendMessageW(window, WRITE, 0, 0);
+        assert_ne!(PostMessageW(window, WM_CANCELMODE, 0, 0), 0);
+        wait_for(|| GetClipboardOwner() == window && IsClipboardFormatAvailable(TEXT) != 0);
+        assert!(pending.lock().expect("slot").is_none());
+        let clipboard = Clipboard::open(null_mut())?;
+        assert_eq!(load_text().as_deref(), Some(text));
+        for (format, value) in [
+            (w!("ExcludeClipboardContentFromMonitorProcessing"), 1_u32),
+            (w!("CanIncludeInClipboardHistory"), 0),
+            (w!("CanUploadToCloudClipboard"), 0),
+        ] {
+            let bytes = binary(RegisterClipboardFormatW(format)).expect("exclusion format");
+            assert_eq!(&bytes[..4], &value.to_le_bytes());
+        }
+        clipboard.close()?;
+        open_menu();
+        drop(guard);
+        wait_for(|| owner.is_finished());
+        assert_eq!(IsWindow(window), 0);
+    }
+    owner.join().expect("owner thread")
 }

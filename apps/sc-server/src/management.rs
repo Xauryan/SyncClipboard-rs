@@ -96,13 +96,20 @@ fn create(
     Ok(Ok(code))
 }
 impl Server {
-    pub(super) async fn local_code(&self, ep: &str, ttl: u32, bootstrap: bool) -> Result<Code> {
-        ensure!(valid_endpoint(ep), "expected host:port");
+    pub(super) async fn local_code(
+        &self,
+        ep: &str,
+        ttl: u32,
+        bootstrap: bool,
+    ) -> Result<Code, Status> {
+        if !valid_endpoint(ep) {
+            return Err(Status::BAD_REQUEST);
+        }
         let sid = self.app.space;
         self.app
             .query(move |db| create(db, sid, None, bootstrap, ttl))
-            .await?
-            .map_err(|s| anyhow::anyhow!("invitation: {s}"))
+            .await
+            .map_err(failure)?
     }
 }
 

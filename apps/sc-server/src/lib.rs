@@ -148,7 +148,10 @@ impl Server {
 
     /// Use a LAN IP or DNS name here if the listener was bound to a wildcard.
     pub async fn pairing_uri(&self, endpoint: &str) -> Result<String> {
-        let issued = self.local_code(endpoint, 300, false).await?;
+        let issued = self
+            .local_code(endpoint, 300, false)
+            .await
+            .map_err(|status| anyhow::anyhow!("invitation: {status}"))?;
         issued.uri(self.app.space, self.spki_sha256, None, endpoint, &[])
     }
 
