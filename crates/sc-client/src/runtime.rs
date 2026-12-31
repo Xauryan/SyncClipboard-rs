@@ -278,7 +278,7 @@ impl Client {
                 }
             }
         });
-        let clipboard = Arc::new(Clipboard::new(root)?);
+        let clipboard = Arc::new(Clipboard::new(root, encrypted.is_some())?);
         let actor = tokio::spawn(
             Actor {
                 clipboard: clipboard.clone(),

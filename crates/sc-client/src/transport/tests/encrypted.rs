@@ -417,3 +417,66 @@ async fn admin_device_delete_rotates_epoch_in_one_transaction() -> Result<()> {
     assert!(guest.transport.connect().await.is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn encrypted_file_capture_requires_explicit_export_even_with_auto_sync_enabled() -> Result<()>
+{
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let server = sc_server::run_encrypted(dir.join("server"), "127.0.0.1:0".parse()?).await?;
+    let endpoint = server.address.to_string();
+    let (a, b) = (dir.join("owner"), dir.join("member"));
+    let mut owner = EncryptedSession::register(
+        &a,
+        &server.pairing_uri(&endpoint).await?,
+        DeviceKeys::owner()?,
+        &TestStore(1),
+    )
+    .await?;
+    owner.rotate(None).await?;
+    let member = EncryptedSession::register(
+        &b,
+        &server.pairing_uri(&endpoint).await?,
+        DeviceKeys::new(owner.vault.device.public().signing)?,
+        &TestStore(2),
+    )
+    .await?;
+    owner.admit(member.transport.credentials.device).await?;
+    let mut sender = Client::start_encrypted(&a, owner, ContentPolicy::default())?;
+    let mut receiver = Client::start_encrypted(&b, member, ContentPolicy::default())?;
+    for client in [&mut sender, &mut receiver] {
+        client.configure_files(Some(Default::default()));
+        wait(client, 0).await?;
+    }
+    let path = dir.join(TITLE);
+    fs::write(&path, SECRET)?;
+    sender.request(Command::CapturePath(path)).await?;
+    wait(&mut receiver, 1).await?;
+    let (id, head_rev) = {
+        let s = receiver.status.borrow();
+        (s.head.context("encrypted file head")?, s.head_rev)
+    };
+    let item = receiver.describe(id).await?;
+    assert_eq!(item.title.as_deref(), Some(TITLE));
+    assert!(!receiver.writes.has_changed()?);
+    assert!(receiver.writes.borrow().is_none());
+    let mut offer = sc_core::ClipboardFile {
+        owner: id,
+        head_rev,
+        generation: 1,
+        directory: false,
+        path: TITLE.into(),
+    };
+    let err = receiver
+        .receive_file(&mut offer)
+        .await
+        .expect_err("automatic export");
+    assert!(err.to_string().contains("unavailable in encrypted spaces"));
+    assert!(!b.join("staging").exists());
+    audit(&b)?;
+    let export = dir.join("explicit");
+    fs::create_dir(&export)?;
+    let output = receiver.request(Command::PullFile(export)).await?;
+    assert_eq!(fs::read(output)?, SECRET.as_bytes());
+    Ok(())
+}

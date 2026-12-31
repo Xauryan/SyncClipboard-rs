@@ -8,6 +8,9 @@ use std::{
 
 pub(super) const LIST: &str = "text/uri-list";
 pub(super) const GNOME: &str = "x-special/gnome-copied-files";
+pub(super) const KDE_CUT: &str = "application/x-kde-cutselection";
+pub(super) const LIST_LIMIT: usize = 64 * 1024;
+pub(super) const CUT_LIMIT: usize = 16;
 
 pub(super) fn parse(bytes: &[u8], gnome: bool) -> Option<Read> {
     let mut lines = std::str::from_utf8(bytes)

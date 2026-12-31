@@ -290,12 +290,13 @@ impl ClipboardPort {
                 biased;
                 changed=sessions.changed()=>{
                     changed?;
-                    transfers.abort_all();
+                    transfers = tokio::task::JoinSet::new();
                     cache.clear();
                     current=sessions.borrow_and_update().clone();
                 }
-                Some(Ok(Some((write,dir))))=transfers.join_next(), if !transfers.is_empty()=>{
-                    if let Some(client) = &current && write.file.as_ref().is_some_and(|file| client.current_file(file))
+                Some(done)=transfers.join_next(), if !transfers.is_empty()=>{
+                    if let Ok(Some((write, dir))) = done
+                        && let Some(client) = &current && write.file.as_ref().is_some_and(|file| client.current_file(file))
                         && !sessions.has_changed()? && !client.writes.has_changed()? {
                         self.writes.send(write).await?;
                         cache.push_back(dir);
@@ -313,7 +314,7 @@ impl ClipboardPort {
                     let Some(client)=&current else {continue};
                     if !matches!(read,Read::Echo(_)) {
                         client.clipboard_changed();
-                        transfers.abort_all();
+                        transfers = tokio::task::JoinSet::new();
                     }
                     if let Some(command)=prepare(read,worker,client.encrypted()).await
                         && !sessions.has_changed()? && let Err(error)=client.request(command).await{
@@ -325,7 +326,7 @@ impl ClipboardPort {
                     None=>std::future::pending().await,
                 }}=>{
                     if result.is_err() { current=None; continue; }
-                    transfers.abort_all();
+                    transfers = tokio::task::JoinSet::new();
                     let Some(client)=&mut current else{continue};
                     let next=client.writes.borrow_and_update().clone();
                     if let Some(mut write)=next {
@@ -469,6 +470,89 @@ mod tests {
             });
             assert!(data.sensitive);
         }
+    }
+
+    #[tokio::test]
+    async fn a_second_file_publishes_after_cancelling_an_unfinished_download() -> Result<()> {
+        use anyhow::Context;
+        use std::fs;
+        use tokio::sync::oneshot;
+
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let server = sc_server::run_server(root.join("server"), "127.0.0.1:0".parse()?).await?;
+        let endpoint = server.address.to_string();
+        let sender = Client::start(
+            &root.join("sender"),
+            sc_client::pair(&server.pairing_uri(&endpoint).await?, "sender").await?,
+            Default::default(),
+        )?;
+        let creds = sc_client::pair(&server.pairing_uri(&endpoint).await?, "receiver").await?;
+        let home = root.join("receiver");
+        let staging = home.join("staging");
+        let (input, reads) = mpsc::channel(1);
+        let (writes, mut output) = mpsc::channel(2);
+        let (ready, started) = oneshot::channel();
+        let (release, gate) = oneshot::channel::<()>();
+        let limit = Duration::from_secs(5);
+        // Hold only the receiver's filesystem operations. Its WSS actor can
+        // still accept a second Head while the first CAS read is blocked.
+        let task = tokio::task::spawn_blocking(move || -> Result<()> {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()?
+                .block_on(async {
+                    let mut client = Client::start(&home, creds, Default::default())?;
+                    client.configure_files(Some(Default::default()));
+                    let _ = timeout(limit, client.status.wait_for(|s| s.online)).await??;
+                    tokio::task::spawn_blocking(move || {
+                        let _ = ready.send(());
+                        let _ = gate.blocking_recv();
+                    });
+                    ClipboardPort {
+                        #[cfg(windows)]
+                        native_windows: false,
+                        reads,
+                        writes,
+                        capability: watch::channel("test".into()).1,
+                    }
+                    .attach(client)
+                    .await
+                })
+        });
+        timeout(limit, started).await??;
+        let mut previous = None;
+        for name in ["first", "second"] {
+            let path = root.join(name);
+            fs::write(&path, name)?;
+            sender.request(Command::PushFile(path)).await?;
+            // Each transfer creates its private directory before awaiting I/O.
+            let next = timeout(limit, async {
+                loop {
+                    for entry in staging.read_dir()? {
+                        let path = entry?.path();
+                        if Some(&path) != previous.as_ref() {
+                            return Ok::<_, std::io::Error>(path);
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await??;
+            previous = Some(next);
+        }
+        drop(release);
+        let write = timeout(limit, output.recv())
+            .await?
+            .context("clipboard stopped")?;
+        let file = write.file.context("file publication")?;
+        assert_eq!(fs::read(&file.path)?, b"second");
+        drop(input);
+        timeout(limit, task).await???;
+        assert!(output.try_recv().is_err());
+        assert!(!file.path.exists());
+        Ok(())
     }
 
     #[tokio::test]

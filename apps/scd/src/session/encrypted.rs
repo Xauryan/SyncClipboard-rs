@@ -98,27 +98,32 @@ fn set_keystore(
     enabled: bool,
     pass: Option<Passphrase>,
     os: &dyn OsKeystore,
-) -> Result<()> {
+) -> Result<Option<Vec<u8>>> {
     let mut file = VaultFile::read(root)?.context("unlock the legacy vault first")?;
     let env = &mut file.envelope;
     if enabled == env.has_os() {
-        return Ok(());
+        return Ok(None);
     }
     let pass = pass.context("provide a fallback passphrase")?;
     if enabled {
         let key = env.unlock_passphrase(&pass)?;
         env.add_os(&key, os)?;
-        file.replace(root)?;
+        file.replace(root).inspect_err(|_| {
+            if let Some(id) = file.envelope.os_handle()
+                && let Err(e) = os.delete(id)
+            {
+                eprintln!("retire unused OS slot: {e}");
+            }
+        })?;
+        Ok(None)
     } else {
         if !env.has_passphrase() {
             env.add_passphrase(&env.unlock_os(os)?, &pass)?;
         }
         let old = env.remove_os(&pass)?;
         file.replace(root)?;
-        os.delete(&old)
-            .context("OS slot disabled, could not retire old credential")?;
+        Ok(Some(old))
     }
-    Ok(())
 }
 
 impl Session {
@@ -359,10 +364,10 @@ impl Session {
                     self.unlock_vault(root, passphrase, remember_keystore)
                         .await?;
                 }
-                self.client()
-                    .context("join a vault first")?
-                    .request(Command::Recover(recovery))
-                    .await?;
+                let Profile::Vault(client) = &self.profile else {
+                    anyhow::bail!("join a vault first")
+                };
+                client.request(Command::Recover(recovery)).await?;
             }
             Request::LockVault => {
                 ensure!(
@@ -401,11 +406,16 @@ impl Session {
                         enabled,
                         passphrase,
                     } => {
-                        spawn_blocking(move || {
+                        let retired = spawn_blocking(move || {
                             set_keystore(&dir, enabled, password(passphrase), &Desktop)
                         })
                         .await??;
                         self.remember(root, enabled)?;
+                        if let Some(id) = retired {
+                            spawn_blocking(move || Desktop.delete(&id))
+                                .await?
+                                .context("OS slot disabled, could not retire old credential")?;
+                        }
                     }
                     Request::VaultRecoveryCode => {
                         return Ok(Response::RecoveryCode(SecretText(
@@ -432,22 +442,45 @@ impl Session {
 mod tests {
     use super::*;
 
-    struct Keyring(LocalVaultKey);
+    struct Keyring {
+        key: LocalVaultKey,
+        block_replace: Option<PathBuf>,
+        deleted: std::cell::Cell<usize>,
+    }
+    impl Keyring {
+        fn new() -> Self {
+            Self {
+                key: LocalVaultKey::from_bytes(Zeroizing::new([7; 32])),
+                block_replace: None,
+                deleted: std::cell::Cell::new(0),
+            }
+        }
+    }
     impl OsKeystore for Keyring {
         fn store(&self, key: &[u8; 32]) -> Result<Vec<u8>> {
-            self.0.seal(b"mock keychain", key)
+            // Make replacement fail after the original file has been read.
+            if let Some(path) = &self.block_replace {
+                fs::rename(path, path.with_extension("backup"))?;
+                fs::create_dir(path)?;
+            }
+            self.key.seal(b"mock keychain", key)
         }
         fn load(&self, handle: &[u8]) -> Result<LocalVaultKey> {
-            let value = self.0.open(b"mock keychain", handle)?;
+            let value = self.key.open(b"mock keychain", handle)?;
             Ok(LocalVaultKey::from_bytes(Zeroizing::new(
                 value.as_slice().try_into()?,
             )))
+        }
+        fn delete(&self, handle: &[u8]) -> Result<()> {
+            self.load(handle)?;
+            self.deleted.set(self.deleted.get() + 1);
+            Ok(())
         }
     }
 
     #[test]
     fn sole_admin_keeps_fallback_even_with_verified_os_slot() -> Result<()> {
-        let os = Keyring(LocalVaultKey::from_bytes(Zeroizing::new([7; 32])));
+        let os = Keyring::new();
         let pass = || password(Some(SecretText("fallback".into())));
         assert!(slots(true, None, true, &os).is_err());
         let (mut env, _) = slots(true, pass(), true, &os)?;
@@ -461,6 +494,102 @@ mod tests {
         change_password(&mut member, false, pass(), None, &os)?;
         assert!(member.has_os() && !member.has_passphrase());
         assert_eq!(*member.unlock_os(&os)?.open(b"row", &stored)?, b"persisted");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rollback_only_new_credentials_when_unlock_or_replacement_fails() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("owner");
+        let server =
+            sc_server::run_encrypted(tmp.path().join("server"), "127.0.0.1:0".parse()?).await?;
+        let uri = server.pairing_uri(&server.address.to_string()).await?;
+        let pass = || Passphrase(Zeroizing::new("fallback".into()));
+        let session =
+            EncryptedSession::register(&root, &uri, DeviceKeys::owner()?, &pass()).await?;
+        let db = session.vault.path().to_owned();
+        drop(session);
+        let path = root.join("vault");
+        let original = fs::read(&path)?;
+        let mut os = Keyring::new();
+        os.block_replace = Some(path.clone());
+        for count in 1..=2 {
+            if count == 1 {
+                assert!(set_keystore(&root, true, Some(pass()), &os).is_err());
+            } else {
+                assert!(
+                    EncryptedSession::unlock_slots(&root, Some(&os), Some(&pass()), true).is_err()
+                );
+            }
+            assert_eq!(os.deleted.get(), count);
+            fs::remove_dir(&path)?;
+            fs::rename(path.with_extension("backup"), &path)?;
+            assert_eq!(fs::read(&path)?, original);
+        }
+        os.block_replace = None;
+        fs::rename(&db, db.with_extension("backup"))?;
+        fs::create_dir(&db)?;
+        assert!(EncryptedSession::unlock_slots(&root, Some(&os), Some(&pass()), true).is_err());
+        assert_eq!(os.deleted.get(), 3);
+        assert_eq!(fs::read(&path)?, original);
+        set_keystore(&root, true, Some(pass()), &os)?;
+        assert!(EncryptedSession::unlock_slots(&root, Some(&os), None, true).is_err());
+        assert_eq!(
+            os.deleted.get(),
+            3,
+            "existing OS slot must survive a database error"
+        );
+        fs::remove_dir(&db)?;
+        fs::rename(db.with_extension("backup"), &db)?;
+        EncryptedSession::unlock_slots(&root, Some(&os), None, true)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires an isolated Secret Service with an unlocked default keyring"]
+    async fn externally_retired_key_cannot_leave_remember_enabled() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("owner");
+        sc_storage::private_dir(&root)?;
+        let server =
+            sc_server::run_encrypted(tmp.path().join("server"), "127.0.0.1:0".parse()?).await?;
+        let (tx, _active) = watch::channel(None);
+        let mut session = Session::open(&root, false, None, tx).await?;
+        let pass = || Some(SecretText("local fallback".into()));
+        session
+            .vault(
+                &root,
+                Request::VaultCreate {
+                    uri: Some(SecretText(
+                        server.pairing_uri(&server.address.to_string()).await?,
+                    )),
+                    listen_mode: ListenMode::Loopback,
+                    endpoint: None,
+                    passphrase: pass(),
+                    remember_keystore: true,
+                },
+            )
+            .await?;
+        let file = VaultFile::read(&root)?.context("vault")?;
+        let handle = file.envelope.os_handle().context("OS slot")?.to_vec();
+        spawn_blocking(move || Desktop.delete(&handle)).await??;
+        let err = session
+            .vault(
+                &root,
+                Request::VaultSetKeystore {
+                    enabled: false,
+                    passphrase: pass(),
+                },
+            )
+            .await
+            .expect_err("already removed");
+        assert!(err.to_string().contains("OS slot disabled"));
+        assert!(!session.config.e2ee_remember_keystore);
+        let config: Config = serde_json::from_slice(&fs::read(root.join("config.json"))?)?;
+        assert!(!config.e2ee_remember_keystore);
+        let file = VaultFile::read(&root)?.context("vault")?;
+        assert!(!file.envelope.has_os() && file.envelope.has_passphrase());
         Ok(())
     }
 }

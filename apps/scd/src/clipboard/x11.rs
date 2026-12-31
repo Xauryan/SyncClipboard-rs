@@ -27,6 +27,7 @@ x11rb::atom_manager! {
         SENSITIVE: b"x-kde-passwordManagerHint",
         URI: b"text/uri-list",
         GNOME: b"x-special/gnome-copied-files",
+        KDE_CUT: b"application/x-kde-cutselection",
     }
 }
 
@@ -52,6 +53,7 @@ struct Selection {
     atoms: Atoms,
     data: Option<Data>,
     incoming: Option<(Atom, Vec<u8>)>,
+    after_cut_check: Option<Atom>,
     outgoing: HashMap<(Window, Atom), Outgoing>,
 }
 
@@ -85,7 +87,14 @@ pub(super) async fn run(
     loop {
         while let Some(event) = selection.conn.poll_for_event()? {
             if matches!(event, Event::KeyPress(_)) {
-                target = Some(selection.conn.get_input_focus()?.reply()?.focus);
+                let focus = selection.conn.get_input_focus()?.reply()?.focus;
+                if focus > 1
+                    && selection
+                        .window_class(focus)
+                        .is_ok_and(|class| !is_panel(&class))
+                {
+                    target = Some(focus);
+                }
                 reads.sender.send(Read::Show).await?;
                 continue;
             }
@@ -99,7 +108,7 @@ pub(super) async fn run(
                 }
             }
             if !reads.enabled() {
-                selection.incoming = None;
+                selection.cancel_read();
                 if matches!(
                     event,
                     Event::XfixesSelectionNotify(_) | Event::SelectionNotify(_)
@@ -116,7 +125,8 @@ pub(super) async fn run(
             biased;
             result = reads.session_changed() => {
                 result?;
-                selection.incoming = None;
+                selection.cancel_read();
+                target = None;
                 if private {
                     selection.data = None;
                     selection.outgoing.clear();
@@ -126,18 +136,19 @@ pub(super) async fn run(
             ready = fd.readable() => ready?.clear_ready(),
             write = writes.recv() => {
                 let Some(write) = write else { return Ok(()) };
+                let saved = if write.activated { target.take() } else { None };
                 if !reads.valid(&write) { continue; }
                 let time = if write.file.is_some() {
                     if selection.conn.get_selection_owner(atoms.CLIPBOARD)?.reply()?.owner != owner || !reads.valid(&write) {continue;}
                     timestamp
                 } else {CURRENT_TIME};
                 let paste = write.activated && AUTO_PASTE.load(std::sync::atomic::Ordering::Acquire);
-                selection.incoming = None;
+                selection.cancel_read();
                 selection.conn.set_selection_owner(window,atoms.CLIPBOARD,time)?.check()?;
                 if selection.conn.get_selection_owner(atoms.CLIPBOARD)?.reply()?.owner != window {continue;}
                 private = reads.encrypted();
                 selection.data = Some(write.into());
-                if paste && let Err(e) = selection.paste(target.take()).await {
+                if paste && let Err(e) = selection.paste(saved).await {
                     eprintln!("X11 auto-paste: {e}");
                 }
             }
@@ -189,10 +200,29 @@ impl Selection {
                 atoms,
                 data: None,
                 incoming: None,
+                after_cut_check: None,
                 outgoing: HashMap::new(),
             },
             root,
         ))
+    }
+
+    fn window_class(&self, window: Window) -> Result<Vec<u8>> {
+        let mut parent = window;
+        for _ in 0..8 {
+            let class = self
+                .conn
+                .get_property(false, parent, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)?
+                .reply()?;
+            if !class.value.is_empty() {
+                return Ok(class.value);
+            }
+            parent = self.conn.query_tree(parent)?.reply()?.parent;
+            if parent == NONE {
+                break;
+            }
+        }
+        Ok(Vec::new())
     }
 
     async fn paste(&self, target: Option<Window>) -> Result<()> {
@@ -202,31 +232,11 @@ impl Selection {
         if window <= 1 {
             return Ok(());
         }
-        let mut terminal = false;
-        let mut parent = window;
-        for _ in 0..8 {
-            let class = conn
-                .get_property(false, parent, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)?
-                .reply()?;
-            if !class.value.is_empty() {
-                if class.value.split(|&c| c == 0).any(|s| {
-                    s.eq_ignore_ascii_case(b"sc-ui-linux")
-                        || s.eq_ignore_ascii_case(b"syncclipboard")
-                }) {
-                    return Ok(());
-                }
-                terminal = is_terminal(&class.value);
-                break;
-            }
-            parent = conn.query_tree(parent)?.reply()?.parent;
-            if parent == NONE {
-                break;
-            }
+        let class = self.window_class(window)?;
+        if is_panel(&class) {
+            return Ok(());
         }
-        let min = conn.setup().min_keycode;
-        let keys = conn
-            .get_keyboard_mapping(min, conn.setup().max_keycode - min + 1)?
-            .reply()?;
+        let (min, keys) = keyboard_mapping(conn)?;
         let key = |symbol| {
             keys.keysyms
                 .chunks(keys.keysyms_per_keycode as usize)
@@ -237,7 +247,7 @@ impl Selection {
             return Ok(());
         };
         let mut chord = vec![ctrl];
-        if terminal {
+        if is_terminal(&class) {
             let Some(shift) = key(0xffe1) else {
                 return Ok(());
             };
@@ -322,7 +332,25 @@ impl Selection {
         Ok(())
     }
 
-    fn property(&self) -> Result<GetPropertyReply> {
+    fn cancel_read(&mut self) {
+        self.incoming = None;
+        self.after_cut_check = None;
+    }
+
+    fn limit(&self, target: Atom) -> usize {
+        let a = self.atoms;
+        if target == a.KDE_CUT {
+            uri::CUT_LIMIT
+        } else if [a.URI, a.GNOME].contains(&target) {
+            uri::LIST_LIMIT
+        } else if [a.TEXT, a.UTF8_STRING].contains(&target) {
+            ContentPolicy::default().max_bytes
+        } else {
+            IMAGE_LIMIT
+        }
+    }
+
+    fn property(&self, limit: usize) -> Result<GetPropertyReply> {
         Ok(self
             .conn
             .get_property(
@@ -331,34 +359,46 @@ impl Selection {
                 self.atoms.SYNC_CLIP_DATA,
                 AtomEnum::ANY,
                 0,
-                (IMAGE_LIMIT / 4) as u32,
+                limit.div_ceil(4) as u32,
             )?
             .reply()?)
     }
 
-    fn decode(&self, target: Atom, data: Vec<u8>) -> Reply {
-        if target == self.atoms.URI || target == self.atoms.GNOME {
-            return uri::parse(&data, target == self.atoms.GNOME)
-                .map_or(Reply::Rejected("unsupported file selection"), Reply::Data);
+    fn decode(&mut self, target: Atom, data: Vec<u8>) -> Result<Reply> {
+        if target == self.atoms.KDE_CUT {
+            let Some(next) = self.after_cut_check.take() else {
+                return Ok(Reply::Rejected("selection changed"));
+            };
+            if data.starts_with(b"1") {
+                return Ok(Reply::Rejected("cut selection"));
+            }
+            self.convert(next)?;
+            return Ok(Reply::Pending);
         }
-        self.formats()
+        if target == self.atoms.URI || target == self.atoms.GNOME {
+            return Ok(uri::parse(&data, target == self.atoms.GNOME)
+                .map_or(Reply::Rejected("unsupported file selection"), Reply::Data));
+        }
+        Ok(self
+            .formats()
             .into_iter()
             .find(|(atom, _)| *atom == target)
             .and_then(|(_, mime)| Read::external(mime, data))
-            .map_or(Reply::Rejected("unsupported clipboard"), Reply::Data)
+            .map_or(Reply::Rejected("unsupported clipboard"), Reply::Data))
     }
 
     fn process(&mut self, event: Event) -> Result<Reply> {
         let a = self.atoms;
         match event {
             Event::XfixesSelectionNotify(e) if e.selection == a.CLIPBOARD => {
-                self.incoming = None;
+                self.cancel_read();
                 if e.owner != self.window && e.owner != NONE {
                     self.convert(a.TARGETS)?;
                 }
             }
             Event::SelectionNotify(e) if e.selection == a.CLIPBOARD => {
                 if e.property == NONE {
+                    self.cancel_read();
                     if e.target == a.TARGETS {
                         self.convert(a.UTF8_STRING)?;
                     } else if e.target == a.UTF8_STRING {
@@ -368,63 +408,64 @@ impl Selection {
                     }
                     return Ok(Reply::Pending);
                 }
-                let p = self.property()?;
-                if p.bytes_after != 0 {
+                let limit = self.limit(e.target);
+                let p = self.property(limit)?;
+                if p.bytes_after != 0 || p.value.len() > limit {
+                    self.cancel_read();
                     self.conn.delete_property(self.window, a.SYNC_CLIP_DATA)?;
                     return Ok(Reply::Rejected("clipboard too large"));
                 }
                 if e.target == a.TARGETS {
+                    self.cancel_read();
                     let targets = p.value32().into_iter().flatten().collect::<Vec<_>>();
                     if targets.contains(&a.SENSITIVE) {
                         return Ok(Reply::Rejected("sensitive clipboard"));
                     }
-                    if targets.contains(&a.GNOME) {
-                        self.convert(a.GNOME)?;
-                    } else if targets.contains(&a.URI) {
-                        self.convert(a.URI)?;
-                    } else if let Some((target, _)) = self
-                        .formats()
+                    let Some(target) = [a.GNOME, a.URI]
                         .into_iter()
-                        .find(|(t, _)| targets.contains(t))
-                    {
-                        self.convert(target)?;
-                    } else {
+                        .chain(self.formats().map(|(atom, _)| atom))
+                        .find(|t| targets.contains(t))
+                    else {
                         return Ok(Reply::Rejected("unsupported clipboard"));
+                    };
+                    if targets.contains(&a.KDE_CUT) {
+                        self.after_cut_check = Some(target);
+                        self.convert(a.KDE_CUT)?;
+                    } else {
+                        self.convert(target)?;
                     }
                 } else if p.type_ == a.INCR {
                     self.incoming = Some((e.target, Vec::new()));
                 } else if p.format == 8 && e.target == p.type_ {
-                    return Ok(self.decode(e.target, p.value));
+                    return self.decode(e.target, p.value);
                 } else {
+                    self.cancel_read();
                     return Ok(Reply::Rejected("invalid clipboard property"));
                 }
             }
             Event::PropertyNotify(e)
                 if e.window == self.window
                     && e.atom == a.SYNC_CLIP_DATA
-                    && e.state == Property::NEW_VALUE
-                    && self.incoming.is_some() =>
+                    && e.state == Property::NEW_VALUE =>
             {
-                let p = self.property()?;
-                let (target, data) = self.incoming.as_mut().expect("active INCR");
-                let limit = if [a.TEXT, a.UTF8_STRING].contains(target) {
-                    ContentPolicy::default().max_bytes
-                } else {
-                    IMAGE_LIMIT
+                let Some((target, mut data)) = self.incoming.take() else {
+                    return Ok(Reply::Pending);
                 };
+                let limit = self.limit(target);
+                let p = self.property(limit)?;
                 if p.bytes_after != 0
                     || p.format != 8
-                    || *target != p.type_
+                    || target != p.type_
                     || p.value.len() + data.len() > limit
                 {
-                    self.incoming = None;
+                    self.cancel_read();
                     self.conn.delete_property(self.window, e.atom)?;
                     return Ok(Reply::Rejected("invalid clipboard transfer"));
                 } else if p.value.is_empty() {
-                    let (target, bytes) = self.incoming.take().expect("active INCR");
-                    return Ok(self.decode(target, bytes));
+                    return self.decode(target, data);
                 } else {
                     data.extend_from_slice(&p.value);
+                    self.incoming = Some((target, data));
                 }
             }
             Event::SelectionClear(e) if e.selection == a.CLIPBOARD => self.data = None,
@@ -556,6 +597,12 @@ impl Selection {
     }
 }
 
+fn is_panel(wm_class: &[u8]) -> bool {
+    wm_class
+        .split(|&c| c == 0)
+        .any(|s| s.eq_ignore_ascii_case(b"sc-ui-linux") || s.eq_ignore_ascii_case(b"syncclipboard"))
+}
+
 fn is_terminal(wm_class: &[u8]) -> bool {
     const TERMINALS: &[&str] = &[
         "alacritty",
@@ -604,12 +651,18 @@ fn terminal_matching_uses_complete_class_fields() {
     assert!(!is_terminal(b"test\0firefox\0"));
 }
 
-fn hotkey(conn: &RustConnection, root: Window) -> Result<()> {
+fn keyboard_mapping(conn: &RustConnection) -> Result<(Keycode, GetKeyboardMappingReply)> {
     let setup = conn.setup();
     let min = setup.min_keycode;
     let keys = conn
         .get_keyboard_mapping(min, setup.max_keycode - min + 1)?
         .reply()?;
+    anyhow::ensure!(keys.keysyms_per_keycode != 0, "empty X11 keyboard mapping");
+    Ok((min, keys))
+}
+
+fn hotkey(conn: &RustConnection, root: Window) -> Result<()> {
+    let (min, keys) = keyboard_mapping(conn)?;
     let code = keys
         .keysyms
         .chunks(keys.keysyms_per_keycode as usize)
@@ -709,6 +762,8 @@ async fn xtest_pastes_only_to_the_saved_focus_and_selects_the_terminal_chord() -
     conn.set_selection_owner(selection.window, selection.atoms.CLIPBOARD, CURRENT_TIME)?
         .check()?;
     for (class, expected) in [
+        ("SyncClipboard", vec![]),
+        ("sc-ui-linux", vec![]),
         ("editor", vec![0xffe3, 0x76]),
         ("Alacritty", vec![0xffe3, 0xffe1, 0x76]),
     ] {
@@ -739,5 +794,87 @@ async fn xtest_pastes_only_to_the_saved_focus_and_selects_the_terminal_chord() -
         .check()?;
     selection.paste(Some(target)).await?;
     assert!(conn.poll_for_event()?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated Xvfb display"]
+async fn kde_operation_must_precede_uri_and_incr_must_respect_the_target_limit() -> Result<()> {
+    let (mut owner, _) = Selection::open()?;
+    let a = owner.atoms;
+    let window = owner.window;
+    owner
+        .conn
+        .set_selection_owner(window, a.CLIPBOARD, CURRENT_TIME)?
+        .check()?;
+    let notify = |target| {
+        Event::SelectionNotify(SelectionNotifyEvent {
+            response_type: SELECTION_NOTIFY_EVENT,
+            sequence: 0,
+            time: CURRENT_TIME,
+            requestor: window,
+            selection: a.CLIPBOARD,
+            target,
+            property: a.SYNC_CLIP_DATA,
+        })
+    };
+    let requested = |selection: &Selection| -> Result<Vec<Atom>> {
+        // Fence queued conversion requests before draining this client's events.
+        selection.conn.get_input_focus()?.reply()?;
+        let mut targets = Vec::new();
+        while let Some(event) = selection.conn.poll_for_event()? {
+            if let Event::SelectionRequest(request) = event {
+                targets.push(request.target);
+            }
+        }
+        Ok(targets)
+    };
+    for (flag, copy) in [
+        (b"1\0".as_slice(), false),
+        (&[b'0'; 17], false),
+        (b"0", true),
+    ] {
+        owner
+            .conn
+            .change_property32(
+                PropMode::REPLACE,
+                window,
+                a.SYNC_CLIP_DATA,
+                AtomEnum::ATOM,
+                &[a.UTF8_STRING, a.KDE_CUT, a.URI],
+            )?
+            .check()?;
+        assert!(matches!(owner.process(notify(a.TARGETS))?, Reply::Pending));
+        assert_eq!(requested(&owner)?, [a.KDE_CUT]);
+        owner
+            .conn
+            .change_property8(PropMode::REPLACE, window, a.SYNC_CLIP_DATA, a.KDE_CUT, flag)?
+            .check()?;
+        let answer = owner.process(notify(a.KDE_CUT))?;
+        if copy {
+            assert!(matches!(answer, Reply::Pending));
+            assert_eq!(requested(&owner)?, [a.URI]);
+        } else {
+            assert!(matches!(answer, Reply::Rejected(_)));
+            assert!(requested(&owner)?.is_empty());
+        }
+    }
+    for (target, limit) in [(a.URI, 65536), (a.GNOME, 65536), (a.KDE_CUT, 16)] {
+        owner.incoming = Some((target, vec![0; limit]));
+        owner
+            .conn
+            .change_property8(PropMode::REPLACE, window, a.SYNC_CLIP_DATA, target, b"x")?
+            .check()?;
+        let event = Event::PropertyNotify(PropertyNotifyEvent {
+            response_type: PROPERTY_NOTIFY_EVENT,
+            sequence: 0,
+            window,
+            atom: a.SYNC_CLIP_DATA,
+            time: CURRENT_TIME,
+            state: Property::NEW_VALUE,
+        });
+        assert!(matches!(owner.process(event)?, Reply::Rejected(_)));
+        assert!(owner.incoming.is_none());
+    }
     Ok(())
 }

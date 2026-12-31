@@ -512,6 +512,14 @@ async fn builtin_switch_preserves_plain_profile_and_rebinds_locked_vault_after_r
     synced(&root, 0).await?;
     ok(&root, Req::Push("plain".into())).await?;
     synced(&root, 1).await?;
+    let mut code = sc_core::vault::DeviceKeys::owner()?.recovery_code()?;
+    let recover = Req::VaultRecover {
+        code: SecretText(std::mem::take(&mut *code)),
+        passphrase: None,
+        remember_keystore: false,
+    };
+    let error = request(&root, recover).await.expect_err("plain profile");
+    assert!(error.to_string().contains("join a vault first"));
     let device = std::fs::read(root.join("device"))?;
     let pass = || Some(SecretText("secret".into()));
     ok(

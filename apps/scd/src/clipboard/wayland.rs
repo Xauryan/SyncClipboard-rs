@@ -63,24 +63,24 @@ impl State {
     }
 
     fn selection(&mut self, id: Option<ObjectId>) -> Option<Vec<(String, OwnedFd)>> {
+        let formats = id.and_then(|id| self.offers.remove(&id));
         // A single dispatch_pending can deliver several selections. Claim
         // the first even if empty, and never cancel its pipe for a later one.
         match self.sampling {
             Sampling::Taken => return None,
             Sampling::Once => self.sampling = Sampling::Taken,
-            Sampling::Monitor => {
-                self.reads.changed();
-                self.cancel_read();
-            }
+            Sampling::Monitor => {}
         }
-        let formats = self.offers.remove(&id?)?;
-        if !self.reads.enabled() {
+        // Our own offer can arrive after a newer remote file has begun downloading.
+        if formats.as_ref().is_some_and(|f| f.contains(&self.marker)) {
             return None;
         }
-        if formats
-            .iter()
-            .any(|m| m == &self.marker || m == "x-kde-passwordManagerHint")
-        {
+        if matches!(self.sampling, Sampling::Monitor) {
+            self.reads.changed();
+            self.cancel_read();
+        }
+        let formats = formats?;
+        if !self.reads.enabled() || formats.iter().any(|m| m == "x-kde-passwordManagerHint") {
             return None;
         }
         let mime = [uri::GNOME, uri::LIST]
@@ -89,8 +89,6 @@ impl State {
             .chain(TEXT.iter())
             .find_map(|name| formats.iter().find(|s| s.eq_ignore_ascii_case(name)))?
             .clone();
-        let (writer, reader) = pipe::pipe().ok()?;
-        let writer = writer.into_blocking_fd().ok()?;
         let reads = self.reads.sender.clone();
         let files = [uri::GNOME, uri::LIST]
             .iter()
@@ -100,20 +98,40 @@ impl State {
             .to_ascii_lowercase()
             .parse::<Mime>()
             .unwrap_or(Mime::Text);
-        let mut pipes = vec![(mime, writer)];
+        let mut pipes = Vec::new();
+        let mut receive = |name| {
+            let (writer, reader) = pipe::pipe().ok()?;
+            pipes.push((name, writer.into_blocking_fd().ok()?));
+            Some(reader)
+        };
+        // Request the small operation flag first, even when a text fallback
+        // is also offered. A failed flag read must never turn a cut into a copy.
+        let kde = match formats
+            .iter()
+            .find(|m| m.eq_ignore_ascii_case(uri::KDE_CUT))
+        {
+            Some(name) => Some(receive(name.clone())?),
+            None => None,
+        };
+        let reader = receive(mime)?;
         let html = if files.is_none()
             && kind == Mime::Text
             && formats.iter().any(|s| s == Mime::Html.as_str())
         {
-            let (writer, reader) = pipe::pipe().ok()?;
-            pipes.push((Mime::Html.as_str().into(), writer.into_blocking_fd().ok()?));
-            Some(reader)
+            Some(receive(Mime::Html.as_str().into())?)
         } else {
             None
         };
         self.reading = Some(tokio::spawn(async move {
+            if let Some(flag) = kde
+                && read_pipe(flag, uri::CUT_LIMIT)
+                    .await
+                    .is_none_or(|bytes| bytes.starts_with(b"1"))
+            {
+                return;
+            }
             if let Some(format) = files {
-                if let Some(bytes) = read_pipe(reader, 65536).await
+                if let Some(bytes) = read_pipe(reader, uri::LIST_LIMIT).await
                     && let Some(read) = uri::parse(&bytes, format == uri::GNOME)
                 {
                     let _ = reads.send(read).await;
@@ -468,6 +486,86 @@ async fn current_rejects_unusable_selections_promptly() -> Result<()> {
             result.is_err_and(|err| err.to_string().contains("clipboard")),
             "{offer:?}"
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn own_selection_preserves_the_next_file_but_an_external_clear_invalidates_it() -> Result<()>
+{
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let server = sc_server::run_server(root.join("server"), "127.0.0.1:0".parse()?).await?;
+    let endpoint = server.address.to_string();
+    let mut clients = Vec::new();
+    for name in ["sender", "receiver"] {
+        let creds = sc_client::pair(&server.pairing_uri(&endpoint).await?, name).await?;
+        let mut client = Client::start(&root.join(name), creds, Default::default())?;
+        client.configure_files(Some(Default::default()));
+        let _ = timeout(Duration::from_secs(5), client.status.wait_for(|s| s.online)).await??;
+        clients.push(client);
+    }
+    let path = root.join("data");
+    std::fs::write(&path, b"hello")?;
+    clients[0].request(Command::PushFile(path)).await?;
+    let client = &mut clients[1];
+    let offer = timeout(
+        Duration::from_secs(5),
+        client.writes.wait_for(Option::is_some),
+    )
+    .await??
+    .as_ref()
+    .and_then(|w| w.file.clone())
+    .context("expected remote file")?;
+    let mut state = test_state(Sampling::Monitor);
+    let (_active, session) = watch::channel(Some(client.clone()));
+    state.reads.session = Some(session);
+    let id = ObjectId::null();
+    state
+        .offers
+        .insert(id.clone(), vec![uri::LIST.into(), state.marker.clone()]);
+    assert!(state.selection(Some(id)).is_none());
+    assert!(state.offers.is_empty());
+    assert!(client.current_file(&offer));
+    assert!(state.selection(None).is_none());
+    assert!(!client.current_file(&offer));
+    Ok(())
+}
+
+#[tokio::test]
+async fn kde_cut_flag_wins_over_uri_and_text_fallback() -> Result<()> {
+    use std::io::Write as _;
+    let mut state = test_state(Sampling::Monitor);
+    let (sender, mut reads) = mpsc::channel(1);
+    state.reads.sender = sender;
+    for (flag, copy) in [
+        (b"1".as_slice(), false),
+        (b"1\0", false),
+        (&[b'0'; 17], false),
+        (b"0", true),
+    ] {
+        let id = ObjectId::null();
+        state.offers.insert(
+            id.clone(),
+            vec![TEXT[0].into(), uri::LIST.into(), uri::KDE_CUT.into()],
+        );
+        let pipes = state.selection(Some(id)).context("file offer")?;
+        for (name, fd) in pipes {
+            let bytes = match name.as_str() {
+                uri::KDE_CUT => flag,
+                uri::LIST => b"file:///tmp/selection",
+                _ => anyhow::bail!("unexpected text fallback"),
+            };
+            std::fs::File::from(fd).write_all(bytes)?;
+        }
+        state.reading.take().context("read task")?.await?;
+        if copy {
+            assert!(
+                matches!(reads.try_recv(),Ok(Read::File(path)) if path==std::path::Path::new("/tmp/selection"))
+            );
+        } else {
+            assert!(reads.try_recv().is_err());
+        }
     }
     Ok(())
 }

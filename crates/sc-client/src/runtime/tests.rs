@@ -335,3 +335,35 @@ async fn clipboard_paths_require_opt_in_and_a_current_head_and_generation() -> R
     assert_eq!(std::fs::read(path)?, b"world");
     Ok(())
 }
+
+#[test]
+fn startup_removes_only_real_receive_directories_in_private_staging() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let staging = root.join("staging");
+    sc_storage::private_dir(&staging)?;
+    let abandoned = staging.join("syncclip-receive-abandoned");
+    std::fs::create_dir_all(abandoned.join("nested"))?;
+    std::fs::write(abandoned.join("nested/file"), b"cache")?;
+    let other = staging.join("other");
+    std::fs::create_dir(&other)?;
+    let regular = staging.join("syncclip-receive-file");
+    std::fs::write(&regular, b"keep")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&other, staging.join("syncclip-receive-symlink"))?;
+    Clipboard::new(root, false)?;
+    assert!(!abandoned.exists());
+    assert!(other.is_dir());
+    assert_eq!(std::fs::read(regular)?, b"keep");
+    #[cfg(unix)]
+    {
+        assert!(staging.join("syncclip-receive-symlink").is_symlink());
+        let alias = root.join("alias");
+        std::fs::create_dir(&alias)?;
+        std::fs::create_dir(&abandoned)?;
+        std::os::unix::fs::symlink(&staging, alias.join("staging"))?;
+        assert!(Clipboard::new(&alias, false).is_err());
+        assert!(abandoned.is_dir());
+    }
+    Ok(())
+}

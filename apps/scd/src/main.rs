@@ -590,6 +590,7 @@ async fn daemon(
         }
     };
     clipboard_task.abort();
+    let _ = clipboard_task.await;
     daemon.session.lock().await.shutdown().await;
     let (clipboard, thumbnails) = tokio::join!(
         daemon.clipboard_worker.shutdown(),

@@ -1,7 +1,9 @@
 // All pasteboard and notification operations run on the main event loop.
 // The menu app owns keyboard events and windows.
 #import <AppKit/AppKit.h>
+#include <limits.h>
 #include <stdbool.h>
+#include <string.h>
 
 typedef bool (*Sink)(int, const void *, size_t);
 static Sink sink;
@@ -43,8 +45,13 @@ static void sample(void) {
                 observed = change;
                 return;
             }
-            const char *path = url.fileSystemRepresentation;
-            if (path && board.changeCount == change && sink(9, path, strlen(path))) observed = change;
+            NSURL *fileURL = url.filePathURL;
+            char buf[PATH_MAX];
+            if (!fileURL || ![fileURL getFileSystemRepresentation:buf maxLength:sizeof(buf)]) {
+                observed = change;
+                return;
+            }
+            if (board.changeCount == change && sink(9, buf, strlen(buf))) observed = change;
             return;
         }
         NSArray *types = @[NSPasteboardTypePNG, @"public.jpeg", @"com.compuserve.gif",
@@ -134,8 +141,8 @@ void sc_mac_write(int kind, const void *bytes, size_t len, const void *html, siz
                 if (!path) return;
                 NSURL *url = [NSURL fileURLWithPath:path];
                 if (board.changeCount != observed || !sink(10, write, 0)) return;
-                [board clearContents];
-                if ([board writeObjects:@[url]]) observed = board.changeCount;
+                NSInteger change = [board clearContents];
+                if ([board writeObjects:@[url]] && board.changeCount == change) observed = change;
                 return;
             }
             NSArray *types = @[NSPasteboardTypePNG, @"public.jpeg", @"com.compuserve.gif",

@@ -139,7 +139,7 @@ impl EncryptedSession {
     ) -> Result<Self> {
         sc_storage::private_dir(root)?;
         let bytes = fs::read(root.join("vault"))?;
-        let (mut file, local, mut changed) = if bytes.starts_with(MAGIC) {
+        let (mut file, local, migrated) = if bytes.starts_with(MAGIC) {
             let file = VaultFile::decode(&bytes)?;
             let local = match os.and_then(|os| file.envelope.unlock_os(os).ok()) {
                 Some(key) => key,
@@ -178,19 +178,32 @@ impl EncryptedSession {
             keys.recovery_public().is_none() || file.envelope.has_passphrase(),
             "sole administrator requires a fallback passphrase"
         );
+        let mut added = None;
         if remember
             && !file.envelope.has_os()
             && let Some(os) = os
         {
             match file.envelope.add_os(&local, os) {
-                Ok(()) => changed = true,
+                Ok(()) => added = Some(os),
                 Err(e) => eprintln!("OS keystore unavailable: {e}"),
             }
         }
-        let vault = Vault::unlock(root, creds.space, keys, local)?;
-        if changed {
-            file.replace(root)?;
-        }
+        let vault = Vault::unlock(root, creds.space, keys, local)
+            .and_then(|vault| {
+                if migrated || added.is_some() {
+                    file.replace(root)?;
+                }
+                Ok(vault)
+            })
+            .inspect_err(|_| {
+                // A pre-existing slot belongs to the persisted profile.
+                if let Some(os) = added
+                    && let Some(id) = file.envelope.os_handle()
+                    && let Err(e) = os.delete(id)
+                {
+                    eprintln!("retire unused OS slot: {e}");
+                }
+            })?;
         let transport = Transport::new(creds)?;
         transport.set_epoch(vault.epoch());
         Ok(Self { transport, vault })
