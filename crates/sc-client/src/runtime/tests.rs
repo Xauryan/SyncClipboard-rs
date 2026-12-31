@@ -1,0 +1,199 @@
+use super::*;
+use sc_server::{Server, run_server};
+
+async fn device(server: &Server) -> Result<Credentials> {
+    crate::pair(
+        &server.pairing_uri(&server.address.to_string()).await?,
+        "test",
+    )
+    .await
+}
+
+async fn wait(client: &mut Client, check: impl Fn(&Status) -> bool) -> Result<()> {
+    let status = client.status.clone();
+    let _ = timeout(Duration::from_secs(6), client.status.wait_for(check))
+        .await
+        .with_context(|| format!("timed out: {:?}", status.borrow()))??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn offline_history_and_pending_fence_survive_real_outage() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let dir = root.path();
+    let server = run_server(dir.join("server"), "127.0.0.1:0".parse()?).await?;
+    let addr = server.address;
+    let (a, b) = (device(&server).await?, device(&server).await?);
+    let mut alice = Client::start(&dir.join("a"), a.clone(), ContentPolicy::default())?;
+    let mut bob = Client::start(&dir.join("b"), b.clone(), ContentPolicy::default())?;
+    wait(&mut alice, |s| s.online).await?;
+    wait(&mut bob, |s| s.online).await?;
+    alice.request(Command::Push("old".into())).await?;
+    let write = timeout(
+        Duration::from_secs(5),
+        bob.writes
+            .wait_for(|w| w.as_ref().is_some_and(|w| w.text == "old")),
+    )
+    .await??
+    .clone()
+    .context("old clipboard write")?;
+    bob.request(Command::Capture {
+        text: write.text,
+        sensitive: false,
+        receipt: Some(write.receipt),
+    })
+    .await?;
+    wait(&mut alice, |s| s.pending == 0 && s.cursor.get() == 1).await?;
+    server.shutdown().await?;
+    wait(&mut alice, |s| !s.online).await?;
+    wait(&mut bob, |s| !s.online).await?;
+    drop(bob);
+    // Inject the capture time just beyond the offline live window. Keep the
+    // real outage, actor queue, durable outbox and reconnect on the wire.
+    alice
+        .request_at(Command::Push("offline".into()), now() + 15_001)
+        .await?;
+    wait(&mut alice, |s| s.pending == 1).await?;
+    // Keep A stopped while B publishes the new head, then restore the durable fence.
+    let creds = rusqlite::Connection::open(dir.join("a/client.db"))?;
+    assert!(
+        !creds.query_row("SELECT is_live FROM pending_ops", [], |r| r
+            .get::<_, bool>(0))?
+    );
+    drop(alice);
+    let _server = run_server(dir.join("server"), addr).await?;
+    let mut bob = Client::start(&dir.join("b"), b, ContentPolicy::default())?;
+    let online = "在线".repeat(12000);
+    bob.request(Command::Push(online.clone())).await?;
+    wait(&mut bob, |s| {
+        s.online && s.pending == 0 && s.head_rev.0 == 2
+    })
+    .await?;
+    let mut alice = Client::start(&dir.join("a"), a, ContentPolicy::default())?;
+    wait(&mut alice, |s| {
+        s.online && s.cursor.get() == 3 && s.pending == 0
+    })
+    .await?;
+    wait(&mut bob, |s| s.cursor.get() == 3).await?;
+    assert_eq!(alice.status.borrow().notice, Some(Notice::HistoryOnly));
+    assert_eq!(bob.request(Command::Pull).await?, online);
+    assert_eq!(alice.request(Command::Pull).await?, online);
+    assert_eq!(bob.status.borrow().head_rev.0, 2);
+    assert!(bob.request(Command::History).await?.contains("offline"));
+    assert!(alice.writes.borrow().is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn slow_file_capture_cannot_reclaim_head_after_clock_clamp() -> Result<()> {
+    use std::io::Write as _;
+    let dir = tempfile::tempdir()?;
+    let server = run_server(dir.path().join("server"), "127.0.0.1:0".parse()?).await?;
+    let mut client = Client::start(
+        &dir.path().join("client"),
+        device(&server).await?,
+        Default::default(),
+    )?;
+    wait(&mut client, |s| s.online).await?;
+    let (input, mut output) = std::io::pipe()?;
+    #[cfg(unix)]
+    let input = std::os::fd::OwnedFd::from(input);
+    #[cfg(windows)]
+    let input = std::os::windows::io::OwnedHandle::from(input);
+    let source = client.clone();
+    let file = Command::SubmitFile(
+        input.into(),
+        "application/octet-stream".into(),
+        "slow.bin".into(),
+    );
+    // Both timestamps fall outside the server's 5s lower bound. A live
+    // append arriving second would win on the server's sequence tie-break.
+    let start = now() - 12_000;
+    let slow = source.request_at(file, start);
+    tokio::pin!(slow);
+    assert!(futures_util::poll!(&mut slow).is_pending());
+    client
+        .request_at(Command::Push("newer".into()), start + 1000)
+        .await?;
+    wait(&mut client, |s| s.cursor.get() == 1 && s.pending == 0).await?;
+    let head = client.status.borrow().head;
+    tokio::task::spawn_blocking(move || output.write_all(&vec![42; BLOB_LIMIT + 1])).await??;
+    slow.await?;
+    wait(&mut client, |s| s.cursor.get() == 2 && s.pending == 0).await?;
+    assert_eq!(client.status.borrow().head, head);
+    assert_eq!(client.status.borrow().head_rev, HeadRev(1));
+    assert_eq!(client.status.borrow().notice, Some(Notice::HistoryOnly));
+    assert_eq!(client.request(Command::Pull).await?, "newer");
+    assert!(
+        client
+            .query(Default::default())
+            .await?
+            .rows
+            .iter()
+            .any(|row| row.kind == sc_model::HistoryKind::File)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn historical_image_download_is_rooted_and_missing_sealed_blob_recovers() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let server = run_server(dir.path().join("server"), "127.0.0.1:0".parse()?).await?;
+    let mut a = Client::start(
+        &dir.path().join("a"),
+        device(&server).await?,
+        Default::default(),
+    )?;
+    wait(&mut a, |s| s.online).await?;
+    let bytes = include_bytes!("../../../../tests/4k.png");
+    let blob = BlobId::digest(bytes);
+    a.request(Command::Image(Image {
+        mime: Mime::Png,
+        bytes: bytes.as_slice().into(),
+    }))
+    .await?;
+    wait(&mut a, |s| s.cursor.get() == 1 && s.pending == 0).await?;
+    let image = a.status.borrow().head.context("image head")?;
+    a.request(Command::Push("next".into())).await?;
+    wait(&mut a, |s| s.cursor.get() == 2 && s.pending == 0).await?;
+    let root = dir.path().join("b");
+    let mut b = Client::start(&root, device(&server).await?, Default::default())?;
+    wait(&mut b, |s| s.online && s.cursor.get() == 2).await?;
+    assert!(!b.cas.path(blob).exists());
+    let (_, path) = b.image_source(image).await?;
+    assert_eq!(std::fs::read(&path)?, bytes);
+    let db = rusqlite::Connection::open(root.join("client.db"))?;
+    assert!(db.query_row("SELECT EXISTS(SELECT 1 FROM blob_roots JOIN blobs USING(blob_id) WHERE owner=?1 AND blob_id=?2 AND state=1)", rusqlite::params![image.0, blob.0], |r| r.get::<_, bool>(0))?);
+    // Move away the read-only file without changing its attributes.
+    std::fs::rename(&path, root.join("lost.png"))?;
+    let remote = sc_storage::Cas::new(dir.path().join("server/cas"))?.path(blob);
+    let saved = dir.path().join("unavailable.png");
+    std::fs::rename(&remote, &saved)?;
+    b.request(Command::Activate {
+        item_id: image,
+        expected_head_rev: None,
+        plain_text_only: false,
+    })
+    .await?;
+    // A failed repair must not drive a WSS reconnect/GET loop. A wake
+    // retries the same durable Head once the server copy is available.
+    wait(&mut b, |s| {
+        s.error.as_ref().is_some_and(|e| e.contains("404"))
+    })
+    .await?;
+    assert!(
+        b.status.borrow().online,
+        "missing CAS data tore down the control connection"
+    );
+    assert!(!path.exists());
+    std::fs::rename(saved, remote)?;
+    b.request(Command::Wake).await?;
+    let _ = timeout(
+        Duration::from_secs(4),
+        b.writes
+            .wait_for(|w| w.as_ref().is_some_and(|w| w.image.is_some())),
+    )
+    .await??;
+    assert_eq!(std::fs::read(path)?, bytes);
+    Ok(())
+}

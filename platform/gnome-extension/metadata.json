@@ -1,0 +1,7 @@
+{
+  "uuid": "gnome-bridge@syncclipboard.org",
+  "name": "SyncClipboard Wayland Bridge",
+  "description": "Forward text clipboard events to the SyncClipboard daemon on the session bus.",
+  "shell-version": ["45", "46", "47", "48", "49"],
+  "version": 1
+}

@@ -1,0 +1,87 @@
+name: Workspace
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_call:
+    inputs:
+      run_macos:
+        type: boolean
+        default: true
+      run_android:
+        type: boolean
+        default: true
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            apps: -p sc-ui-linux -p sc-ffi-android
+          - os: windows-latest
+            apps: -p sc-ui-win
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: debug-${{ runner.os }}-${{ runner.arch }}
+      - name: Install GTK 4 development libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev dbus-daemon
+      - name: Check formatting, dependency boundaries and GNOME extension syntax
+        if: runner.os == 'Linux'
+        run: |
+          cargo fmt --all --check
+          bash .github/scripts/check-dependencies.sh
+          node --input-type=module --check < platform/gnome-extension/extension.js
+      - run: cargo check -p sc-ipc --no-default-features --locked
+      - name: Build CLI test binaries, desktop UI and bridges
+        run: cargo build --locked -p scd -p sc-worker -p sc-server -p sc-ffi-ui ${{ matrix.apps }}
+      - name: Verify C ABI with the daemon
+        if: runner.os == 'Linux'
+        run: |
+          bash tests/ffi-ui.sh
+          bash tests/builtin.sh
+          bash tests/ffi-android.sh
+          if ldd target/debug/scd | grep -Ei 'lib(gtk|vulkan|png|jpeg|webp|tiff|dbus|ssl|crypto)'; then exit 1; fi
+      - run: cargo clippy --workspace --locked --all-targets -- -D warnings
+      - run: cargo test --workspace --locked
+
+  # Push and PR events have no inputs. Only an explicit boolean false skips a job.
+  macos:
+    if: toJSON(inputs.run_macos) != 'false'
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-x86_64-debug-dual-release
+      - name: Check Swift syntax and run native Rust tests
+        run: bash .github/scripts/check-macos.sh
+      - name: Build, verify and archive both architectures
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          bash packaging/macos/build.sh x86_64
+          bash packaging/macos/build.sh arm64
+
+  android:
+    if: toJSON(inputs.run_android) != 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-android
+      - name: Test Android and verify the unsigned APK
+        run: |
+          bash .github/scripts/build-android.sh
+          bash .github/scripts/check-android.sh platform/android/app/build/outputs/apk/release/app-release-unsigned.apk

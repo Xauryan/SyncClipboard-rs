@@ -1,0 +1,122 @@
+// All pasteboard and notification operations run on the main event loop.
+// The menu app owns keyboard events and windows.
+#import <AppKit/AppKit.h>
+#include <stdbool.h>
+
+typedef bool (*Sink)(int, const void *, size_t);
+static Sink sink;
+static NSInteger observed;
+static NSTimer *timer;
+static BOOL locked, sleeping, inactive;
+static double delay;
+
+static void schedule(double seconds);
+static void sample(void) {
+    @autoreleasepool {
+        if (locked || sleeping || inactive) return;
+        NSPasteboard *board = NSPasteboard.generalPasteboard;
+        NSInteger change = board.changeCount;
+        if (change == observed) {
+            schedule(MIN(2, delay * 1.5));
+            return;
+        }
+        schedule(0.12);
+        NSArray *available = board.types;
+        if (!available) return;
+        if ([available containsObject:@"org.nspasteboard.ConcealedType"] ||
+            [available containsObject:@"org.nspasteboard.TransientType"]) {
+            observed = change;
+            return;
+        }
+        NSArray *types = @[NSPasteboardTypePNG, @"public.jpeg", @"com.compuserve.gif",
+                           @"org.webmproject.webp", NSPasteboardTypeTIFF, NSPasteboardTypeString];
+        NSString *type = [board availableTypeFromArray:types];
+        if (!type) {
+            observed = change;
+            return;
+        }
+        NSData *data = [type isEqual:NSPasteboardTypeString]
+            ? [[board stringForType:type] dataUsingEncoding:NSUTF8StringEncoding]
+            : [board dataForType:type];
+        if (!data || board.changeCount != change) return;
+        if (!data.length || sink((int)[types indexOfObject:type], data.bytes, data.length))
+            observed = change;
+    }
+}
+
+static void schedule(double seconds) {
+    [timer invalidate];
+    delay = seconds;
+    timer = [NSTimer scheduledTimerWithTimeInterval:seconds repeats:NO block:^(NSTimer *t) {
+        (void)t;
+        sample();
+    }];
+    timer.tolerance = seconds / 5;
+}
+
+void sc_mac_loop(void) {
+    @autoreleasepool {
+        if (!NSApplicationLoad()) {
+            NSLog(@"SyncClipboard could not initialize AppKit");
+            return;
+        }
+        [NSRunLoop.currentRunLoop addPort:[NSPort port] forMode:NSDefaultRunLoopMode];
+        CFRunLoopRun();
+    }
+}
+
+void sc_mac_install(Sink callback) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        sink = callback;
+        observed = NSPasteboard.generalPasteboard.changeCount;
+        NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
+        NSDistributedNotificationCenter *system = NSDistributedNotificationCenter.defaultCenter;
+        void (^pause)(NSNotification *) = ^(NSNotification *note) {
+            if ([note.name isEqual:NSWorkspaceWillSleepNotification]) sleeping = YES;
+            else if ([note.name isEqual:NSWorkspaceSessionDidResignActiveNotification]) inactive = YES;
+            else locked = YES;
+            [timer invalidate];
+        };
+        void (^resume)(NSNotification *) = ^(NSNotification *note) {
+            if ([note.name isEqual:NSWorkspaceDidWakeNotification]) sleeping = NO;
+            else if ([note.name isEqual:NSWorkspaceSessionDidBecomeActiveNotification]) inactive = NO;
+            else locked = NO;
+            if (locked || sleeping || inactive) return;
+            sink(7, NULL, 0);
+            sample();
+        };
+        for (NSString *name in @[NSWorkspaceWillSleepNotification, NSWorkspaceSessionDidResignActiveNotification])
+            [workspace addObserverForName:name object:nil queue:NSOperationQueue.mainQueue usingBlock:pause];
+        for (NSString *name in @[NSWorkspaceDidWakeNotification, NSWorkspaceSessionDidBecomeActiveNotification])
+            [workspace addObserverForName:name object:nil queue:NSOperationQueue.mainQueue usingBlock:resume];
+        [system addObserverForName:@"com.apple.screenIsLocked" object:nil queue:NSOperationQueue.mainQueue usingBlock:pause];
+        [system addObserverForName:@"com.apple.screenIsUnlocked" object:nil queue:NSOperationQueue.mainQueue usingBlock:resume];
+        [workspace addObserverForName:NSWorkspaceDidActivateApplicationNotification object:nil
+            queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+                (void)note;
+                if (!locked) { delay = 0.08; sample(); }
+            }];
+        schedule(0.12);
+    });
+}
+
+void sc_mac_write(int kind, const void *bytes, size_t len, const void *html, size_t htmlLen) {
+    @autoreleasepool {
+        NSData *data = [NSData dataWithBytes:bytes length:len];
+        NSData *markup = htmlLen ? [NSData dataWithBytes:html length:htmlLen] : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSPasteboard *board = NSPasteboard.generalPasteboard;
+            NSArray *types = @[NSPasteboardTypePNG, @"public.jpeg", @"com.compuserve.gif",
+                               @"org.webmproject.webp", NSPasteboardTypeTIFF, NSPasteboardTypeString];
+            NSInteger change = [board clearContents];
+            if (![board setData:data forType:types[kind]]) {
+                NSLog(@"SyncClipboard pasteboard write failed");
+                return;
+            }
+            if (markup && ![board setData:markup forType:NSPasteboardTypeHTML])
+                NSLog(@"SyncClipboard could not add HTML to pasteboard");
+            // A newer owner may already have replaced our data.
+            if (board.changeCount == change) observed = change;
+        });
+    }
+}

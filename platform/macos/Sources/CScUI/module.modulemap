@@ -1,0 +1,4 @@
+module CScUI [system] {
+    header "../../../../apps/sc-ffi-ui/include/sc_ffi_ui.h"
+    export *
+}

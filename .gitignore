@@ -1,0 +1,16 @@
+/target
+/syncclip-server/
+**/*.rs.bk
+*.pdb
+*.db
+*.db-shm
+*.db-wal
+.DS_Store
+.idea/
+.vscode/
+platform/android/.gradle/
+platform/android/local.properties
+platform/android/**/build/
+platform/macos/DerivedData/
+platform/macos/.build/
+platform/android/rust-bridge/src/main/jniLibs/

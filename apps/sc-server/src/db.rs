@@ -1,0 +1,644 @@
+use crate::{App, Device, now_ms};
+use anyhow::{Result, ensure};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, params};
+use sc_model::*;
+use sc_protocol::{
+    CHANGES_LIMIT, Change, ObjectIds, TOTAL_INLINE_LIMIT, WireMessage as Msg, decode_item,
+    encode_item,
+};
+
+pub fn sealed(db: &Connection, space: SpaceId, id: BlobId) -> Result<bool> {
+    Ok(db
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM blob_spaces JOIN blobs USING(blob_id)
+        WHERE space_id=? AND blob_id=? AND state=1)",
+        )?
+        .query_row(params![space.0, id.0], |r| r.get(0))?)
+}
+
+pub fn grant(tx: &rusqlite::Transaction<'_>, space: SpaceId, id: BlobId) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO blob_spaces(blob_id,space_id) VALUES (?,?)",
+        params![id.0, space.0],
+    )?;
+    Ok(())
+}
+
+pub fn seal_leaf(db: &mut Connection, space: SpaceId, id: BlobId) -> Result<()> {
+    let tx = db.transaction_with_behavior(Immediate)?;
+    sc_storage::seal_in(&tx, id, &[])?;
+    grant(&tx, space, id)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(super) fn writable(db: &Connection, peer: Device) -> Result<bool> {
+    let Some(epoch) = peer.key_epoch else {
+        return Ok(true);
+    };
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM devices JOIN spaces USING(space_id)
+       WHERE device_id=? AND space_id=? AND revoked_at IS NULL AND space_mode=1 AND key_epoch=?)",
+        params![peer.id.0, peer.space.0, epoch],
+        |r| r.get(0),
+    )?)
+}
+
+struct Space {
+    state: SpaceState,
+    head: Option<ItemId>,
+    key: (i64, i64),
+}
+
+fn space(db: &Connection, id: SpaceId) -> Result<Space> {
+    let (epoch, seq, rev, head, ts, head_seq, key, membership, mode) = db.query_row(
+        "SELECT space_epoch,event_seq,head_rev,head_item_id,head_ts_ms,head_seq,
+                key_epoch,membership_rev,space_mode FROM spaces WHERE space_id=?",
+        [id.0],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)? as u64,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)? as u64,
+                r.get::<_, Option<[u8; 32]>>(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get::<_, u32>(6)?,
+                r.get::<_, i64>(7)? as u64,
+                r.get::<_, i64>(8)?,
+            ))
+        },
+    )?;
+    Ok(Space {
+        state: SpaceState {
+            mode: if mode == 0 {
+                SpaceMode::Plain
+            } else {
+                SpaceMode::Encrypted
+            },
+            space_epoch: SpaceEpoch(epoch),
+            event_seq: EventSeq::try_from(seq)?,
+            head_rev: HeadRev(rev),
+            key_epoch: KeyEpoch(key),
+            membership_rev: MembershipRev(membership),
+        },
+        head: head.map(ItemId),
+        key: (ts, head_seq),
+    })
+}
+
+impl Space {
+    fn stale(
+        &self,
+        db: &Connection,
+        id: SpaceId,
+        epoch: SpaceEpoch,
+        cursor: EventSeq,
+    ) -> Result<bool> {
+        if epoch != self.state.space_epoch || cursor > self.state.event_seq {
+            return Ok(true);
+        }
+        Ok(cursor < self.state.event_seq
+            && !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM server_events WHERE space_id=? AND event_seq=?)",
+                params![id.0, cursor.get() + 1],
+                |r| r.get::<_, bool>(0),
+            )?)
+    }
+
+    fn snapshot(&self) -> Msg {
+        Msg::SnapshotRequired {
+            space_epoch: self.state.space_epoch,
+            cut_seq: self.state.event_seq,
+        }
+    }
+
+    fn batch(&self, events: Vec<Change>, has_more: bool) -> Msg {
+        Msg::Changes {
+            events,
+            head_rev: self.state.head_rev,
+            head_item_id: self.head,
+            has_more,
+            mutation_ack: false,
+        }
+    }
+}
+
+fn since(db: &Connection, id: SpaceId, epoch: SpaceEpoch, cursor: EventSeq) -> Result<Msg> {
+    let space = space(db, id)?;
+    if space.stale(db, id, epoch, cursor)? {
+        return Ok(space.snapshot());
+    }
+    let mut stmt = db.prepare(
+        "SELECT event_cbor FROM server_events WHERE space_id=? AND event_seq>? ORDER BY event_seq LIMIT 256")?;
+    let mut rows = stmt.query(params![id.0, cursor.get()])?;
+    let mut events = Vec::new();
+    // Each persisted envelope is a complete single-event Changes frame.
+    // Counting its header again is conservative and avoids quadratic re-encoding.
+    let (mut bytes, mut inline) = (64, 0);
+    let mut last = cursor;
+    while let Some(row) = rows.next()? {
+        let frame: Vec<u8> = row.get(0)?;
+        bytes += frame.len();
+        if bytes > CHANGES_LIMIT {
+            break;
+        }
+        let Msg::Changes {
+            events: mut batch, ..
+        } = Msg::decode(&frame)?
+        else {
+            anyhow::bail!("invalid event")
+        };
+        let change = batch.pop().ok_or_else(|| anyhow::anyhow!("empty event"))?;
+        if let Some(e) = &change.encrypted {
+            inline += e.ciphertext.len();
+        }
+        if let Some(item) = &change.item {
+            for rep in &item.representations {
+                if let Payload::Inline(data) = &rep.payload {
+                    inline += data.len();
+                }
+            }
+        }
+        if inline > TOTAL_INLINE_LIMIT && !events.is_empty() {
+            break;
+        }
+        if change.event_seq.get() != last.get() + 1 {
+            return Ok(space.snapshot());
+        }
+        last = change.event_seq;
+        events.push(change);
+    }
+    ensure!(
+        !events.is_empty() || cursor == space.state.event_seq,
+        "invalid event size"
+    );
+    Ok(space.batch(events, last < space.state.event_seq))
+}
+
+fn error(code: u16, message: &str) -> Msg {
+    Msg::Error {
+        code,
+        message: message.to_owned(),
+        current: None,
+    }
+}
+
+fn receipt(db: &Connection, sid: SpaceId, device: DeviceId, op: OpId) -> Result<Option<Msg>> {
+    let bytes: Option<Vec<u8>> = db
+        .query_row(
+            "SELECT ack_cbor FROM op_receipts WHERE space_id=? AND device_id=? AND op_id=?",
+            params![sid.0, device.0, op.0],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(bytes.as_deref().map(Msg::decode).transpose()?)
+}
+fn record_exists(db: &Connection, sid: SpaceId, id: ItemId) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM server_items WHERE space_id=? AND item_id=?)",
+        params![sid.0, id.0],
+        |r| r.get(0),
+    )?)
+}
+fn object_size(db: &Connection, app: &App, blob: BlobId) -> Result<u64> {
+    Ok(
+        match db
+            .query_row(
+                "SELECT total_size FROM chunk_manifests WHERE blob_id=?",
+                [blob.0],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            Some(size) => u64::try_from(size)?,
+            None => app.cas.path(blob).metadata()?.len(),
+        },
+    )
+}
+
+pub fn process(
+    db: &mut Connection,
+    app: &App,
+    peer: Device,
+    connection: u64,
+    msg: Msg,
+) -> Result<Msg> {
+    let sid = peer.space;
+    match msg {
+        Msg::Hello {
+            space_id,
+            device_id,
+            state,
+        } => {
+            ensure!(sid == space_id && peer.id == device_id, "device mismatch");
+            let space = space(db, sid)?;
+            if state.mode != space.state.mode
+                || space.stale(db, sid, state.space_epoch, state.event_seq)?
+            {
+                return Ok(space.snapshot());
+            }
+            return Ok(Msg::Welcome {
+                state: space.state,
+                server_ts_ms: now_ms(),
+                head_item_id: space.head,
+            });
+        }
+        Msg::SyncSince {
+            space_epoch,
+            event_seq,
+        } => return since(db, sid, space_epoch, event_seq),
+        Msg::HaveBlobs { ids } => {
+            let mode = space(db, sid)?.state.mode;
+            let missing = match (mode, ids) {
+                (SpaceMode::Plain, ObjectIds::Plain(ids)) => {
+                    let mut missing = Vec::new();
+                    for id in ids {
+                        if !sealed(db, sid, id)? {
+                            missing.push(id);
+                        }
+                    }
+                    ObjectIds::Plain(missing)
+                }
+                (SpaceMode::Encrypted, ObjectIds::Ciphertext(ids)) => {
+                    let mut missing = Vec::new();
+                    for id in ids {
+                        if !sealed(db, sid, BlobId(id.0))? {
+                            missing.push(id);
+                        }
+                    }
+                    ObjectIds::Ciphertext(missing)
+                }
+                _ => return Ok(error(403, "wrong object visibility")),
+            };
+            return Ok(Msg::BlobPlan { missing });
+        }
+        _ => {}
+    }
+
+    let tx = db.transaction_with_behavior(Immediate)?;
+    ensure!(
+        tx.query_row(
+            "SELECT revoked_at IS NULL FROM devices WHERE device_id=?",
+            [peer.id.0],
+            |r| r.get::<_, bool>(0)
+        )?,
+        "revoked"
+    );
+    let mut space = space(&tx, sid)?;
+    if (space.state.mode == SpaceMode::Encrypted) != matches!(msg, Msg::AppendEncrypted { .. }) {
+        return Ok(error(403, "encrypted space"));
+    }
+    let now = now_ms();
+    let seq = EventSeq::try_from(
+        space
+            .state
+            .event_seq
+            .get()
+            .checked_add(1)
+            .ok_or(sc_model::Invalid::EventSeq)?,
+    )?;
+    let mut op = None;
+    let mut new_key = None;
+    let mut encrypted = None;
+    let (id, mut item, meta) = match msg {
+        Msg::AppendEncrypted {
+            envelope,
+            client_ts_ms,
+            is_live,
+        } => {
+            if envelope.epoch != space.state.key_epoch.0 {
+                return Ok(error(409, "key epoch changed"));
+            }
+            let op_id = envelope.op;
+            if let Some(ack) = receipt(&tx, sid, peer.id, op_id)? {
+                return Ok(ack);
+            }
+            let id = envelope.item_id();
+            if record_exists(&tx, sid, id)? {
+                return Ok(error(409, "copy already exists"));
+            }
+            if let Some((object, size)) = envelope.object {
+                let blob = BlobId(object.0);
+                if !sealed(&tx, sid, blob)? || size != object_size(&tx, app, blob)? {
+                    return Ok(error(422, "invalid ciphertext object"));
+                }
+                sc_storage::add_root(&tx, &id.0, blob)?;
+            }
+            op = Some(op_id);
+            let key = (client_ts_ms.clamp(now - 5000, now + 1000), seq.get());
+            if is_live && key > space.key {
+                new_key = Some(key);
+            }
+            encrypted = Some(envelope);
+            (
+                id,
+                None,
+                RecordMeta {
+                    accessed_at_ms: now,
+                    ..Default::default()
+                },
+            )
+        }
+        Msg::AppendClip {
+            op_id,
+            item,
+            client_ts_ms,
+            is_live,
+        } => {
+            if let Some(ack) = receipt(&tx, sid, peer.id, op_id)? {
+                return Ok(ack);
+            }
+            let id = item.item_id();
+            if item.representations.is_empty() {
+                return Ok(error(400, "empty item"));
+            }
+            for rep in &item.representations {
+                if rep.mime == Mime::Tree
+                    && !matches!(rep.payload, Payload::BlobRef { id, .. } if crate::trees::summary(&tx, sid, id, true)?.is_some())
+                {
+                    return Ok(error(422, "expected sealed tree"));
+                }
+                if let Payload::BlobRef { id: blob, size } = rep.payload {
+                    if !sealed(&tx, sid, blob)? {
+                        return Ok(error(422, "blob not sealed"));
+                    }
+                    let actual = object_size(&tx, app, blob)?;
+                    if actual != size {
+                        return Ok(error(422, "blob size mismatch"));
+                    }
+                    sc_storage::add_root(&tx, &id.0, blob)?;
+                }
+            }
+            op = Some(op_id);
+            let key = (client_ts_ms.clamp(now - 5000, now + 1000), seq.get());
+            if is_live && key > space.key {
+                new_key = Some(key);
+            }
+            let file_name = item
+                .representations
+                .iter()
+                .any(|r| r.mime == Mime::File)
+                .then(|| item.title.clone())
+                .flatten();
+            let (mut saved, mut meta) = match record(&tx, sid, id)? {
+                Some((_, saved, meta)) => (saved, meta),
+                None => (item, RecordMeta::default()),
+            };
+            if let Some(name) = file_name {
+                if meta.file_name.is_none() || saved.title == meta.file_name {
+                    saved.title = Some(name.clone());
+                }
+                meta.file_name = Some(name);
+            }
+            meta.accessed_at_ms = now;
+            meta.deleted = false;
+            (id, Some(saved), meta)
+        }
+        Msg::SetHead {
+            item_id,
+            expected_head_rev,
+        } => {
+            if expected_head_rev != space.state.head_rev {
+                return Ok(error(
+                    409,
+                    &format!("head changed: {}", space.state.head_rev.0),
+                ));
+            }
+            let Some((_, item, mut meta)) = record(&tx, sid, item_id)? else {
+                return Ok(error(404, "unknown item"));
+            };
+            if meta.deleted {
+                return Ok(error(410, "deleted item"));
+            }
+            meta.accessed_at_ms = now;
+            new_key = Some((now, seq.get()));
+            (item_id, Some(item), meta)
+        }
+        Msg::PatchRecord {
+            item_id,
+            expected_record_rev,
+            title,
+            tags,
+            starred,
+            pinned,
+            deleted,
+        } => {
+            let Some((rev, mut item, mut meta)) = record(&tx, sid, item_id)? else {
+                return Ok(error(404, "unknown item"));
+            };
+            if rev != expected_record_rev.get() {
+                return Ok(Msg::Error {
+                    code: 409,
+                    message: "record changed".into(),
+                    current: Some(Box::new(Change {
+                        encrypted: None,
+                        event_seq: EventSeq::try_from(rev)?,
+                        item_id,
+                        item: Some(item),
+                        op_id: None,
+                        meta,
+                    })),
+                });
+            }
+            if let Some(title) = title {
+                item.title = (!title.is_empty()).then_some(title);
+            }
+            if let Some(tags) = tags {
+                item.tags = tags;
+            }
+            if let Some(value) = starred {
+                meta.starred = value;
+            }
+            if let Some(value) = pinned {
+                meta.pinned = value;
+            }
+            if let Some(value) = deleted {
+                meta.deleted = value;
+            }
+            if meta.deleted && space.head == Some(item_id) {
+                space.head = None;
+                space.state.head_rev.0 += 1;
+                space.key = (now, seq.get());
+            }
+            (item_id, Some(item), meta)
+        }
+        _ => return Ok(error(400, "unsupported request")),
+    };
+    if let Some(item) = &mut item {
+        if item
+            .title
+            .as_ref()
+            .is_some_and(|s| s.len() > 4096 || s.contains('\0'))
+            || item.tags.len() > 64
+            || item
+                .tags
+                .iter()
+                .any(|tag| tag.len() > 128 || tag.contains('\0'))
+        {
+            return Ok(error(400, "title or tags too large or invalid"));
+        }
+        item.tags = std::mem::take(&mut item.tags)
+            .into_iter()
+            .map(|tag| tag.trim().to_owned())
+            .filter(|t| !t.is_empty())
+            .collect();
+        item.tags.sort();
+        item.tags.dedup();
+    }
+    let stored = match (&item, &encrypted) {
+        (Some(item), None) => encode_item(item)?,
+        (None, Some(envelope)) => envelope.encode()?,
+        _ => anyhow::bail!("invalid item"),
+    };
+    if let Some(key) = new_key {
+        space.state.head_rev.0 += 1;
+        space.head = Some(id);
+        space.key = key;
+    }
+    tx.execute(
+        "UPDATE spaces SET event_seq=?,head_rev=?,head_item_id=?,head_ts_ms=?,head_seq=?
+         WHERE space_id=?",
+        params![
+            seq.get(),
+            space.state.head_rev.0 as i64,
+            space.head.map(|i| i.0),
+            space.key.0,
+            space.key.1,
+            sid.0,
+        ],
+    )?;
+    tx.execute(
+        "INSERT INTO server_items (space_id,item_id,record_rev,deleted,item_cbor,updated_at_ms,accessed_at_ms,starred,pinned,file_name)
+         VALUES (?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(space_id,item_id) DO UPDATE SET record_rev=excluded.record_rev,
+         deleted=excluded.deleted,item_cbor=excluded.item_cbor,updated_at_ms=excluded.updated_at_ms,
+         accessed_at_ms=excluded.accessed_at_ms,starred=excluded.starred,pinned=excluded.pinned,file_name=excluded.file_name",
+        params![sid.0, id.0, seq.get(),meta.deleted,stored,now,meta.accessed_at_ms,meta.starred,meta.pinned,meta.file_name],
+    )?;
+    let mut event = space.batch(
+        vec![Change {
+            encrypted,
+            meta,
+            event_seq: seq,
+            item_id: id,
+            item,
+            op_id: op,
+        }],
+        false,
+    );
+    let bytes = event.encode()?;
+    tx.execute(
+        "INSERT INTO server_events VALUES (?,?,?,?,?,?)",
+        params![sid.0, seq.get(), op.map(|o| o.0), peer.id.0, id.0, bytes],
+    )?;
+    let reply = if let Some(op_id) = op {
+        let ack = Msg::AppendAck {
+            op_id,
+            event_seq: seq,
+            head_rev: space.state.head_rev,
+            became_head: new_key.is_some(),
+            head_item_id: space.head,
+        };
+        tx.execute(
+            "INSERT INTO op_receipts VALUES (?,?,?,?)",
+            params![sid.0, peer.id.0, op_id.0, ack.encode()?],
+        )?;
+        ack
+    } else {
+        if let Msg::Changes { mutation_ack, .. } = &mut event {
+            *mutation_ack = true;
+        }
+        event
+    };
+    tx.commit()?;
+    // Still under the DB lock, so subscribers see the same order as the log.
+    let _ = app.changes.send((sid, connection, seq, bytes.into()));
+    Ok(reply)
+}
+
+pub(super) fn read_meta(r: &rusqlite::Row<'_>) -> rusqlite::Result<RecordMeta> {
+    Ok(RecordMeta {
+        starred: r.get(2)?,
+        pinned: r.get(3)?,
+        deleted: r.get(4)?,
+        accessed_at_ms: r.get(5)?,
+        file_name: r.get(6)?,
+    })
+}
+
+fn record(
+    db: &Connection,
+    sid: SpaceId,
+    id: ItemId,
+) -> Result<Option<(i64, ClipItem, RecordMeta)>> {
+    let row = db.query_row(
+        "SELECT record_rev,item_cbor,starred,pinned,deleted,accessed_at_ms,file_name FROM server_items
+         WHERE space_id=? AND item_id=?",params![sid.0,id.0],
+        |r| Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?,read_meta(r)?)),
+    ).optional()?;
+    row.map(|(rev, data, meta)| Ok((rev, decode_item(&data)?, meta)))
+        .transpose()
+}
+
+pub fn initialize(db: &mut Connection, encrypted: bool) -> Result<()> {
+    let tx = db.transaction_with_behavior(Immediate)?;
+    let legacy_tree = tx.query_row(
+        "SELECT count(*)=1 FROM pragma_table_info('tree_nodes')
+        WHERE name IN ('blob_id','space_id')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )?;
+    let legacy_blobs = tx.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='blob_spaces')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )?;
+    if legacy_tree {
+        tx.execute("ALTER TABLE tree_nodes RENAME TO old_tree_nodes", [])?;
+    }
+    tx.execute_batch(include_str!("schema.sql"))?;
+    tx.execute("INSERT INTO spaces(space_id,space_mode) SELECT randomblob(16),? WHERE NOT EXISTS (SELECT 1 FROM spaces)",[encrypted])?;
+    let (mode, count) = tx.query_row("SELECT space_mode,count(*) FROM spaces", [], |r| {
+        Ok((r.get::<_, bool>(0)?, r.get::<_, u32>(1)?))
+    })?;
+    ensure!(
+        mode == encrypted && (!encrypted || count == 1),
+        "use a separate server directory for each space mode"
+    );
+    if legacy_blobs {
+        // V1 had a single space, including unreferenced uploads. If several
+        // spaces already exist, only grant the closure of each one's records.
+        tx.execute_batch("WITH RECURSIVE owned(blob_id,space_id) AS (
+            SELECT blob_id,space_id FROM blobs,spaces WHERE state=1 AND space_mode=0
+                AND (SELECT count(*) FROM spaces)=1
+            UNION SELECT r.blob_id,i.space_id FROM server_items i JOIN blob_roots r ON r.owner=i.item_id
+                JOIN spaces USING(space_id) WHERE space_mode=0
+            UNION SELECT e.child_id,o.space_id FROM owned o JOIN blob_edges e ON e.parent_id=o.blob_id
+        ) INSERT INTO blob_spaces SELECT blob_id,space_id FROM owned;")?;
+    }
+    if legacy_tree {
+        tx.execute_batch(
+            "INSERT INTO tree_nodes(space_id,blob_id,directory,logical_bytes,entries,depth)
+            SELECT space_id,blob_id,directory,logical_bytes,entries,depth
+            FROM old_tree_nodes JOIN blob_spaces USING(blob_id);
+            DROP TABLE old_tree_nodes;",
+        )?;
+    }
+    if tx.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM pragma_table_info('server_items') WHERE name='starred')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        tx.execute_batch(
+            "ALTER TABLE server_items ADD COLUMN accessed_at_ms INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE server_items ADD COLUMN starred INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE server_items ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE server_items ADD COLUMN file_name TEXT;
+            UPDATE server_items SET accessed_at_ms=updated_at_ms;
+            UPDATE spaces SET space_epoch=space_epoch+1;",
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}

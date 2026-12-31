@@ -1,0 +1,365 @@
+use super::*;
+use futures_util::{StreamExt, stream};
+use sc_model::{CHUNK_SIZE, ChunkManifest, SINGLE_BLOB_LIMIT};
+use sc_protocol::{CHUNK_MANIFEST_LIMIT, MAX_FILE_SIZE, UploadPlan, UploadRequest};
+use std::io::Read;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::time::{Instant, timeout_at};
+
+fn scan(cas: &Cas, id: BlobId) -> Result<UploadRequest> {
+    let mut file = cas.open(id)?;
+    let size = file.metadata()?.len();
+    ensure!(size <= MAX_FILE_SIZE, "file too large");
+    let mut chunks = Vec::new();
+    let mut buf = [0; STREAM_BUFFER];
+    let mut remaining = size;
+    while remaining > 0 {
+        let mut chunk = blake3::Hasher::new();
+        let mut len = remaining.min(CHUNK_SIZE) as usize;
+        remaining -= len as u64;
+        while len > 0 {
+            let bytes = &mut buf[..len.min(STREAM_BUFFER)];
+            file.read_exact(bytes)?;
+            chunk.update(bytes);
+            len -= bytes.len();
+        }
+        chunks.push(BlobId(chunk.finalize().into()));
+    }
+    Ok(UploadRequest {
+        blob_id: id,
+        manifest: ChunkManifest::new(size, chunks)?,
+    })
+}
+
+async fn plan(res: Response<Incoming>) -> Result<UploadPlan> {
+    ensure!(
+        res.status() == StatusCode::OK,
+        "upload plan: HTTP {}",
+        res.status()
+    );
+    let bytes = timeout(
+        Duration::from_secs(8),
+        Limited::new(res.into_body(), CHUNK_MANIFEST_LIMIT).collect(),
+    )
+    .await?
+    .map_err(io::Error::other)?
+    .to_bytes();
+    Ok(UploadPlan::decode(&bytes)?)
+}
+
+// Tokio may have returned from write_all before its blocking write finished.
+// Always observe the final write result and reclaim the actual OS handle.
+async fn finish_io(mut file: tokio::fs::File, result: Result<()>) -> Result<fs::File> {
+    let flushed = file.flush().await;
+    let file = file.into_std().await;
+    flushed?;
+    result?;
+    Ok(file)
+}
+
+impl Transport {
+    async fn start_upload(&self, cas: &Cas, id: BlobId) -> Result<UploadPlan> {
+        let cas = cas.clone();
+        let req = tokio::task::spawn_blocking(move || {
+            scan(&cas, id)?.encode().map_err(anyhow::Error::from)
+        })
+        .await??;
+        plan(self.request(Method::POST, "uploads", body(req)).await?).await
+    }
+
+    pub(super) async fn upload_plan(&self, cas: &Cas, id: BlobId) -> Result<UploadPlan> {
+        let path = cas.path(id).with_extension("upload");
+        if let Ok(bytes) = tokio::fs::read(&path).await
+            && let Ok(saved) = <[u8; 16]>::try_from(bytes)
+        {
+            let res = self
+                .request(
+                    Method::GET,
+                    &format!("uploads/{}", hex::encode(saved)),
+                    body(vec![]),
+                )
+                .await?;
+            if res.status() != StatusCode::NOT_FOUND {
+                let reply = plan(res).await?;
+                ensure!(reply.upload_id == saved, "wrong upload session");
+                return Ok(reply);
+            }
+        }
+        let reply = self.start_upload(cas, id).await?;
+        tokio::fs::write(&path, reply.upload_id).await?;
+        Ok(reply)
+    }
+
+    async fn put_part(
+        &self,
+        cas: &Cas,
+        id: BlobId,
+        path: &str,
+        start: u64,
+        len: u64,
+    ) -> Result<()> {
+        let mut file = tokio::fs::File::open(cas.path(id)).await?;
+        if start != 0 {
+            file.seek(io::SeekFrom::Start(start)).await?;
+        }
+        let stream = ReaderStream::with_capacity(file.take(len), STREAM_BUFFER).map_ok(Frame::data);
+        let res = self
+            .request(Method::PUT, path, StreamBody::new(stream).boxed_unsync())
+            .await?;
+        ensure!(res.status().is_success(), "PUT: HTTP {}", res.status());
+        Ok(())
+    }
+
+    pub async fn put(&self, cas: &Cas, id: BlobId) -> Result<()> {
+        let size = tokio::fs::metadata(cas.path(id)).await?.len();
+        if size <= SINGLE_BLOB_LIMIT {
+            if self.local_peer {
+                let req = Request::put(format!(
+                    "https://{}/v1/blobs/{}",
+                    self.credentials.endpoint,
+                    hex::encode(id.0)
+                ))
+                .header(header::AUTHORIZATION, self.bearer())
+                .header("X-Local-Peer-Hint", "1")
+                .body(body(vec![]))?;
+                let res = timeout(Duration::from_secs(30), self.https.request(req)).await??;
+                if res.status() == StatusCode::NO_CONTENT {
+                    return Ok(());
+                }
+                ensure!(
+                    res.status() == StatusCode::PRECONDITION_FAILED,
+                    "local peer: HTTP {}",
+                    res.status()
+                );
+            }
+            return self
+                .put_part(cas, id, &format!("blobs/{}", hex::encode(id.0)), 0, size)
+                .await;
+        }
+        let plan = self.upload_plan(cas, id).await?;
+        let path = format!("uploads/{}", hex::encode(plan.upload_id));
+        stream::iter(plan.missing_chunks)
+            .map(Ok)
+            .try_for_each_concurrent(2, |i| {
+                let part = format!("{path}/chunks/{i}");
+                async move {
+                    ensure!(
+                        (i as u64) < size.div_ceil(CHUNK_SIZE),
+                        "invalid chunk index"
+                    );
+                    let start = i as u64 * CHUNK_SIZE;
+                    self.put_part(cas, id, &part, start, (size - start).min(CHUNK_SIZE))
+                        .await
+                }
+            })
+            .await?;
+        let res = self
+            .request(Method::POST, &format!("{path}/complete"), body(vec![]))
+            .await?;
+        ensure!(
+            res.status() == StatusCode::NO_CONTENT,
+            "complete: HTTP {}",
+            res.status()
+        );
+        let _ = tokio::fs::remove_file(cas.path(id).with_extension("upload")).await;
+        Ok(())
+    }
+
+    /// Write an export to the caller's fresh temporary file. Never publish
+    /// the file until the entire stream matches both its size and digest.
+    pub async fn export(&self, file: fs::File, id: BlobId, size: u64) -> Result<()> {
+        ensure!(size <= MAX_FILE_SIZE, "file too large");
+        let path = format!("blobs/{}", hex::encode(id.0));
+        let res = self.request(Method::GET, &path, body(vec![])).await?;
+        ensure!(res.status() == StatusCode::OK, "GET: HTTP {}", res.status());
+        let mut file = tokio::fs::File::from_std(file);
+        let mut hash = blake3::Hasher::new();
+        let result = receive(res, &mut file, 0, size, Some(&mut hash)).await;
+        drop(finish_io(file, result).await?);
+        ensure!(hash.finalize().as_bytes() == &id.0, "invalid export digest");
+        Ok(())
+    }
+
+    pub async fn get(&self, cas: Cas, id: BlobId, size: u64) -> Result<()> {
+        ensure!(size <= MAX_FILE_SIZE, "file too large");
+        let path = cas.path(id);
+        if tokio::fs::metadata(&path)
+            .await
+            .is_ok_and(|m| m.is_file() && m.len() == size)
+        {
+            return Ok(());
+        }
+        let mut result = {
+            let mut downloads = DOWNLOADS.lock().expect("downloads");
+            downloads
+                .entry(path.clone())
+                .or_insert_with(|| {
+                    let (send, result) = watch::channel(None);
+                    let owner = Flight(path);
+                    let transport = self.clone();
+                    tokio::spawn(async move {
+                        let outcome = transport
+                            .get_once(cas, id, size)
+                            .await
+                            .map(|()| size)
+                            .map_err(Arc::new);
+                        drop(owner);
+                        send.send_replace(Some(outcome));
+                    });
+                    result
+                })
+                .clone()
+        };
+        result.changed().await.context("download task stopped")?;
+        let outcome = result.borrow().clone().context("missing download result")?;
+        let length = outcome.map_err(|e| anyhow::anyhow!("{e:#}"))?;
+        ensure!(length == size, "conflicting blob sizes");
+        Ok(())
+    }
+
+    async fn get_once(&self, cas: Cas, id: BlobId, size: u64) -> Result<()> {
+        let store = cas.clone();
+        let file = tokio::task::spawn_blocking(move || {
+            // A previous owner could have published between the fast path
+            // and registration. Never replace the non-blocking OS lock.
+            match store.path(id).metadata() {
+                Ok(m) if m.is_file() && m.len() == size => Ok(None),
+                Ok(_) => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "wrong local blob size",
+                )),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => store.download_part(id).map(Some),
+                Err(e) => Err(e),
+            }
+        })
+        .await??;
+        let Some(file) = file else { return Ok(()) };
+        let mut file = tokio::fs::File::from_std(file);
+        let mut discard = false;
+        let result = self.download_into(&mut file, id, size, &mut discard).await;
+        match finish_io(file, result).await {
+            Ok(file) => {
+                tokio::task::spawn_blocking(move || cas.finish_download(id, file, size)).await??;
+                Ok(())
+            }
+            Err(error) => {
+                if discard {
+                    tokio::fs::remove_file(cas.path(id).with_extension("part")).await?;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn download_into(
+        &self,
+        file: &mut tokio::fs::File,
+        id: BlobId,
+        size: u64,
+        discard: &mut bool,
+    ) -> Result<()> {
+        let mut offset = file.metadata().await?.len();
+        if offset > size {
+            file.set_len(0).await?;
+            offset = 0;
+        }
+        if offset < size || size == 0 {
+            let hex = hex::encode(id.0);
+            let etag = format!("\"{hex}\"");
+            let mut req = Request::get(format!(
+                "https://{}/v1/{}blobs/{hex}",
+                self.credentials.endpoint,
+                if self.visibility() == ObjectVisibility::Ciphertext {
+                    "cipher/"
+                } else {
+                    ""
+                }
+            ))
+            .header(header::AUTHORIZATION, self.bearer());
+            if offset > 0 {
+                req = req
+                    .header(header::RANGE, format!("bytes={offset}-"))
+                    .header(header::IF_RANGE, &etag);
+            }
+            let res = timeout(
+                Duration::from_secs(30),
+                self.https.request(req.body(body(vec![]))?),
+            )
+            .await??;
+            match res.status() {
+                StatusCode::OK => {
+                    file.set_len(0).await?;
+                    offset = 0;
+                }
+                StatusCode::PARTIAL_CONTENT => {
+                    let valid = offset > 0
+                        && res.headers().get(header::ETAG).is_some_and(|v| v == &etag)
+                        && res
+                            .headers()
+                            .get(header::CONTENT_RANGE)
+                            .is_some_and(|v| v == &format!("bytes {offset}-{}/{size}", size - 1));
+                    if !valid {
+                        *discard = true;
+                        anyhow::bail!("invalid resumed range");
+                    }
+                    file.seek(io::SeekFrom::Start(offset)).await?;
+                }
+                status => {
+                    if matches!(
+                        status,
+                        StatusCode::FORBIDDEN
+                            | StatusCode::NOT_FOUND
+                            | StatusCode::GONE
+                            | StatusCode::RANGE_NOT_SATISFIABLE
+                    ) {
+                        *discard = true;
+                    }
+                    anyhow::bail!("GET: HTTP {status}");
+                }
+            }
+            if let Err(error) = receive(res, file, offset, size, None).await {
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::FileTooLarge)
+                {
+                    *discard = true;
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+}
+
+// Exports hash in flight. A resumed CAS download verifies the whole file,
+// including its existing prefix, in finish_download instead.
+async fn receive(
+    res: Response<Incoming>,
+    file: &mut tokio::fs::File,
+    mut offset: u64,
+    size: u64,
+    mut hash: Option<&mut blake3::Hasher>,
+) -> Result<()> {
+    let mut chunks = res.into_body().into_data_stream();
+    // Bound slow trickles without imposing a single deadline on a large file.
+    let mut deadline = Instant::now() + Duration::from_secs(30);
+    let mut checkpoint = offset;
+    while let Some(next) = timeout_at(deadline, chunks.try_next()).await?? {
+        if next.len() as u64 > size - offset {
+            return Err(io::Error::new(io::ErrorKind::FileTooLarge, "oversized body").into());
+        }
+        for buf in next.chunks(STREAM_BUFFER) {
+            if let Some(hasher) = hash.as_deref_mut() {
+                hasher.update(buf);
+            }
+            file.write_all(buf).await?;
+        }
+        offset += next.len() as u64;
+        if offset - checkpoint >= SINGLE_BLOB_LIMIT {
+            deadline = Instant::now() + Duration::from_secs(30);
+            checkpoint = offset;
+        }
+    }
+    ensure!(offset == size, "truncated body");
+    Ok(())
+}

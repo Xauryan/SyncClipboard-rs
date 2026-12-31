@@ -1,0 +1,42 @@
+name: Prepare Android
+description: Set up Gradle and the Android toolchain, then build the arm64 JNI library
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-java@v5
+      with:
+        distribution: temurin
+        java-version: '21'
+    - uses: gradle/actions/setup-gradle@v4
+      with:
+        gradle-version: '9.5.0'
+    - uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: release-aarch64-linux-android
+    - id: sdk
+      shell: bash
+      run: echo "home=${ANDROID_HOME:?}" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache@v4
+      with:
+        key: android-${{ runner.os }}-${{ runner.arch }}-sdk36-tools36.0.0-ndk28.2.13676358-v2
+        path: |
+          ${{ steps.sdk.outputs.home }}/licenses
+          ${{ steps.sdk.outputs.home }}/ndk/28.2.13676358
+          ${{ steps.sdk.outputs.home }}/platforms/android-36
+          ${{ steps.sdk.outputs.home }}/build-tools/36.0.0
+    - name: Check SDK components and build JNI
+      shell: bash
+      run: |
+        set -euo pipefail
+        export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+        bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+        tools="$ANDROID_HOME/build-tools/36.0.0"
+        if [[ ! -s "$ANDROID_HOME/platforms/android-36/android.jar" ||
+              ! -x "$tools/apksigner" || ! -x "$tools/zipalign" || ! -x "$tools/aapt2" ||
+              ! -x "$bin/aarch64-linux-android28-clang" || ! -x "$bin/llvm-ar" || ! -x "$bin/llvm-readelf" ]]; then
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          (yes || true) | "$SDKMANAGER" --licenses >/dev/null
+          "$SDKMANAGER" 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
+        fi
+        rustup target add aarch64-linux-android
+        bash .github/scripts/android-native.sh

@@ -1,0 +1,180 @@
+use super::*;
+use sc_core::vault::{DeviceKeys, Recovery, Vault, VaultKeyStore};
+use sc_protocol::encrypted::{EpochTransition, Roster};
+use zeroize::Zeroizing;
+
+pub struct EncryptedSession {
+    pub transport: Transport,
+    pub vault: Vault,
+}
+
+const PROFILE: &[u8] = b"SyncClip sealed device v1";
+
+impl EncryptedSession {
+    pub async fn register(
+        root: &Path,
+        uri: &str,
+        keys: DeviceKeys,
+        store: &dyn VaultKeyStore,
+    ) -> Result<Self> {
+        use std::io::Write;
+        sc_storage::private_dir(root)?;
+        ensure!(
+            !root.join("device").try_exists()? && !root.join("vault").try_exists()?,
+            "already paired"
+        );
+        let mut salt = [0; 16];
+        getrandom::fill(&mut salt)?;
+        let local = store.unlock(&salt)?;
+        let identity = keys.public();
+        let creds = register(uri, "encrypted", Some(identity), keys.recovery_public()).await?;
+        ensure!(
+            identity.device_id() == creds.device,
+            "wrong device registration"
+        );
+        let mut secret = Zeroizing::new(Vec::with_capacity(256 + creds.endpoint.as_str().len()));
+        secret.extend(creds.space.0);
+        secret.extend(creds.pin);
+        secret.extend_from_slice(&creds.token);
+        let private = keys.encode();
+        secret.push(private.len() as u8);
+        secret.extend_from_slice(&private);
+        secret.extend(creds.endpoint.as_str().as_bytes());
+        let data = local.seal(PROFILE, &secret)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(root)?;
+        tmp.write_all(&salt)?;
+        tmp.write_all(&data)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist_noclobber(root.join("vault"))?;
+        let vault = Vault::unlock(root, creds.space, keys, local)?;
+        Ok(Self {
+            transport: Transport::new(creds)?,
+            vault,
+        })
+    }
+
+    pub fn unlock(root: &Path, store: &dyn VaultKeyStore) -> Result<Self> {
+        sc_storage::private_dir(root)?;
+        let bytes = fs::read(root.join("vault"))?;
+        let (salt, data) = bytes.split_at_checked(16).context("truncated vault")?;
+        let local = store.unlock(salt.try_into()?)?;
+        let data = local.open(PROFILE, data)?;
+        let (header, rest) = data.split_at_checked(81).context("truncated device")?;
+        let (identity, endpoint) = rest
+            .split_at_checked(header[80] as usize)
+            .context("invalid device")?;
+        let keys = DeviceKeys::decode(identity)?;
+        let creds = Credentials {
+            space: SpaceId(header[..16].try_into()?),
+            pin: header[16..48].try_into()?,
+            token: header[48..80].try_into()?,
+            device: keys.public().device_id(),
+            endpoint: authority(std::str::from_utf8(endpoint)?)?,
+            encrypted: true,
+        };
+        let vault = Vault::unlock(root, creds.space, keys, local)?;
+        let transport = Transport::new(creds)?;
+        transport.set_epoch(vault.epoch());
+        Ok(Self { transport, vault })
+    }
+
+    pub async fn sync(&mut self, recovery: Option<&Recovery>) -> Result<Roster> {
+        let roster = self.transport.roster().await?;
+        self.transport
+            .catch_up(&mut self.vault, roster.epoch, recovery)
+            .await?;
+        Ok(roster)
+    }
+
+    pub async fn rotate(&mut self, revoke: Option<DeviceId>) -> Result<()> {
+        let roster = self.sync(None).await?;
+        let t = self.vault.rotate(&roster, revoke)?;
+        self.transport.submit_transition(&t).await?;
+        self.vault.install(&t, None, None)?;
+        self.transport.set_epoch(self.vault.epoch());
+        Ok(())
+    }
+
+    pub async fn admit(&mut self, device: DeviceId) -> Result<()> {
+        let roster = self.sync(None).await?;
+        ensure!(roster.epoch != 0, "initialize the space first");
+        for epoch in 1..=roster.epoch {
+            let grant = self.vault.grant(&roster, device, epoch)?;
+            // Retain the approved fingerprint across an ambiguous final HTTP response.
+            if epoch == roster.epoch {
+                self.vault.remember(device)?;
+            }
+            self.transport.submit_transition(&grant).await?;
+        }
+        Ok(())
+    }
+}
+
+impl Transport {
+    pub(crate) fn set_epoch(&self, epoch: u32) {
+        self.epoch
+            .store(epoch, std::sync::atomic::Ordering::Release);
+    }
+    async fn epoch_data(&self, path: &str) -> Result<Bytes> {
+        let res = self.request(Method::GET, path, body(vec![])).await?;
+        ensure!(
+            res.status() == StatusCode::OK,
+            "epoch: HTTP {}",
+            res.status()
+        );
+        Ok(timeout(
+            Duration::from_secs(8),
+            Limited::new(res.into_body(), sc_protocol::CONTROL_LIMIT).collect(),
+        )
+        .await?
+        .map_err(io::Error::other)?
+        .to_bytes())
+    }
+    pub async fn roster(&self) -> Result<Roster> {
+        Ok(Roster::decode(&self.epoch_data("epochs").await?)?)
+    }
+    pub async fn transition(&self, epoch: u32) -> Result<EpochTransition> {
+        Ok(EpochTransition::decode(
+            &self.epoch_data(&format!("epochs/{epoch}")).await?,
+        )?)
+    }
+    pub async fn submit_transition(&self, t: &EpochTransition) -> Result<()> {
+        let res = self
+            .request(Method::POST, "epochs", body(t.encode()?))
+            .await?;
+        ensure!(
+            res.status() == StatusCode::NO_CONTENT,
+            "epoch: HTTP {}",
+            res.status()
+        );
+        Ok(())
+    }
+    pub(crate) async fn catch_up(
+        &self,
+        vault: &mut Vault,
+        target: u32,
+        recovery: Option<&Recovery>,
+    ) -> Result<()> {
+        ensure!(target >= vault.epoch(), "refusing epoch rollback");
+        ensure!(
+            recovery.is_none() || target > vault.epoch(),
+            "no missing epochs to recover"
+        );
+        while vault.epoch() < target {
+            let n = vault.epoch() + 1;
+            let t = self.transition(n).await?;
+            let grant = if recovery.is_none()
+                && !t.boxes.iter().any(|(id, _)| *id == self.credentials.device)
+            {
+                Some(EpochTransition::decode(
+                    &self.epoch_data(&format!("epochs/{n}/grant")).await?,
+                )?)
+            } else {
+                None
+            };
+            vault.install(&t, grant.as_ref(), recovery)?;
+        }
+        self.set_epoch(target);
+        Ok(())
+    }
+}

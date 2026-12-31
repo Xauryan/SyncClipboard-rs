@@ -1,0 +1,415 @@
+use super::*;
+use sc_core::ContentPolicy;
+use std::{
+    io,
+    ptr::{null, null_mut},
+    sync::{Arc, Mutex},
+    thread,
+    time::Duration,
+};
+use tokio::sync::oneshot;
+use windows_sys::{
+    Win32::{
+        Foundation::{GlobalFree, HWND},
+        System::{
+            DataExchange::*,
+            Memory::*,
+            Ole::{CF_DIB, CF_UNICODETEXT},
+        },
+        UI::WindowsAndMessaging::*,
+    },
+    core::w,
+};
+
+const TEXT: u32 = CF_UNICODETEXT as u32;
+const WRITE: u32 = WM_APP + 1;
+
+struct CloseOnDrop(usize);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        // SAFETY: The owner thread processes WM_CLOSE and destroys its own window.
+        unsafe {
+            PostMessageW(self.0 as HWND, WM_CLOSE, 0, 0);
+        }
+    }
+}
+
+pub(super) async fn run(
+    reads: Reads,
+    mut writes: Writes,
+    state: &watch::Sender<String>,
+) -> Result<()> {
+    let (init, ready) = oneshot::channel();
+    let pending = Arc::new(Mutex::new(None));
+    let slot = pending.clone();
+    let (done, mut end) = oneshot::channel();
+    thread::Builder::new()
+        .name("sc-clipboard".into())
+        .spawn(move || {
+            let _ = done.send(messages(reads, slot, init));
+        })?;
+    let window = ready.await?;
+    state.send_replace("win32".into());
+    loop {
+        tokio::select! {
+            result = &mut end => return result?,
+            next = writes.recv() => {
+                let Some(write) = next else { break };
+                // Only an empty -> occupied transition needs a wake message.
+                if pending.lock().expect("clipboard slot").replace(write).is_some() {
+                    continue;
+                }
+                // SAFETY: Only a private wake message is posted. No pointer crosses threads.
+                if unsafe { PostMessageW(window.0 as HWND, WRITE, 0, 0) } == 0 {
+                    return Err(io::Error::last_os_error().into());
+                }
+            }
+        }
+    }
+    drop(window);
+    end.await?
+}
+
+fn messages(
+    reads: Reads,
+    pending: Arc<Mutex<Option<Write>>>,
+    ready: oneshot::Sender<CloseOnDrop>,
+) -> Result<()> {
+    // SAFETY: STATIC is a built-in window class. Creation, dispatch, clipboard
+    // access and destruction all happen on this dedicated owner thread.
+    unsafe {
+        let window = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            null(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            null_mut(),
+            null_mut(),
+            null(),
+        );
+        if window.is_null() {
+            return Err(io::Error::last_os_error().into());
+        }
+        if AddClipboardFormatListener(window) == 0 {
+            let err = io::Error::last_os_error();
+            DestroyWindow(window);
+            return Err(err.into());
+        }
+        // Sending the guard also covers cancellation before ready.await finishes.
+        let _ = ready.send(CloseOnDrop(window as usize));
+        let png = RegisterClipboardFormatW(w!("PNG"));
+        let exclude = RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
+        FOREGROUND.store(GetForegroundWindow() as usize, Ordering::Relaxed);
+        let hook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            null_mut(),
+            Some(foreground),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
+        if RegisterHotKey(window, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_V as u32) == 0 {
+            eprintln!("Ctrl+Alt+V unavailable: {}", io::Error::last_os_error());
+        }
+        let mut icon = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: window,
+            uID: 1,
+            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+            uCallbackMessage: TRAY,
+            hIcon: LoadIconW(null_mut(), IDI_APPLICATION),
+            ..Default::default()
+        };
+        for (slot, c) in icon.szTip.iter_mut().zip("SyncClipboard".encode_utf16()) {
+            *slot = c;
+        }
+        Shell_NotifyIconW(NIM_ADD, &icon);
+        let mut sequence = GetClipboardSequenceNumber();
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            match msg.message {
+                WM_CLOSE => break,
+                WM_HOTKEY | TRAY
+                    if msg.message == WM_HOTKEY || msg.lParam as u32 == WM_LBUTTONUP =>
+                {
+                    let target = FOREGROUND.load(Ordering::Relaxed);
+                    if !is_panel(target as HWND) {
+                        TARGET.store(target, Ordering::Relaxed);
+                    }
+                    let _ = reads.try_send(Read::Show);
+                }
+                WRITE => {
+                    let Some(write) = pending.lock().expect("clipboard slot").take() else {
+                        continue;
+                    };
+                    let activated = write.activated;
+                    let result = windows_write::commit(
+                        write,
+                        TEXT,
+                        png,
+                        |format, bytes| {
+                            let guard = Clipboard::open(window)?;
+                            let result = publish(format, bytes);
+                            sequence = GetClipboardSequenceNumber();
+                            guard.close()?;
+                            result
+                        },
+                        paste,
+                    );
+                    if let Err(error) = result {
+                        eprintln!("clipboard: {error}");
+                        if activated {
+                            TARGET.store(0, Ordering::Relaxed);
+                            icon.uFlags = NIF_INFO;
+                            for (slot, c) in icon.szInfo.iter_mut().zip(
+                                "自动粘贴未完成，请先核对剪贴板内容。"
+                                    .encode_utf16()
+                                    .chain([0]),
+                            ) {
+                                *slot = c;
+                            }
+                            Shell_NotifyIconW(NIM_MODIFY, &icon);
+                        }
+                    }
+                }
+                WM_CLIPBOARDUPDATE => {
+                    let current = GetClipboardSequenceNumber();
+                    if current == sequence || GetClipboardOwner() == window {
+                        continue;
+                    }
+                    if let Ok(guard) = Clipboard::open(window) {
+                        sequence = GetClipboardSequenceNumber();
+                        if IsClipboardFormatAvailable(exclude) == 0
+                            && let Some(read) = load(png)
+                        {
+                            drop(guard);
+                            if matches!(
+                                reads.try_send(read),
+                                Err(mpsc::error::TrySendError::Closed(_))
+                            ) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+        Shell_NotifyIconW(NIM_DELETE, &icon);
+        UnregisterHotKey(window, 1);
+        if !hook.is_null() {
+            UnhookWinEvent(hook);
+        }
+        RemoveClipboardFormatListener(window);
+        DestroyWindow(window);
+    }
+    Ok(())
+}
+
+struct Clipboard;
+impl Clipboard {
+    fn close(self) -> io::Result<()> {
+        // SAFETY: This guard owns the calling thread's open clipboard.
+        if unsafe { CloseClipboard() } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        std::mem::forget(self);
+        Ok(())
+    }
+
+    fn open(window: HWND) -> io::Result<Self> {
+        for delay in [0, 5, 10, 20, 40, 80] {
+            thread::sleep(Duration::from_millis(delay));
+            // SAFETY: This thread owns window. The guard closes each successful open once.
+            if unsafe { OpenClipboard(window) } != 0 {
+                return Ok(Self);
+            }
+        }
+        Err(io::Error::last_os_error())
+    }
+}
+impl Drop for Clipboard {
+    fn drop(&mut self) {
+        // SAFETY: This guard was created by a successful OpenClipboard on this thread.
+        unsafe {
+            CloseClipboard();
+        }
+    }
+}
+
+fn load(png: u32) -> Option<Read> {
+    if let Some(bytes) = binary(png)
+        && let Some(read) = Read::external(Mime::Png, bytes)
+    {
+        return Some(read);
+    }
+    binary(CF_DIB as u32)
+        .map(Read::Dib)
+        .or_else(|| load_text().map(Read::Text))
+}
+
+fn binary(format: u32) -> Option<Vec<u8>> {
+    // SAFETY: Clipboard is open on this thread, copy only the bounded locked HGLOBAL.
+    unsafe {
+        let handle = GetClipboardData(format);
+        if handle.is_null() {
+            return None;
+        }
+        let n = GlobalSize(handle);
+        if n == 0 || n > IMAGE_LIMIT {
+            return None;
+        }
+        let ptr = GlobalLock(handle).cast::<u8>();
+        if ptr.is_null() {
+            return None;
+        }
+        let bytes = std::slice::from_raw_parts(ptr, n).to_vec();
+        GlobalUnlock(handle);
+        Some(bytes)
+    }
+}
+
+fn load_text() -> Option<String> {
+    // SAFETY: The clipboard stays open. GlobalSize bounds the UTF-16 view,
+    // which is copied while locked. Windows retains ownership of the handle.
+    unsafe {
+        let handle = GetClipboardData(TEXT);
+        if handle.is_null() {
+            return None;
+        }
+        let count = GlobalSize(handle) / 2;
+        let limit = ContentPolicy::default().max_bytes;
+        if count == 0 || count > limit + 64 {
+            return None;
+        }
+        let data = GlobalLock(handle).cast::<u16>();
+        if data.is_null() {
+            return None;
+        }
+        let units = std::slice::from_raw_parts(data, count);
+        let text = units
+            .iter()
+            .position(|&v| v == 0)
+            .and_then(|n| String::from_utf16(&units[..n]).ok())
+            .filter(|s| s.len() <= limit);
+        GlobalUnlock(handle);
+        text
+    }
+}
+
+fn publish(format: u32, bytes: &[u8]) -> io::Result<()> {
+    // SAFETY: The fresh movable block fits the byte slice. Ownership
+    // passes to Windows only on success. Every failure frees our own block.
+    unsafe {
+        let handle = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let data = GlobalLock(handle).cast::<u8>();
+        if !data.is_null() {
+            data.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+            GlobalUnlock(handle);
+            if EmptyClipboard() != 0 && !SetClipboardData(format, handle).is_null() {
+                return Ok(());
+            }
+        }
+        let error = io::Error::last_os_error();
+        GlobalFree(handle);
+        Err(error)
+    }
+}
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use windows_sys::Win32::UI::{
+    Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
+    Input::KeyboardAndMouse::*,
+    Shell::{
+        NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+        Shell_NotifyIconW,
+    },
+};
+const TRAY: u32 = WM_APP + 2;
+static FOREGROUND: AtomicUsize = AtomicUsize::new(0);
+static TARGET: AtomicUsize = AtomicUsize::new(0);
+// A second invocation can exit immediately after signalling the original
+// panel. Resolve the actual window at the time focus is checked.
+fn is_panel(window: HWND) -> bool {
+    // SAFETY: FindWindowW uses the same static class as sc-ui-win. Both
+    // process IDs are written into local u32s and no HWND is dereferenced.
+    unsafe {
+        let panel = FindWindowW(w!("SyncClip.History.v1"), null());
+        if panel.is_null() || window.is_null() {
+            return false;
+        }
+        let (mut owner, mut current) = (0, 0);
+        GetWindowThreadProcessId(panel, &mut owner);
+        GetWindowThreadProcessId(window, &mut current);
+        owner != 0 && owner == current
+    }
+}
+
+unsafe extern "system" fn foreground(
+    _: HWINEVENTHOOK,
+    _: u32,
+    window: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    FOREGROUND.store(window as usize, Ordering::Relaxed);
+}
+
+fn paste() -> io::Result<()> {
+    let target = TARGET.swap(0, Ordering::Relaxed) as HWND;
+    if target.is_null() {
+        return Ok(());
+    }
+    // SAFETY: No HWND is dereferenced. Verify focus before injecting input,
+    // and pass a fixed, initialized INPUT array with the ABI's exact stride.
+    unsafe {
+        let current = GetForegroundWindow();
+        if current != target
+            && (!is_panel(current)
+                || SetForegroundWindow(target) == 0
+                || GetForegroundWindow() != target)
+        {
+            return Err(io::Error::other("focus changed, use Ctrl+V"));
+        }
+        let key = |vk, flags| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    dwFlags: flags,
+                    ..Default::default()
+                },
+            },
+        };
+        let keys = [
+            key(VK_CONTROL, 0),
+            key(VK_V, 0),
+            key(VK_V, KEYEVENTF_KEYUP),
+            key(VK_CONTROL, KEYEVENTF_KEYUP),
+        ];
+        let count = SendInput(4, keys.as_ptr(), std::mem::size_of::<INPUT>() as i32);
+        if count != 4 {
+            if count > 0 {
+                SendInput(2, keys[2..].as_ptr(), std::mem::size_of::<INPUT>() as i32);
+            }
+            return Err(io::Error::other(
+                "automatic paste blocked (possibly UIPI), use Ctrl+V",
+            ));
+        }
+    }
+    Ok(())
+}

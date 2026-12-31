@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=SyncClipboard
+Name[zh_CN]=SyncClipboard 剪贴板历史
+Comment=Search and activate clipboard history
+Exec=sc-ui-linux
+TryExec=sc-ui-linux
+Icon=edit-paste
+Terminal=false
+Categories=Utility;GTK;
+StartupNotify=true

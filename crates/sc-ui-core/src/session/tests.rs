@@ -1,0 +1,216 @@
+use super::*;
+
+const ID: ItemId = ItemId([7; 32]);
+const WAIT: Duration = Duration::from_secs(2);
+
+struct View {
+    session: Session,
+    rx: mpsc::Receiver<UiRequest>,
+    _events: tokio::sync::watch::Sender<IpcEvent>,
+}
+
+impl View {
+    fn new() -> Self {
+        let (send, rx) = mpsc::channel(4);
+        let (events, watch) = tokio::sync::watch::channel(IpcEvent::HistoryChanged);
+        let session = Session::embedded(send, watch).expect("embedded");
+        let mut view = Self {
+            session,
+            rx,
+            _events: events,
+        };
+        view.page(1);
+        view
+    }
+
+    fn request(&mut self) -> UiRequest {
+        loop {
+            let (req, reply) = Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("runtime")
+                .block_on(async { timeout(WAIT, self.rx.recv()).await })
+                .expect("missing UI request")
+                .expect("UI closed");
+            if matches!(req, Request::UiOpened) {
+                reply.send(Ok(Response::Reopened(false))).expect("open");
+            } else {
+                return (req, reply);
+            }
+        }
+    }
+
+    fn page(&mut self, revision: i64) {
+        let (req, reply) = self.request();
+        assert!(matches!(req, Request::Query(_)));
+        let row = HistoryRow {
+            item_id: ID,
+            record_rev: revision,
+            kind: HistoryKind::Image,
+            preview: String::new(),
+            title: None,
+            tags: vec![],
+            starred: false,
+            pinned: false,
+            deleted: false,
+            accessed_at_ms: 0,
+        };
+        reply
+            .send(Ok(Response::Page(HistoryPage {
+                rows: vec![row],
+                next: None,
+                revision,
+                head_rev: 0,
+            })))
+            .expect("query");
+        assert!(matches!(
+            self.session.wait(WAIT),
+            Some(UiPatch::ResetSnapshot { .. })
+        ));
+    }
+
+    fn thumbnail(&mut self) -> tokio::sync::oneshot::Sender<io::Result<Response>> {
+        let (req, reply) = self.request();
+        assert_eq!(req, Request::Thumbnail(ID));
+        reply
+    }
+
+    fn load(&mut self) -> tokio::sync::oneshot::Sender<io::Result<Response>> {
+        self.session
+            .send(UiAction::RequestThumbnails(vec![ID, ID]))
+            .expect("request");
+        self.thumbnail()
+    }
+
+    fn patch(&self) -> UiPatch {
+        self.session
+            .recv_timeout(WAIT)
+            .expect("missing thumbnail result")
+    }
+}
+
+fn ready() -> io::Result<Response> {
+    Ok(Response::Thumbnail {
+        item_id: ID,
+        path: "image.png".into(),
+        cached: false,
+    })
+}
+
+#[test]
+fn thumbnail_transient_error_retries_then_succeeds() {
+    let mut view = View::new();
+    let reply = view.load();
+    let start = std::time::Instant::now();
+    reply
+        .send(Err(io::ErrorKind::WouldBlock.into()))
+        .expect("transient");
+    view.thumbnail().send(ready()).expect("retry");
+    assert!(matches!(
+        view.patch(),
+        UiPatch::ThumbnailReady {
+            item_id: ID,
+            content_rev: 1,
+            ..
+        }
+    ));
+    assert!(start.elapsed() >= Duration::from_millis(40));
+}
+
+#[test]
+fn thumbnail_permanent_failure_and_exhausted_retry_return_json_error() {
+    for (kind, retries) in [
+        (io::ErrorKind::InvalidData, 0),
+        (io::ErrorKind::TimedOut, 2),
+    ] {
+        let mut view = View::new();
+        let fail = || Err(io::Error::new(kind, "thumbnail test"));
+        view.load().send(fail()).expect("initial request");
+        for _ in 0..retries {
+            view.thumbnail().send(fail()).expect("retry");
+        }
+        let json = sc_ipc::serde_json::to_value(view.patch()).expect("FFI JSON");
+        assert_eq!(json["ThumbnailFailed"]["error"], "thumbnail test");
+        assert_eq!(json["ThumbnailFailed"]["content_rev"], 1);
+        assert_eq!(
+            json["ThumbnailFailed"]["item_id"],
+            sc_ipc::serde_json::to_value(ID).expect("item")
+        );
+    }
+}
+
+#[test]
+fn thumbnail_obsolete_revision_cannot_replace_current_result() {
+    let mut view = View::new();
+    let stale = view.load();
+    view.session
+        .send(UiAction::RevisionMismatch)
+        .expect("reset");
+    view.page(2);
+    let new = view.load();
+    let _ = stale.send(Err(io::ErrorKind::InvalidData.into()));
+    new.send(ready()).expect("current");
+    assert!(matches!(
+        view.patch(),
+        UiPatch::ThumbnailReady {
+            item_id: ID,
+            content_rev: 2,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn evicted_path_is_requested_only_once_and_second_failure_is_visible() {
+    let mut view = View::new();
+    view.load().send(ready()).expect("initial");
+    assert!(matches!(view.patch(), UiPatch::ThumbnailReady { .. }));
+    let missing = || UiAction::ThumbnailUnavailable {
+        item_id: ID,
+        content_rev: 1,
+    };
+    view.session.send(missing()).expect("missing path");
+    view.thumbnail().send(ready()).expect("refreshed");
+    assert!(matches!(view.patch(), UiPatch::ThumbnailReady { .. }));
+    view.session.send(missing()).expect("bad refreshed path");
+    assert!(matches!(
+        view.patch(),
+        UiPatch::ThumbnailFailed {
+            item_id: ID,
+            content_rev: 1,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn joined_panic_retains_job_identity() {
+    Builder::new_current_thread()
+        .build()
+        .expect("runtime")
+        .block_on(async {
+            let mut jobs = Jobs::default();
+            let task = jobs.tasks.spawn(async { panic!("test UI job") });
+            jobs.pending.insert(task.id(), Job::Thumbnail(ID, 3, false));
+            let (id, job, result) = jobs.next().await;
+            assert_eq!(id, task.id());
+            assert!(matches!(job, Job::Thumbnail(ID, 3, false)));
+            assert!(
+                result
+                    .expect_err("job failed")
+                    .to_string()
+                    .contains("test UI job")
+            );
+            assert!(jobs.pending.is_empty());
+        });
+}
+
+#[test]
+fn hiding_drops_pending_thumbnails_without_a_failure_patch() {
+    let mut view = View::new();
+    let pending = view.load();
+    view.session.send(UiAction::WindowHidden).expect("hide");
+    assert!(matches!(view.patch(), UiPatch::ShouldExit));
+    let _ = pending.send(Err(io::ErrorKind::InvalidData.into()));
+    assert!(view.session.poll().is_none());
+}

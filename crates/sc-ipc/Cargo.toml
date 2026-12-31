@@ -1,0 +1,36 @@
+[package]
+name = "sc-ipc"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+ui-json = ["dep:serde_json"]
+tokio = ["dep:tokio", "windows-sys/Win32_System_SystemServices"]
+
+[dependencies]
+serde_json = { version = "1", optional = true }
+sc-model.workspace = true
+postcard.workspace = true
+serde.workspace = true
+tokio = { workspace = true, optional = true, features = ["io-util", "net", "sync", "rt", "macros", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["net"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+blake3.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(unix)'.dev-dependencies]
+tempfile.workspace = true

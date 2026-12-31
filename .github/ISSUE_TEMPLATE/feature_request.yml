@@ -1,0 +1,30 @@
+name: Feature Request
+description: Propose a new capability, platform enhancement, or performance optimization
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Motivation
+      description: What workflow or limitation are you trying to solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the desired behavior and any resource/security trade-offs.
+    validations:
+      required: true
+  - type: dropdown
+    id: scope
+    attributes:
+      label: Target Area
+      multiple: true
+      options:
+        - Protocol / Sync Engine
+        - Server / Docker
+        - Desktop UI (Win32 / GTK4 / AppKit)
+        - Android App
+        - E2EE Vault
+        - Packaging / Docs

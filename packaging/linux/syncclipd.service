@@ -1,0 +1,15 @@
+[Unit]
+Description=SyncClipboard desktop daemon
+PartOf=graphical-session.target
+After=graphical-session-pre.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/scd daemon
+Restart=on-failure
+RestartSec=3s
+MemoryHigh=32M
+LimitCORE=0
+
+[Install]
+WantedBy=graphical-session.target
