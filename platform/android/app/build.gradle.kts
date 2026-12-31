@@ -55,4 +55,5 @@ dependencies {
     implementation(project(":quick-entry"))
     implementation(project(":system-integration"))
     implementation(project(":rust-bridge"))
+    implementation(project(":push-fcm"))
 }

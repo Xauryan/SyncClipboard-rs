@@ -16,7 +16,8 @@ tasks.register("verifyNoCompose") {
         val runtime = configurations.getByName("releaseRuntimeClasspath")
         check(runtime.incoming.resolutionResult.allComponents.none {
             it.moduleVersion?.group?.startsWith("androidx.compose") == true ||
-                it.moduleVersion?.name?.endsWith("-compose") == true
-        }) { "Compose leaked into quick-entry" }
+                it.moduleVersion?.name?.endsWith("-compose") == true ||
+                it.moduleVersion?.name in setOf("push-fcm", "firebase-messaging")
+        }) { "UI or messaging dependency leaked into quick-entry" }
     }
 }

@@ -4,4 +4,4 @@ dependencyResolutionManagement {
     repositories { google(); mavenCentral() }
 }
 rootProject.name = "SyncClipboard"
-include(":app", ":ui-main", ":quick-entry", ":system-integration", ":rust-bridge")
+include(":app", ":ui-main", ":quick-entry", ":system-integration", ":rust-bridge", ":push-fcm")
