@@ -36,7 +36,7 @@ pub trait VaultKeyStore {
     fn unlock(&self, salt: &[u8; 16]) -> Result<LocalVaultKey>;
 }
 
-fn random<const N: usize>() -> Result<[u8; N]> {
+pub fn random<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0; N];
     getrandom::fill(&mut bytes)?;
     Ok(bytes)

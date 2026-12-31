@@ -1,5 +1,8 @@
 use super::*;
-use sc_core::vault::{DeviceKeys, Recovery, Vault, VaultKeyStore};
+use sc_core::vault::{
+    DeviceKeys, LocalVaultKey, Recovery, Vault, VaultKeyStore,
+    envelope::{KeyEnvelope, OsKeystore},
+};
 use sc_protocol::encrypted::{EpochTransition, Roster};
 use zeroize::Zeroizing;
 
@@ -10,6 +13,63 @@ pub struct EncryptedSession {
 
 const PROFILE: &[u8] = b"SyncClip sealed device v1";
 
+// One atomic file keeps the slot table and its authenticated device profile
+// together. The v1 salt is never retained alongside the new envelope.
+const MAGIC: &[u8] = b"SCV2\0";
+
+pub struct VaultFile {
+    pub envelope: KeyEnvelope,
+    profile: Vec<u8>,
+}
+
+impl VaultFile {
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let body = bytes
+            .strip_prefix(MAGIC)
+            .context("unlock the legacy vault with its passphrase first")?;
+        let (len, rest) = body.split_at_checked(4).context("truncated vault")?;
+        let (slots, profile) = rest
+            .split_at_checked(u32::from_be_bytes(len.try_into()?) as usize)
+            .context("truncated slots")?;
+        Ok(Self {
+            envelope: KeyEnvelope::decode(slots)?,
+            profile: profile.to_vec(),
+        })
+    }
+
+    pub fn read(root: &Path) -> Result<Option<Self>> {
+        let bytes = fs::read(root.join("vault"))?;
+        bytes
+            .starts_with(MAGIC)
+            .then(|| Self::decode(&bytes))
+            .transpose()
+    }
+
+    fn persist(&self, root: &Path, create: bool) -> Result<()> {
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new_in(root)?;
+        let slots = self.envelope.encode();
+        tmp.write_all(MAGIC)?;
+        tmp.write_all(&(slots.len() as u32).to_be_bytes())?;
+        tmp.write_all(&slots)?;
+        tmp.write_all(&self.profile)?;
+        tmp.as_file().sync_all()?;
+        let path = root.join("vault");
+        if create {
+            tmp.persist_noclobber(path)?;
+        } else {
+            tmp.persist(path)?;
+        }
+        #[cfg(unix)]
+        fs::File::open(root)?.sync_all()?;
+        Ok(())
+    }
+
+    pub fn replace(&self, root: &Path) -> Result<()> {
+        self.persist(root, false)
+    }
+}
+
 impl EncryptedSession {
     pub async fn register(
         root: &Path,
@@ -17,15 +77,27 @@ impl EncryptedSession {
         keys: DeviceKeys,
         store: &dyn VaultKeyStore,
     ) -> Result<Self> {
-        use std::io::Write;
+        let (envelope, local) = KeyEnvelope::create(None, Some(store))?;
+        Self::register_wrapped(root, uri, keys, envelope, local).await
+    }
+
+    pub async fn register_wrapped(
+        root: &Path,
+        uri: &str,
+        keys: DeviceKeys,
+        envelope: KeyEnvelope,
+        local: LocalVaultKey,
+    ) -> Result<Self> {
         sc_storage::private_dir(root)?;
         ensure!(
             !root.join("device").try_exists()? && !root.join("vault").try_exists()?,
             "already paired"
         );
-        let mut salt = [0; 16];
-        getrandom::fill(&mut salt)?;
-        let local = store.unlock(&salt)?;
+        ensure!(
+            keys.recovery_public().is_none() || envelope.has_passphrase(),
+            "sole administrator requires a fallback passphrase"
+        );
+        envelope.verify(&local)?;
         if let Some(admin) = sc_protocol::PairingUri::parse(uri)?.admin {
             ensure!(keys.admin_key() == admin, "administrator key mismatch");
         }
@@ -43,12 +115,11 @@ impl EncryptedSession {
         secret.push(private.len() as u8);
         secret.extend_from_slice(&private);
         secret.extend(creds.endpoint.as_str().as_bytes());
-        let data = local.seal(PROFILE, &secret)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(root)?;
-        tmp.write_all(&salt)?;
-        tmp.write_all(&data)?;
-        tmp.as_file().sync_all()?;
-        tmp.persist_noclobber(root.join("vault"))?;
+        VaultFile {
+            envelope,
+            profile: local.seal(PROFILE, &secret)?,
+        }
+        .persist(root, true)?;
         let vault = Vault::unlock(root, creds.space, keys, local)?;
         Ok(Self {
             transport: Transport::new(creds)?,
@@ -57,11 +128,39 @@ impl EncryptedSession {
     }
 
     pub fn unlock(root: &Path, store: &dyn VaultKeyStore) -> Result<Self> {
+        Self::unlock_slots(root, None, Some(store), false)
+    }
+
+    pub fn unlock_slots(
+        root: &Path,
+        os: Option<&dyn OsKeystore>,
+        pass: Option<&dyn VaultKeyStore>,
+        remember: bool,
+    ) -> Result<Self> {
         sc_storage::private_dir(root)?;
         let bytes = fs::read(root.join("vault"))?;
-        let (salt, data) = bytes.split_at_checked(16).context("truncated vault")?;
-        let local = store.unlock(salt.try_into()?)?;
-        let data = local.open(PROFILE, data)?;
+        let (mut file, local, mut changed) = if bytes.starts_with(MAGIC) {
+            let file = VaultFile::decode(&bytes)?;
+            let local = match os.and_then(|os| file.envelope.unlock_os(os).ok()) {
+                Some(key) => key,
+                None => file
+                    .envelope
+                    .unlock_passphrase(pass.context("vault passphrase required")?)?,
+            };
+            (file, local, false)
+        } else {
+            let (envelope, data, local) =
+                KeyEnvelope::migrate_v1(&bytes, pass.context("legacy vault passphrase required")?)?;
+            (
+                VaultFile {
+                    envelope,
+                    profile: data.to_vec(),
+                },
+                local,
+                true,
+            )
+        };
+        let data = local.open(PROFILE, &file.profile)?;
         let (header, rest) = data.split_at_checked(81).context("truncated device")?;
         let (identity, endpoint) = rest
             .split_at_checked(header[80] as usize)
@@ -75,7 +174,23 @@ impl EncryptedSession {
             endpoint: authority(std::str::from_utf8(endpoint)?)?,
             encrypted: true,
         };
+        ensure!(
+            keys.recovery_public().is_none() || file.envelope.has_passphrase(),
+            "sole administrator requires a fallback passphrase"
+        );
+        if remember
+            && !file.envelope.has_os()
+            && let Some(os) = os
+        {
+            match file.envelope.add_os(&local, os) {
+                Ok(()) => changed = true,
+                Err(e) => eprintln!("OS keystore unavailable: {e}"),
+            }
+        }
         let vault = Vault::unlock(root, creds.space, keys, local)?;
+        if changed {
+            file.replace(root)?;
+        }
         let transport = Transport::new(creds)?;
         transport.set_epoch(vault.epoch());
         Ok(Self { transport, vault })
@@ -90,30 +205,40 @@ impl EncryptedSession {
     }
 
     pub async fn rotate(&mut self, revoke: Option<DeviceId>) -> Result<()> {
-        let roster = self.sync(None).await?;
-        let t = self.vault.rotate(&roster, revoke)?;
-        self.transport.submit_transition(&t).await?;
-        self.vault.install(&t, None, None)?;
-        self.transport.set_epoch(self.vault.epoch());
-        Ok(())
+        self.transport.rotate(&mut self.vault, revoke).await
     }
 
     pub async fn admit(&mut self, device: DeviceId) -> Result<()> {
-        let roster = self.sync(None).await?;
-        ensure!(roster.epoch != 0, "initialize the space first");
-        for epoch in 1..=roster.epoch {
-            let grant = self.vault.grant(&roster, device, epoch)?;
-            // Retain the approved fingerprint across an ambiguous final HTTP response.
-            if epoch == roster.epoch {
-                self.vault.remember(device)?;
-            }
-            self.transport.submit_transition(&grant).await?;
-        }
-        Ok(())
+        self.transport.admit(&mut self.vault, device).await
     }
 }
 
 impl Transport {
+    pub(crate) async fn rotate(&self, vault: &mut Vault, revoke: Option<DeviceId>) -> Result<()> {
+        let roster = self.roster().await?;
+        self.catch_up(vault, roster.epoch, None).await?;
+        let t = vault.rotate(&roster, revoke)?;
+        self.submit_transition(&t).await?;
+        vault.install(&t, None, None)?;
+        self.set_epoch(vault.epoch());
+        Ok(())
+    }
+
+    pub(crate) async fn admit(&self, vault: &mut Vault, device: DeviceId) -> Result<()> {
+        let roster = self.roster().await?;
+        self.catch_up(vault, roster.epoch, None).await?;
+        ensure!(roster.epoch != 0, "initialize the space first");
+        for epoch in 1..=roster.epoch {
+            let grant = vault.grant(&roster, device, epoch)?;
+            // Retain the approved fingerprint across an ambiguous final HTTP response.
+            if epoch == roster.epoch {
+                vault.remember(device)?;
+            }
+            self.submit_transition(&grant).await?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_epoch(&self, epoch: u32) {
         self.epoch
             .store(epoch, std::sync::atomic::Ordering::Release);
@@ -199,6 +324,89 @@ impl Transport {
             vault.install(&t, grant.as_ref(), recovery)?;
         }
         self.set_epoch(target);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    struct Password(u8, Cell<u32>);
+    impl VaultKeyStore for Password {
+        fn unlock(&self, salt: &[u8; 16]) -> Result<LocalVaultKey> {
+            self.1.set(self.1.get() + 1);
+            Ok(LocalVaultKey::from_bytes(Zeroizing::new(
+                *blake3::keyed_hash(&[self.0; 32], salt).as_bytes(),
+            )))
+        }
+    }
+    struct Store(LocalVaultKey);
+    impl OsKeystore for Store {
+        fn store(&self, key: &[u8; 32]) -> Result<Vec<u8>> {
+            self.0.seal(b"test keyring", key)
+        }
+        fn load(&self, handle: &[u8]) -> Result<LocalVaultKey> {
+            let raw = self.0.open(b"test keyring", handle)?;
+            Ok(LocalVaultKey::from_bytes(Zeroizing::new(
+                raw.as_slice().try_into()?,
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn migrate_the_authenticated_v1_profile_without_rederiving_the_database_key() -> Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("device");
+        sc_storage::private_dir(&root)?;
+        let pass = Password(1, Cell::new(0));
+        let new = Password(2, Cell::new(0));
+        let os = Store(LocalVaultKey::from_bytes(Zeroizing::new([17; 32])));
+        let salt = [7; 16];
+        let local = pass.unlock(&salt)?;
+        let keys = DeviceKeys::owner()?;
+        let identity = keys.public().device_id();
+        let mut header = vec![1; 80];
+        let secret = keys.encode();
+        header.push(secret.len() as u8);
+        header.extend_from_slice(&secret);
+        header.extend_from_slice(b"127.0.0.1:8765");
+        let profile = local.seal(PROFILE, &header)?;
+        let original = [salt.as_slice(), &profile].concat();
+        fs::write(root.join("vault"), &original)?;
+        let v = Vault::unlock(&root, SpaceId([1; 16]), keys, local)?;
+        let db = v.path().to_owned();
+        drop(v);
+        let before = fs::read(&db)?;
+        assert!(EncryptedSession::unlock(&root, &new).is_err());
+        assert_eq!(fs::read(root.join("vault"))?, original);
+        pass.1.set(0);
+        let unlocked = EncryptedSession::unlock_slots(&root, Some(&os), Some(&pass), true)?;
+        // Exactly one legacy derivation plus the wrap under the independent
+        // new salt. The migrated DB key must never be derived a second time.
+        assert_eq!(pass.1.get(), 2);
+        assert_eq!(unlocked.transport.credentials.device, identity);
+        let mut file = VaultFile::read(&root)?.context("envelope")?;
+        assert_eq!(file.profile, profile);
+        file.envelope.change_passphrase(&pass, &new)?;
+        file.replace(&root)?;
+        assert!(EncryptedSession::unlock(&root, &pass).is_err());
+        assert_eq!(
+            EncryptedSession::unlock_slots(&root, Some(&os), None, false)?
+                .transport
+                .credentials
+                .device,
+            identity
+        );
+        assert_eq!(
+            EncryptedSession::unlock(&root, &new)?
+                .transport
+                .credentials
+                .device,
+            identity
+        );
+        assert_eq!(fs::read(db)?, before);
         Ok(())
     }
 }

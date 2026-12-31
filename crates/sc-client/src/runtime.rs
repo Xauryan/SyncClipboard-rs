@@ -4,7 +4,7 @@ mod tests;
 use crate::{Credentials, Socket, Transport};
 use anyhow::{Context, Result, ensure};
 use futures_util::{SinkExt, StreamExt};
-use sc_core::vault::{StreamKey, wire_len};
+use sc_core::vault::{Recovery, StreamKey, wire_len};
 use sc_core::{
     Capture, ContentPolicy, Image, LocalCapture, Notice, SyncCoordinator, Write, files, tree,
 };
@@ -13,6 +13,7 @@ use sc_model::{
     image_size,
 };
 use sc_model::{HistoryPage, HistoryQuery, RecordPatch};
+use sc_protocol::encrypted::Roster;
 use sc_protocol::{BLOB_LIMIT, INLINE_LIMIT, WireMessage as Msg};
 use std::sync::{
     Arc,
@@ -51,6 +52,11 @@ pub struct Status {
     pub head_rev: HeadRev,
     pub head: Option<ItemId>,
     pub pending: i64,
+    pub vault_admin: bool,
+    pub approved: bool,
+    pub membership_rev: u64,
+    pub pending_approvals: u32,
+    pub pending_devices: Vec<sc_model::DeviceInfo>,
     pub history_revision: i64,
     pub notice: Option<Notice>,
     pub error: Option<String>,
@@ -93,6 +99,12 @@ pub enum Command {
     Wake,
     Screen(bool),
     RevokeEncrypted(sc_model::DeviceId),
+    Approve(sc_model::DeviceId),
+    Rotate,
+    Recover(Recovery),
+    RecoveryCode,
+    SyncOnce(Instant),
+    RecordRevision(ItemId, oneshot::Sender<Result<EventSeq>>),
     Endpoint(String),
     Network(bool),
     Describe(ItemId, oneshot::Sender<Result<ClipItem>>),
@@ -112,6 +124,7 @@ struct Request {
 #[derive(Clone)]
 pub struct Client {
     requests: mpsc::Sender<Request>,
+    actor: tokio::task::AbortHandle,
     sequence: Arc<AtomicU64>,
     cas: sc_storage::Cas,
     policy: ContentPolicy,
@@ -219,6 +232,18 @@ impl Client {
             head_rev: state.head_rev,
             head: core.head()?,
             pending: core.pending_count()?,
+            vault_admin: core
+                .vault
+                .as_ref()
+                .is_some_and(|v| v.device.recovery_public().is_some()),
+            // A recovery code supplies content keys, never server approval.
+            // Only an authenticated Welcome persists a membership revision.
+            approved: core.vault.as_ref().is_none_or(|v| {
+                v.device.recovery_public().is_some() || state.membership_rev.0 != 0
+            }),
+            membership_rev: state.membership_rev.0,
+            pending_approvals: 0,
+            pending_devices: Vec::new(),
             history_revision: core.history_revision()?,
             notice: None,
             error: None,
@@ -244,7 +269,7 @@ impl Client {
                 }
             }
         });
-        tokio::spawn(
+        let actor = tokio::spawn(
             Actor {
                 core,
                 transport: transport.clone(),
@@ -259,12 +284,14 @@ impl Client {
                 screen: true,
                 network,
                 purge: None,
+                once: None,
                 applies: Vec::new(),
             }
             .run(),
         );
         Ok(Self {
             requests,
+            actor: actor.abort_handle(),
             sequence: Default::default(),
             cas,
             policy,
@@ -273,6 +300,60 @@ impl Client {
             status: status_rx,
             writes: write_rx,
         })
+    }
+
+    /// Cancel socket I/O and outstanding commands even if an IPC task still
+    /// holds a client clone. The status channel closes when the actor drops.
+    pub async fn stop(mut self) {
+        self.actor.abort();
+        let _ = self.status.wait_for(|_| false).await;
+    }
+
+    /// Force a replay from the durable cursor. A sleeping client borrows a
+    /// connection for this request only, without changing the screen policy.
+    pub async fn sync_once(&self, limit: Duration) -> Result<()> {
+        let deadline = Instant::now()
+            .checked_add(limit)
+            .context("invalid sync deadline")?;
+        tokio::time::timeout_at(deadline, self.request(Command::SyncOnce(deadline)))
+            .await
+            .context("sync timed out")??;
+        Ok(())
+    }
+
+    pub async fn batch_patch(&self, ids: Vec<ItemId>, patch: RecordPatch) -> Result<u32> {
+        ensure!(!self.encrypted(), "patch unavailable in encrypted spaces");
+        ensure!(
+            (1..=sc_protocol::PURGE_LIMIT).contains(&ids.len()),
+            "batch must contain 1..=100 items"
+        );
+        ensure!(
+            patch.title.is_none()
+                && patch.tags.is_none()
+                && (patch.starred.is_some() || patch.pinned.is_some() || patch.deleted.is_some()),
+            "expected star, pin, delete or restore"
+        );
+        let mut seen = std::collections::HashSet::new();
+        let mut rows = Vec::new();
+        for id in ids {
+            if seen.insert(id) {
+                let (tx, rx) = oneshot::channel();
+                self.request(Command::RecordRevision(id, tx)).await?;
+                rows.push((id, rx.await??.get()));
+            }
+        }
+        let mut count = 0;
+        for (item_id, expected_record_rev) in rows {
+            self.request(Command::Patch {
+                item_id,
+                expected_record_rev,
+                patch: patch.clone(),
+            })
+            .await
+            .with_context(|| format!("batch interrupted after {count} updates"))?;
+            count += 1;
+        }
+        Ok(count)
     }
 
     pub async fn query(&self, query: HistoryQuery) -> Result<HistoryPage> {
@@ -468,6 +549,7 @@ struct Actor {
     writes: watch::Sender<Option<Write>>,
     status: watch::Sender<Status>,
     purge: Option<(EventSeq, Reply)>,
+    once: Option<(Instant, Reply)>,
     applies: Vec<Reply>,
     pulls: Vec<Reply>,
     plain_head: Option<HeadRev>,
@@ -483,6 +565,15 @@ enum Transfer {
     File(ItemId, BlobId, ClipItem, PathBuf, Reply),
     Tree(ItemId, BlobId, Box<tree::Graph>, PathBuf, Reply),
     Downloaded(ItemId, BlobId, Vec<u8>),
+}
+
+impl Drop for Actor {
+    fn drop(&mut self) {
+        // A receiver in an outstanding IPC task can outlive the unlocked actor.
+        if self.core.vault.is_some() {
+            self.writes.send_replace(None);
+        }
+    }
 }
 
 impl Actor {
@@ -527,7 +618,42 @@ impl Actor {
         }
     }
 
-    fn command(&mut self, req: Request) -> bool {
+    fn roster(&self, roster: Roster) {
+        let device = self.transport.credentials.device;
+        self.status.send_if_modified(|s| {
+            let approved = roster
+                .members
+                .iter()
+                .any(|(key, ok)| *ok && key.device_id() == device);
+            let pending = roster
+                .members
+                .iter()
+                .filter(|(_, approved)| s.vault_admin && !approved)
+                .map(|(key, _)| sc_model::DeviceInfo {
+                    device_id: hex::encode(key.device_id().0),
+                    name: "encrypted".into(),
+                    current: false,
+                    admin: false,
+                    bridge: false,
+                    approved: false,
+                    revoked_at_ms: None,
+                })
+                .collect::<Vec<_>>();
+            if s.membership_rev == roster.revision
+                && s.approved == approved
+                && s.pending_devices == pending
+            {
+                return false;
+            }
+            s.approved = approved;
+            s.membership_rev = roster.revision;
+            s.pending_approvals = pending.len() as u32;
+            s.pending_devices = pending;
+            true
+        });
+    }
+
+    async fn command(&mut self, req: Request) -> bool {
         let Request {
             command,
             prepared,
@@ -537,6 +663,30 @@ impl Actor {
             sequence,
             reply,
         } = req;
+        if let Command::SyncOnce(deadline) = command {
+            if self.once.as_ref().is_some_and(|(_, old)| !old.is_closed())
+                || deadline <= Instant::now()
+            {
+                let _ = reply.send(Err(anyhow::anyhow!("sync busy or deadline expired")));
+                return false;
+            }
+            self.once = Some((deadline, reply));
+            return true;
+        }
+        if let Command::Recover(recovery) = command {
+            let result = async {
+                let roster = self.transport.roster().await?;
+                let vault = self.core.vault.as_mut().context("unlock the vault first")?;
+                self.transport
+                    .catch_up(vault, roster.epoch, Some(&recovery))
+                    .await?;
+                self.roster(roster);
+                Ok(String::new())
+            }
+            .await;
+            let _ = reply.send(result);
+            return true;
+        }
         let captured = LocalCapture {
             at_ms: captured,
             superseded: sequence < self.latest_capture,
@@ -717,7 +867,25 @@ impl Actor {
                     });
                     return Ok(String::new());
                 }
-                Command::PullAndApply | Command::RevokeEncrypted(_) => {
+                Command::RecoveryCode => {
+                    let mut code = self
+                        .core
+                        .vault
+                        .as_ref()
+                        .context("unlock the vault first")?
+                        .device
+                        .recovery_code()?;
+                    return Ok(std::mem::take(&mut *code));
+                }
+                Command::RecordRevision(id, send) => {
+                    let _ = send.send(self.core.record_rev(id));
+                    return Ok(String::new());
+                }
+                Command::SyncOnce(_) | Command::Recover(_) => unreachable!(),
+                Command::PullAndApply
+                | Command::Approve(_)
+                | Command::Rotate
+                | Command::RevokeEncrypted(_) => {
                     anyhow::bail!("not connected to the server")
                 }
                 Command::Activate { .. } | Command::PurgeItems(_) | Command::Patch { .. } => {
@@ -809,20 +977,45 @@ impl Actor {
     async fn run(mut self) {
         let mut backoff = 250u64;
         loop {
-            while !self.network || !self.screen {
+            while (!self.network || !self.screen) && self.once.is_none() {
                 let Some(req) = self.next_request().await else {
                     return;
                 };
-                self.command(req);
+                self.command(req).await;
             }
-            let error = match self.session().await {
+            // Bound the complete borrowed connection, including an epoch catch-up
+            // or a paged snapshot that could otherwise outlive the wake window.
+            let borrowed = self
+                .once
+                .as_ref()
+                .filter(|_| !self.network || !self.screen)
+                .map(|v| v.0);
+            let attempt = if let Some(end) = borrowed {
+                match tokio::time::timeout_at(end, self.sync_cycle()).await {
+                    Ok(result) => result,
+                    Err(e) => {
+                        if let Err(error) = self.core.abort_snapshot() {
+                            eprintln!("discard expired snapshot: {error}");
+                        }
+                        Err(anyhow::Error::from(e).context("sync timed out"))
+                    }
+                }
+            } else {
+                self.sync_cycle().await
+            };
+            let error = match attempt {
                 Ok(SessionEnd::Stop) => return,
-                Ok(SessionEnd::Snapshot) => match self.restore().await {
-                    Ok(()) => continue,
-                    Err(e) => e.context("restore snapshot"),
-                },
+                Ok(SessionEnd::Idle) => {
+                    self.core.disconnected(now());
+                    self.status.send_modify(|s| s.online = false);
+                    continue;
+                }
+                Ok(SessionEnd::Snapshot) => continue,
                 Err(e) => e,
             };
+            if let Some((_, reply)) = self.once.take() {
+                let _ = reply.send(Err(anyhow::anyhow!("{error:#}")));
+            }
             if self.status.borrow().online {
                 backoff = 250;
             }
@@ -845,17 +1038,31 @@ impl Actor {
                 + Duration::from_millis(
                     backoff / 2 + u16::from_le_bytes(random) as u64 % (backoff / 2),
                 );
-            backoff = (backoff * 2).min(30_000);
+            backoff = (backoff * 2).min(
+                if self.core.vault.is_some() && !self.status.borrow().approved {
+                    2000
+                } else {
+                    30_000
+                },
+            );
             loop {
                 tokio::select! {
                     _ = sleep_until(deadline) => break,
                     request = self.next_request() => {
                         let Some(req)=request else { return };
-                        if self.command(req) { break; }
+                        if self.command(req).await { break; }
                     }
                 }
             }
         }
+    }
+
+    async fn sync_cycle(&mut self) -> Result<SessionEnd> {
+        let result = self.session().await?;
+        if matches!(result, SessionEnd::Snapshot) {
+            self.restore().await.context("restore snapshot")?;
+        }
+        Ok(result)
     }
 
     async fn session(&mut self) -> Result<SessionEnd> {
@@ -868,8 +1075,8 @@ impl Actor {
                 request = self.next_request() => {
                     let Some(req)=request else { return Ok(SessionEnd::Stop) };
                     let moved=matches!(req.command,Command::Endpoint(_));
-                    self.command(req);
-                    ensure!(!moved && self.network,"network changed");
+                    self.command(req).await;
+                    ensure!(!moved && (self.network || self.once.is_some()),"network changed");
                 }
             }
         };
@@ -909,6 +1116,7 @@ impl Actor {
 // fence live in the coordinator and survive every transport reconnect.
 enum SessionEnd {
     Stop,
+    Idle,
     Snapshot,
 }
 
@@ -935,21 +1143,56 @@ struct Session {
 
 impl Session {
     async fn run(&mut self, actor: &mut Actor) -> Result<SessionEnd> {
+        // Pairing does not append a clipboard event. Poll the authenticated
+        // roster only for an online administrator, independently of WSS I/O.
+        let api = actor.transport.clone();
+        let admin = actor.status.borrow().vault_admin;
+        let mut roster = Box::pin(poll_roster(&api, Duration::ZERO));
         loop {
             if !self.syncing {
                 self.advance(actor).await?;
+                if actor.once.is_some()
+                    && !self.downloading
+                    && actor.core.pending_count()? == 0
+                    && let Some((_, reply)) = actor.once.take()
+                {
+                    let _ = reply.send(if self.failed_repair.is_some() {
+                        Err(anyhow::anyhow!("failed to repair the clipboard head"))
+                    } else {
+                        Ok(String::new())
+                    });
+                    if !actor.screen || !actor.network {
+                        return Ok(SessionEnd::Idle);
+                    }
+                }
             }
+            let deadline = actor.once.as_ref().map(|v| v.0);
             tokio::select! {
+                _ = async { if let Some(end) = deadline { sleep_until(end).await; } else { std::future::pending().await } } => {
+                    if let Some((_,reply))=actor.once.take(){let _=reply.send(Err(anyhow::anyhow!("sync timed out")));}
+                    if !actor.screen || !actor.network { return Ok(SessionEnd::Idle); }
+                }
+                result = &mut roster, if admin && self.welcomed => {
+                    if let Ok(value) = result { actor.roster(value); }
+                    roster = Box::pin(poll_roster(&api, Duration::from_secs(2)));
+                }
                 request = actor.next_request() => {
                     let Some(request) = request else { return Ok(SessionEnd::Stop) };
-                    if let Command::RevokeEncrypted(id)=request.command {
+                    if matches!(request.command,Command::RevokeEncrypted(_)|Command::Rotate|Command::Approve(_)) {
                         let result=async {
                             ensure!(self.welcomed && !self.syncing && self.in_flight.is_none() && !self.uploading,"sync in progress");
                             let vault=actor.core.vault.as_mut().context("encrypted profile required")?;
-                            actor.transport.revoke_encrypted(vault,id).await?;
+                            match request.command {
+                                Command::RevokeEncrypted(id) => actor.transport.revoke_encrypted(vault,id).await?,
+                                Command::Rotate => actor.transport.rotate(vault, None).await?,
+                                Command::Approve(id) => actor.transport.admit(vault,id).await?,
+                                _ => unreachable!(),
+                            }
+                            if let Ok(value) = actor.transport.roster().await { actor.roster(value); }
                             Ok(String::new())
                         }.await;
                         let _=request.reply.send(result);
+                        roster = Box::pin(poll_roster(&api, Duration::from_secs(2)));
                     } else if matches!(request.command,Command::PullAndApply) {
                         if !self.welcomed || self.syncing || actor.core.pending_count()?!=0 {
                             let _=request.reply.send(Err(anyhow::anyhow!("sync in progress")));
@@ -969,10 +1212,10 @@ impl Session {
                         self.pull_file(actor, dir, request.reply);
                     } else {
                         let moved=matches!(request.command,Command::Endpoint(_));
-                        let wake=actor.command(request);
+                        let wake=actor.command(request).await;
                         ensure!(!moved,"endpoint changed");
-                        ensure!(actor.network,"network offline");
-                        if wake && actor.screen && self.welcomed{
+                        ensure!(actor.network || actor.once.is_some(),"network offline");
+                        if wake && (actor.screen || actor.once.is_some()) && self.welcomed{
                             self.failed_repair = None;
                             self.ping(2).await?;
                             if self.sync_in_flight.is_none(){
@@ -1328,6 +1571,12 @@ impl Session {
                 let received = now();
                 if let Some(v) = &mut actor.core.vault {
                     actor.transport.catch_up(v, state.key_epoch.0, None).await?;
+                    actor.status.send_modify(|s| {
+                        s.approved = true;
+                        if !s.vault_admin {
+                            s.membership_rev = state.membership_rev.0;
+                        }
+                    });
                 }
                 actor.core.welcome(
                     *state,
@@ -1447,6 +1696,11 @@ impl Session {
         }
         Ok(None)
     }
+}
+
+async fn poll_roster(transport: &Transport, after: Duration) -> Result<Roster> {
+    tokio::time::sleep(after).await;
+    transport.roster().await
 }
 
 async fn send(socket: &mut Socket, msg: Msg) -> Result<()> {

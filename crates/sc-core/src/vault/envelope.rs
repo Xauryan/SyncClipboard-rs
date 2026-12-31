@@ -20,6 +20,10 @@ const MAX_HANDLE: usize = u16::MAX as usize;
 pub trait OsKeystore {
     fn store(&self, key: &[u8; 32]) -> Result<Vec<u8>>;
     fn load(&self, handle: &[u8]) -> Result<LocalVaultKey>;
+    /// Stateless OS-sealed blobs do not need retirement.
+    fn delete(&self, _handle: &[u8]) -> Result<()> {
+        Ok(())
+    }
 }
 
 struct PassphraseSlot {
@@ -78,6 +82,10 @@ impl KeyEnvelope {
         Ok((envelope, profile, key))
     }
 
+    pub fn os_handle(&self) -> Option<&[u8]> {
+        self.os.as_deref()
+    }
+
     pub fn has_os(&self) -> bool {
         self.os.is_some()
     }
@@ -86,7 +94,7 @@ impl KeyEnvelope {
         self.passphrase.is_some()
     }
 
-    fn verify(&self, key: &LocalVaultKey) -> Result<()> {
+    pub fn verify(&self, key: &LocalVaultKey) -> Result<()> {
         key.open(CHECK, &self.check)?;
         Ok(())
     }
@@ -105,7 +113,10 @@ impl KeyEnvelope {
             (1..=MAX_HANDLE).contains(&handle.len()),
             "invalid OS handle"
         );
-        self.verify(&os.load(&handle)?)?;
+        if let Err(err) = os.load(&handle).and_then(|loaded| self.verify(&loaded)) {
+            os.delete(&handle)?;
+            return Err(err);
+        }
         self.os = Some(handle);
         Ok(())
     }

@@ -5,7 +5,7 @@ use sc_model::DeviceId;
 use std::{io::IsTerminal, path::PathBuf};
 use zeroize::Zeroizing;
 
-struct Passphrase(Zeroizing<String>);
+pub(crate) struct Passphrase(pub(crate) Zeroizing<String>);
 impl VaultKeyStore for Passphrase {
     fn unlock(&self, salt: &[u8; 16]) -> Result<LocalVaultKey> {
         let mut bytes = Zeroizing::new([0; 32]);
@@ -29,7 +29,7 @@ fn secret() -> Result<Zeroizing<String>> {
     ensure!(!line.is_empty(), "expected a secret on stdin");
     Ok(line)
 }
-fn parse<const N: usize>(s: &str) -> Result<[u8; N]> {
+pub(crate) fn parse<const N: usize>(s: &str) -> Result<[u8; N]> {
     let mut bytes = [0; N];
     hex::decode_to_slice(s, &mut bytes)?;
     Ok(bytes)
@@ -48,7 +48,7 @@ pub async fn run(root: PathBuf, args: Vec<String>) -> Result<()> {
         ["join", uri, admin] => {
             EncryptedSession::register(&root, uri, DeviceKeys::new(parse(admin)?)?, &store).await?
         }
-        _ => EncryptedSession::unlock(&root, &store)?,
+        _ => EncryptedSession::unlock(&crate::session::vault_home(&root), &store)?,
     };
     drop(store);
     if let Ok(ep) = std::env::var("SC_ENDPOINT") {

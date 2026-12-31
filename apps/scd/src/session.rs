@@ -1,10 +1,13 @@
 //! The IPC listener and native clipboard outlive a profile. All changes to
 //! registration, the child process and the persisted settings are serialized.
+mod encrypted;
 use crate::{autostart, supervisor::Supervisor};
 use anyhow::{Context, Result, ensure};
+pub(crate) use encrypted::home as vault_home;
 use sc_client::{Client, Command, Credentials, EncryptedSession};
 use sc_core::ContentPolicy;
 use sc_ipc::{Config, Invitation, IssueInvitation, ListenMode, RuntimeStatus, SessionState};
+use sc_model::SpaceMode;
 use std::{
     env, fs,
     net::SocketAddr,
@@ -62,7 +65,9 @@ impl Profile {
             Self::Unpaired => SessionState::Unpaired,
             Self::Plain(_) => SessionState::PlainReady,
             Self::VaultLocked => SessionState::VaultLocked,
-            Self::Vault(c) if c.key_epoch() == Some(0) => SessionState::VaultPendingApproval,
+            Self::Vault(c) if !c.status.borrow().approved || c.key_epoch() == Some(0) => {
+                SessionState::VaultPendingApproval
+            }
             Self::Vault(_) => SessionState::VaultReady,
         }
     }
@@ -112,14 +117,7 @@ impl Session {
         }
         validate(&config)?;
         let online = config.pause_until_ms.is_none();
-        let profile = if let Some(session) = vault {
-            Profile::Vault(Client::start_vault(
-                root,
-                session,
-                ContentPolicy::default(),
-                online,
-            )?)
-        } else if root.join("vault").try_exists()? {
+        let profile = if vault.is_some() || encrypted::home(root).join("vault").try_exists()? {
             Profile::VaultLocked
         } else {
             Profile::Unpaired
@@ -151,6 +149,16 @@ impl Session {
                 online,
             )?);
         }
+        if let Some(vault) = vault {
+            session.install(root, vault)?;
+        } else if matches!(session.profile, Profile::VaultLocked)
+            && session.config.e2ee_remember_keystore
+        {
+            // A locked or unavailable keyring is a normal startup state.
+            if let Ok(vault) = encrypted::unlock(root, None, false).await {
+                session.install(root, vault)?;
+            }
+        }
         stage(root, &session.config)?.persist(&path)?;
         session.attach();
         Ok(session)
@@ -158,6 +166,9 @@ impl Session {
 
     pub fn client(&self) -> Option<&Client> {
         self.profile.client()
+    }
+    pub fn encrypted(&self) -> bool {
+        matches!(self.profile, Profile::Vault(_) | Profile::VaultLocked)
     }
     pub fn paused(&self) -> bool {
         self.config.pause_until_ms.is_some()
@@ -191,8 +202,8 @@ impl Session {
                 .as_ref()
                 .filter(|_| !self.paused())
                 .and_then(|s| s.error.clone()),
-            encrypted: client.is_some_and(Client::encrypted),
-            pending_approvals: 0,
+            encrypted: self.encrypted(),
+            pending_approvals: status.as_ref().map_or(0, |s| s.pending_approvals),
             web_admin_url: None,
         }
     }
@@ -228,10 +239,24 @@ impl Session {
     }
 
     async fn start_server(&mut self, root: &Path, mode: ListenMode) -> Result<()> {
-        ensure!(
-            !matches!(self.profile, Profile::Vault(_) | Profile::VaultLocked),
-            "encrypted profile"
-        );
+        if matches!(self.profile, Profile::Vault(_) | Profile::VaultLocked) {
+            ensure!(
+                root.join("vault-server/server.db").is_file(),
+                "this vault belongs to a remote server"
+            );
+            let server = Supervisor::launch(root, mode, self.bind, SpaceMode::Encrypted).await?;
+            if let Profile::Vault(client) = &mut self.profile {
+                let creds = &client.transport.credentials;
+                ensure!(
+                    creds.space == server.space && creds.pin == server.pin,
+                    "built-in service identity mismatch"
+                );
+                client.set_endpoint(&server.local_endpoint()).await?;
+            }
+            self.bind.set_port(server.address.port());
+            self.server = Some(server);
+            return Ok(());
+        }
         let stored = if root.join("device").try_exists()? {
             ensure!(
                 root.join("server/server.db").is_file(),
@@ -241,7 +266,7 @@ impl Session {
         } else {
             None
         };
-        let server = Supervisor::launch(root, mode, self.bind).await?;
+        let server = Supervisor::launch(root, mode, self.bind, SpaceMode::Plain).await?;
         let endpoint = server.local_endpoint();
         let result = async {
             if let Some(mut creds) = stored {
@@ -329,7 +354,9 @@ impl Session {
                 self.shutdown().await;
                 self.start_server(root, next.listen_mode).await?;
             }
-            if change_endpoint && let Profile::Plain(client) = &mut self.profile {
+            if change_endpoint
+                && let Profile::Plain(client) | Profile::Vault(client) = &mut self.profile
+            {
                 let ep = next.endpoint.as_deref().context("missing endpoint")?;
                 client.set_endpoint(ep).await?;
             }
@@ -351,7 +378,7 @@ impl Session {
                         .context("restore previous listener")?;
                 }
             } else if change_endpoint
-                && let (Some(ep), Profile::Plain(client)) =
+                && let (Some(ep), Profile::Plain(client) | Profile::Vault(client)) =
                     (old.endpoint.as_deref(), &mut self.profile)
                 && client.transport.credentials.endpoint() != ep
             {

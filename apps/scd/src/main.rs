@@ -1,5 +1,6 @@
 mod autostart;
 mod history_cli;
+mod keystore;
 mod session;
 mod supervisor;
 mod thumbnails;
@@ -130,6 +131,7 @@ struct Daemon {
     session: Mutex<session::Session>,
     changes: watch::Sender<()>,
     revisions: watch::Sender<IpcEvent>,
+    roster: watch::Sender<u32>,
     capability: watch::Receiver<String>,
     writes: tokio::sync::mpsc::Sender<sc_core::Write>,
     stop: Notify,
@@ -147,6 +149,7 @@ impl Daemon {
             root,
             session: Mutex::new(session),
             changes: watch::channel(()).0,
+            roster: watch::channel(0).0,
             revisions: watch::channel(IpcEvent::Revision {
                 revision: -1,
                 head_rev: 0,
@@ -199,6 +202,12 @@ impl Daemon {
                         pending: 0,
                     }
                 };
+                let pending = status.as_ref().map_or(0, |s| s.borrow().pending_approvals);
+                self.roster.send_if_modified(|old| {
+                    let changed = *old != pending;
+                    *old = pending;
+                    changed
+                });
                 scd::desktop::update(tray);
                 self.revisions.send_if_modified(|old| {
                     if *old != event {
@@ -213,7 +222,7 @@ impl Daemon {
                     result=async{match &mut status{
                         Some(s)=>s.changed().await,
                         None=>std::future::pending().await,
-                    }}=>result?,
+                    }}=>if result.is_err(){break;},
                     _ = async {
                         match retry_at {
                             Some(at) => tokio::time::sleep_until(at).await,
@@ -249,6 +258,29 @@ impl Daemon {
                 ));
             }
             Request::Stop | Request::Ping => return Ok(Response::Ok),
+            Request::OpenWebAdmin => {
+                anyhow::bail!(
+                    "Web administration is disabled on the built-in server. Use native settings."
+                );
+            }
+            Request::VaultInfo
+            | Request::VaultCreate { .. }
+            | Request::VaultJoin { .. }
+            | Request::VaultUnlock { .. }
+            | Request::VaultApprove(_)
+            | Request::VaultRotate
+            | Request::VaultRecoveryCode
+            | Request::VaultRecover { .. }
+            | Request::VaultChangePassphrase { .. }
+            | Request::VaultSetKeystore { .. }
+            | Request::LockVault => {
+                let changed = !matches!(request, Request::VaultInfo | Request::VaultRecoveryCode);
+                let result = self.session.lock().await.vault(&self.root, request).await;
+                if changed {
+                    self.changes.send_replace(());
+                }
+                return result;
+            }
             Request::Pair(uri) => {
                 self.session.lock().await.pair(&self.root, &uri).await?;
                 self.changes.send_replace(());
@@ -327,7 +359,7 @@ impl Daemon {
                 let session = self.session.lock().await;
                 let Some(client) = session.client() else {
                     return Ok(Response::Text(
-                        if self.root.join("vault").try_exists()? {
+                        if session.encrypted() {
                             "vault locked"
                         } else {
                             "unpaired"
@@ -397,26 +429,10 @@ impl Daemon {
                     .await?;
                 return Ok(Response::Ok);
             }
-            Request::BatchPatch { .. }
-            | Request::DiscoverLan
-            | Request::OpenWebAdmin
-            | Request::VaultInfo
-            | Request::VaultCreate { .. }
-            | Request::VaultJoin { .. }
-            | Request::VaultUnlock { .. }
-            | Request::VaultApprove(_)
-            | Request::VaultRotate
-            | Request::VaultRecoveryCode
-            | Request::VaultRecover { .. }
-            | Request::VaultChangePassphrase { .. }
-            | Request::VaultSetKeystore { .. } => {
-                anyhow::bail!("control request pending Wave 2 implementation")
-            }
-            Request::LockVault => {
-                ensure!(client.encrypted(), "no unlocked vault");
-                // Release all decrypted state, including pending native clipboard
-                // work, by ending the unlocked daemon's lifetime.
-                return Ok(Response::Ok);
+            Request::BatchPatch { item_ids, patch } => {
+                return Ok(Response::BatchUpdated(
+                    client.batch_patch(item_ids, patch).await?,
+                ));
             }
             Request::Push(text) => Command::Push(text),
             Request::Pull => Command::Pull,
@@ -476,19 +492,24 @@ impl Daemon {
         };
         if matches!(request, Request::Subscribe) {
             let mut status = self.revisions.subscribe();
+            let mut roster = self.roster.subscribe();
             let (mut read, mut write) = tokio::io::split(stream);
             let disconnected = ipc::read_frame(&mut read);
             tokio::pin!(disconnected);
+            let mut event = status.borrow_and_update().clone();
+            if *roster.borrow() != 0 {
+                roster.mark_changed();
+            }
             loop {
-                let event = status.borrow_and_update().clone();
                 ipc::write_frame(&mut write, &IpcFrame::Event(event)).await?;
-                tokio::select! {
+                event = tokio::select! {
                     _=&mut disconnected=>return Ok(()),
-                    result=status.changed()=>result?,
-                }
+                    result=status.changed()=>{result?;status.borrow_and_update().clone()},
+                    result=roster.changed()=>{result?; IpcEvent::RosterChanged { pending: *roster.borrow_and_update() }},
+                };
             }
         }
-        let stopping = matches!(request, Request::Stop | Request::LockVault);
+        let stopping = matches!(request, Request::Stop);
         let response = self
             .handle(request)
             .await

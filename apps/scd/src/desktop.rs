@@ -12,6 +12,9 @@ pub use linux::integrate;
 static PREFETCH: Mutex<Option<HistoryPage>> = Mutex::new(None);
 
 pub fn take_page(client: &Client) -> Option<HistoryPage> {
+    if client.encrypted() {
+        return None;
+    }
     let status = client.status.borrow();
     PREFETCH
         .lock()
@@ -21,6 +24,10 @@ pub fn take_page(client: &Client) -> Option<HistoryPage> {
 }
 
 pub fn show(client: &Client) {
+    if client.encrypted() {
+        dispatch(HISTORY);
+        return;
+    }
     let client = client.clone();
     tokio::spawn(async move {
         if let Ok(page) = client

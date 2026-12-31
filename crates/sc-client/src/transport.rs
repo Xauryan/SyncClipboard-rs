@@ -33,7 +33,7 @@ use tokio_tungstenite::{
     tungstenite::{client::IntoClientRequest, protocol::WebSocketConfig},
 };
 use tokio_util::io::ReaderStream;
-pub use vault::EncryptedSession;
+pub use vault::{EncryptedSession, VaultFile};
 use zeroize::Zeroize;
 
 pub type Socket = WebSocketStream<TlsStream<TcpStream>>;

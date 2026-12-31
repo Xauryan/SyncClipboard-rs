@@ -240,3 +240,309 @@ async fn supervised_onboarding_management_pause_resume_and_purge() -> Result<()>
     );
     host.stop().await
 }
+
+#[tokio::test]
+async fn vault_lifecycle_keeps_ipc_and_roster_live_across_lock() -> Result<()> {
+    use sc_ipc::SecretText;
+    let tmp = tempfile::tempdir()?;
+    let host = Daemon::start(tmp.path().join("owner")).await?;
+    let guest = Daemon::start(tmp.path().join("member")).await?;
+    let (a, b) = (&host.root, &guest.root);
+    let secret = |s: &str| Some(SecretText(s.to_owned()));
+    let create = |passphrase| Req::VaultCreate {
+        uri: None,
+        listen_mode: ListenMode::Loopback,
+        endpoint: None,
+        passphrase,
+        remember_keystore: false,
+    };
+    assert!(request(a, create(None)).await.is_err());
+    ok(a, create(secret("admin"))).await?;
+    synced(a, 0).await?;
+    let Res::Vault(info) = request(a, Req::VaultInfo).await? else {
+        anyhow::bail!("vault info")
+    };
+    assert!(
+        info.exists && info.sole_admin && info.admin && info.unlocked && info.has_passphrase_slot
+    );
+    assert_eq!(info.key_epoch, 1);
+    let Res::RecoveryCode(code) = request(a, Req::VaultRecoveryCode).await? else {
+        anyhow::bail!("recovery")
+    };
+    assert!(code.0.starts_with("scvault1"));
+    let Res::Invitation(invite) = request(a, issue()).await? else {
+        anyhow::bail!("invite")
+    };
+    let mut stream = ipc::connect(&sc_ipc::endpoint(a)).await?;
+    ipc::write_frame(&mut stream, &IpcFrame::Request(Req::Subscribe)).await?;
+    ok(
+        b,
+        Req::VaultJoin {
+            uri: SecretText(invite.uri),
+            admin_signing_hex: None,
+            passphrase: secret("guest"),
+            remember_keystore: false,
+        },
+    )
+    .await?;
+    assert_eq!(status(b).await?.state, SessionState::VaultPendingApproval);
+    timeout(LIMIT, async {
+        loop {
+            if matches!(
+                ipc::read_frame(&mut stream).await?,
+                IpcFrame::Event(IpcEvent::RosterChanged { pending: 1 })
+            ) {
+                return Ok::<_, anyhow::Error>(());
+            }
+        }
+    })
+    .await??;
+    assert_eq!(status(a).await?.pending_approvals, 1);
+    let Res::Vault(info) = request(a, Req::VaultInfo).await? else {
+        anyhow::bail!("missing pending member")
+    };
+    assert_eq!(info.pending_devices.len(), 1);
+    ok(
+        b,
+        Req::VaultRecover {
+            code,
+            passphrase: None,
+            remember_keystore: false,
+        },
+    )
+    .await?;
+    assert_eq!(status(b).await?.state, SessionState::VaultPendingApproval);
+    ok(
+        a,
+        Req::VaultApprove(info.pending_devices[0].device_id.clone()),
+    )
+    .await?;
+    synced(b, 0).await?;
+    assert_eq!(status(b).await?.state, SessionState::VaultReady);
+    assert_eq!(status(a).await?.pending_approvals, 0);
+    ok(a, Req::VaultRotate).await?;
+    ok(a, Req::Push("vault secret".into())).await?;
+    synced(b, 1).await?;
+    assert_eq!(
+        request(b, Req::Pull).await?,
+        Res::Text("vault secret".into())
+    );
+    let change = |next: &str| Req::VaultChangePassphrase {
+        current: secret("admin"),
+        next: SecretText(next.into()),
+    };
+    assert!(request(a, change("")).await.is_err());
+    ok(a, change("updated")).await?;
+    ok(a, Req::LockVault).await?;
+    let locked = status(a).await?;
+    assert!(locked.encrypted && !locked.online);
+    assert_eq!(locked.state, SessionState::VaultLocked);
+    assert!(request(a, Req::Pull).await.is_err());
+    let unlock = |pass| Req::VaultUnlock {
+        passphrase: secret(pass),
+        remember_keystore: false,
+    };
+    assert!(request(a, unlock("admin")).await.is_err());
+    ok(a, unlock("updated")).await?;
+    synced(a, 1).await?;
+    assert_eq!(
+        request(a, Req::Pull).await?,
+        Res::Text("vault secret".into())
+    );
+    guest.stop().await?;
+    host.stop().await
+}
+
+#[tokio::test]
+async fn batch_patch_validates_first_and_uses_each_records_revision() -> Result<()> {
+    use sc_model::RecordPatch;
+    let tmp = tempfile::tempdir()?;
+    let daemon = Daemon::start(tmp.path().join("batch")).await?;
+    let a = &daemon.root;
+    assert!(request(a, Req::OpenWebAdmin).await.is_err());
+    ok(a, builtin(true)).await?;
+    synced(a, 0).await?;
+    for (rev, text) in [(1, "one"), (2, "two")] {
+        ok(a, Req::Push(text.into())).await?;
+        synced(a, rev).await?;
+    }
+    let Res::Page(page) = request(a, Req::Query(Default::default())).await? else {
+        anyhow::bail!("page")
+    };
+    let ids = page.rows.iter().map(|r| r.item_id).collect::<Vec<_>>();
+    assert_eq!(ids.len(), 2);
+    let patch = RecordPatch {
+        starred: Some(true),
+        pinned: Some(true),
+        ..Default::default()
+    };
+    assert!(
+        request(
+            a,
+            Req::BatchPatch {
+                item_ids: vec![ids[0]; 101],
+                patch: patch.clone()
+            }
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        request(
+            a,
+            Req::BatchPatch {
+                item_ids: vec![ids[0], ids[1], ids[0]],
+                patch
+            }
+        )
+        .await?,
+        Res::BatchUpdated(2)
+    );
+    for deleted in [true, false] {
+        assert_eq!(
+            request(
+                a,
+                Req::BatchPatch {
+                    item_ids: ids.clone(),
+                    patch: RecordPatch {
+                        deleted: Some(deleted),
+                        ..Default::default()
+                    }
+                }
+            )
+            .await?,
+            Res::BatchUpdated(2)
+        );
+        let Res::Page(page) = request(a, Req::Query(Default::default())).await? else {
+            anyhow::bail!("page")
+        };
+        assert_eq!(page.rows.len(), if deleted { 0 } else { 2 });
+        assert!(page.rows.iter().all(|r| r.starred && r.pinned));
+    }
+    daemon.stop().await
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires an isolated Secret Service with an unlocked default keyring"]
+async fn os_only_member_restarts_and_can_retire_the_real_secret_service_entry() -> Result<()> {
+    use sc_ipc::SecretText;
+    let tmp = tempfile::tempdir()?;
+    let host = Daemon::start(tmp.path().join("owner")).await?;
+    let guest = Daemon::start(tmp.path().join("member")).await?;
+    let a = &host.root;
+    let b = guest.root.clone();
+    ok(
+        a,
+        Req::VaultCreate {
+            uri: None,
+            listen_mode: ListenMode::Loopback,
+            endpoint: None,
+            passphrase: Some(SecretText("admin".into())),
+            remember_keystore: false,
+        },
+    )
+    .await?;
+    synced(a, 0).await?;
+    let Res::Invitation(invite) = request(a, issue()).await? else {
+        anyhow::bail!("expected invite")
+    };
+    ok(
+        &b,
+        Req::VaultJoin {
+            uri: SecretText(invite.uri),
+            admin_signing_hex: None,
+            passphrase: None,
+            remember_keystore: true,
+        },
+    )
+    .await?;
+    let Res::Vault(info) = request(&b, Req::VaultInfo).await? else {
+        anyhow::bail!("missing vault")
+    };
+    assert!(info.has_os_slot && !info.has_passphrase_slot && info.keystore_available);
+    guest.stop().await?;
+    let guest = Daemon::start(b.clone()).await?;
+    assert_eq!(status(&b).await?.state, SessionState::VaultPendingApproval);
+    let fallback = || Some(SecretText("local fallback".into()));
+    ok(
+        &b,
+        Req::VaultSetKeystore {
+            enabled: false,
+            passphrase: fallback(),
+        },
+    )
+    .await?;
+    ok(&b, Req::LockVault).await?;
+    assert!(
+        request(
+            &b,
+            Req::VaultUnlock {
+                passphrase: None,
+                remember_keystore: false
+            }
+        )
+        .await
+        .is_err()
+    );
+    ok(
+        &b,
+        Req::VaultUnlock {
+            passphrase: fallback(),
+            remember_keystore: false,
+        },
+    )
+    .await?;
+    let Res::Vault(info) = request(&b, Req::VaultInfo).await? else {
+        anyhow::bail!("vault")
+    };
+    assert!(info.has_passphrase_slot && !info.has_os_slot);
+    guest.stop().await?;
+    host.stop().await
+}
+
+#[tokio::test]
+async fn builtin_switch_preserves_plain_profile_and_rebinds_locked_vault_after_restart()
+-> Result<()> {
+    use sc_ipc::SecretText;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("owner");
+    let daemon = Daemon::start(root.clone()).await?;
+    ok(&root, builtin(true)).await?;
+    synced(&root, 0).await?;
+    ok(&root, Req::Push("plain".into())).await?;
+    synced(&root, 1).await?;
+    let device = std::fs::read(root.join("device"))?;
+    let pass = || Some(SecretText("secret".into()));
+    ok(
+        &root,
+        Req::VaultCreate {
+            uri: None,
+            listen_mode: ListenMode::Loopback,
+            endpoint: None,
+            passphrase: pass(),
+            remember_keystore: false,
+        },
+    )
+    .await?;
+    synced(&root, 0).await?;
+    assert_eq!(request(&root, Req::GetHead).await?, Res::Head(None));
+    assert_eq!(std::fs::read(root.join("device"))?, device);
+    assert!(root.join("client.db").is_file() && root.join("server/server.db").is_file());
+    ok(&root, Req::Push("cipher".into())).await?;
+    synced(&root, 1).await?;
+    daemon.stop().await?;
+    let daemon = Daemon::start(root.clone()).await?;
+    assert_eq!(status(&root).await?.state, SessionState::VaultLocked);
+    ok(
+        &root,
+        Req::VaultUnlock {
+            passphrase: pass(),
+            remember_keystore: false,
+        },
+    )
+    .await?;
+    synced(&root, 1).await?;
+    assert_eq!(request(&root, Req::Pull).await?, Res::Text("cipher".into()));
+    daemon.stop().await
+}

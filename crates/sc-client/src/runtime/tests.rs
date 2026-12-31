@@ -197,3 +197,34 @@ async fn historical_image_download_is_rooted_and_missing_sealed_blob_recovers() 
     assert_eq!(std::fs::read(path)?, bytes);
     Ok(())
 }
+
+#[tokio::test]
+async fn bounded_sync_once_replays_and_releases_the_sleeping_connection() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let server = run_server(root.join("server"), "127.0.0.1:0".parse()?).await?;
+    let mut host = Client::start(
+        &root.join("host"),
+        device(&server).await?,
+        Default::default(),
+    )?;
+    let mut sleeper = Client::start_plain(
+        &root.join("sleeper"),
+        device(&server).await?,
+        Default::default(),
+        false,
+        false,
+    )?;
+    sleeper.request(Command::Screen(false)).await?;
+    for i in 1..=2 {
+        host.request(Command::Push(format!("copy {i}"))).await?;
+        wait(&mut host, |s| s.cursor.get() == i && s.pending == 0).await?;
+        sleeper.sync_once(Duration::from_secs(5)).await?;
+        wait(&mut sleeper, |s| !s.online && s.cursor.get() == i).await?;
+        assert_eq!(sleeper.request(Command::Pull).await?, format!("copy {i}"));
+    }
+    assert!(sleeper.sync_once(Duration::ZERO).await.is_err());
+    host.sync_once(Duration::from_secs(5)).await?;
+    assert!(host.status.borrow().online);
+    Ok(())
+}

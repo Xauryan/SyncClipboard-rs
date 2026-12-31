@@ -160,7 +160,7 @@ impl Reads {
             session
                 .borrow()
                 .as_ref()
-                .is_some_and(|c| c.key_epoch() != Some(0))
+                .is_some_and(|c| c.key_epoch() != Some(0) && c.status.borrow().approved)
         })
     }
 }
@@ -257,7 +257,7 @@ impl ClipboardPort {
                     Some(client)=>client.writes.changed().await,
                     None=>std::future::pending().await,
                 }}=>{
-                    result?;
+                    if result.is_err() { current=None; continue; }
                     let Some(client)=&mut current else{continue};
                     let next=client.writes.borrow_and_update().clone();
                     if let Some(mut write)=next {

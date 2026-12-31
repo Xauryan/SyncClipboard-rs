@@ -27,6 +27,7 @@ pub struct Supervisor {
     pub address: SocketAddr,
     pub pin: [u8; 32],
     pub space: SpaceId,
+    mode: SpaceMode,
     requests: mpsc::Sender<Request>,
     running: watch::Receiver<bool>,
     stop: oneshot::Sender<()>,
@@ -51,17 +52,23 @@ async fn read(input: &mut ChildStdout) -> Result<Message> {
 }
 
 impl Process {
-    async fn start(root: &Path, bind: SocketAddr) -> Result<Self> {
+    async fn start(root: &Path, bind: SocketAddr, expected: SpaceMode) -> Result<Self> {
         let exe = std::env::current_exe()?
             .with_file_name(format!("sc-server{}", std::env::consts::EXE_SUFFIX));
-        let peer = sc_core::SyncCoordinator::cas_dir(root);
-        let mut child = Command::new(exe)
-            .arg("--supervised")
-            .arg(format!(
+        let mut cmd = Command::new(exe);
+        cmd.arg("--supervised");
+        if expected == SpaceMode::Encrypted {
+            cmd.arg("--encrypted")
+                .env("SC_SERVER_DIR", root.join("vault-server"));
+        } else {
+            let peer = sc_core::SyncCoordinator::cas_dir(root);
+            cmd.arg(format!(
                 "--peer-cas-readonly-dir={}",
                 peer.to_str().context("UTF-8 CAS path")?
             ))
-            .env("SC_SERVER_DIR", root.join("server"))
+            .env("SC_SERVER_DIR", root.join("server"));
+        }
+        let mut child = cmd
             .env("SC_LISTEN", bind.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -73,11 +80,12 @@ impl Process {
             address,
             spki_pin,
             space_id,
-            mode: SpaceMode::Plain,
+            mode,
         } = timeout(Duration::from_secs(10), read(&mut stdout)).await??
         else {
-            anyhow::bail!("expected plain server Ready");
+            anyhow::bail!("expected server Ready");
         };
+        ensure!(mode == expected, "built-in server mode mismatch");
         Ok(Self {
             child,
             stdin,
@@ -114,8 +122,13 @@ fn listener(mode: ListenMode, mut preferred: SocketAddr) -> SocketAddr {
 }
 
 impl Supervisor {
-    pub async fn launch(root: &Path, mode: ListenMode, preferred: SocketAddr) -> Result<Self> {
-        let mut process = Process::start(root, listener(mode, preferred)).await?;
+    pub async fn launch(
+        root: &Path,
+        mode: ListenMode,
+        preferred: SocketAddr,
+        space_mode: SpaceMode,
+    ) -> Result<Self> {
+        let mut process = Process::start(root, listener(mode, preferred), space_mode).await?;
         let (address, pin, space) = (process.address, process.pin, process.space);
         let root = root.to_path_buf();
         let (stop, mut closing) = oneshot::channel();
@@ -145,7 +158,7 @@ impl Supervisor {
                         _=&mut closing=>return,
                         _=tokio::time::sleep(delay)=>{}
                     }
-                    match Process::start(&root, address).await {
+                    match Process::start(&root, address, space_mode).await {
                         Ok(next) if next.pin == pin && next.space == space => {
                             process = next;
                             live.send_replace(true);
@@ -168,6 +181,7 @@ impl Supervisor {
             address,
             pin,
             space,
+            mode: space_mode,
             requests,
             running,
             stop,
@@ -247,7 +261,7 @@ impl Supervisor {
             endpoint,
             pin: self.pin,
             token,
-            mode: Some(SpaceMode::Plain),
+            mode: Some(self.mode),
             admin,
             exp: Some((expires_at_ms + 999) / 1000),
             alt: vec![],

@@ -22,8 +22,8 @@ impl Actor {
                 request=self.next_request()=>{
                     let req=request.context("client stopped")?;
                     let moved=matches!(req.command,Command::Endpoint(_));
-                    self.command(req);
-                    ensure!(self.network && !moved,"network changed");
+                    self.command(req).await;
+                    ensure!((self.network || self.once.is_some()) && !moved,"network changed");
                 }
             }
         }
