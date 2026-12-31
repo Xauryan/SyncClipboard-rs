@@ -160,7 +160,7 @@ enum Thumbnail {
 
 enum Job {
     Page(u64),
-    Command(ItemId, bool),
+    Command(Option<ItemId>, bool),
     Thumbnail(ItemId, i64, bool),
     Opened,
 }
@@ -324,7 +324,7 @@ impl State {
         })
     }
 
-    fn mutation(&self, action: UiAction) -> io::Result<(ItemId, Request, bool)> {
+    fn mutation(&self, action: UiAction) -> io::Result<(Option<ItemId>, Request, bool)> {
         use UiAction::*;
         let mut patch = RecordPatch::default();
         let row = |id: &ItemId| {
@@ -332,7 +332,36 @@ impl State {
                 .get(id)
                 .ok_or_else(|| io::Error::other("item no longer in current results"))
         };
+        let batch = |item_ids, patch| Ok((None, Request::BatchPatch { item_ids, patch }, false));
         let (id, request, handoff) = match action {
+            BatchStar(ids, value) => {
+                return batch(
+                    ids,
+                    RecordPatch {
+                        starred: Some(value),
+                        ..patch
+                    },
+                );
+            }
+            BatchPin(ids, value) => {
+                return batch(
+                    ids,
+                    RecordPatch {
+                        pinned: Some(value),
+                        ..patch
+                    },
+                );
+            }
+            BatchDelete(ids, value) => {
+                return batch(
+                    ids,
+                    RecordPatch {
+                        deleted: Some(value),
+                        ..patch
+                    },
+                );
+            }
+            BatchPurge(ids) => return Ok((None, Request::PurgeItems(ids), false)),
             Activate {
                 item_id,
                 plain_text_only,
@@ -390,7 +419,7 @@ impl State {
                 )
             }
         };
-        Ok((id, request, handoff))
+        Ok((Some(id), request, handoff))
     }
 }
 
@@ -540,7 +569,13 @@ async fn run(
                     }
                 }
             }
-            Some(IpcEvent::Revision{revision,head_rev:_,online,pending})=events.recv()=>{
+            Some(event)=events.recv()=>{
+                let IpcEvent::Revision{revision,online,pending,..}=event else {
+                    if let IpcEvent::RosterChanged{pending}=event {
+                        let _=out.send(UiPatch::RosterChanged{pending});
+                    }
+                    continue;
+                };
                 let next=Status{online,pending};
                 if status.as_ref()!=Some(&next){
                     status=Some(Status{online,pending});
@@ -592,9 +627,15 @@ async fn run(
                         let _=out.send(patch);
                     }
                     Job::Command(id,handoff)=>{
-                        let error=match result {Ok(Response::Ok)=>None,Err(e)=>Some(e.to_string()),_=>Some("missing daemon acknowledgement".into())};
+                        let error=match result {
+                            Ok(Response::Ok)=>None,
+                            Ok(Response::BatchUpdated(_)) if id.is_none()=>None,
+                            Ok(Response::Error(message))=>Some(message),
+                            Err(e)=>Some(e.to_string()),
+                            _=>Some("missing daemon acknowledgement".into())
+                        };
                         let success=error.is_none();
-                        let _=out.send(UiPatch::CommandResult(CommandResult{item_id:Some(id),error,handoff}));
+                        let _=out.send(UiPatch::CommandResult(CommandResult{item_id:id,error,handoff}));
                         if handoff {
                             state.exit.handoff=false;
                             if success {state.exit.hide();state.clear_thumbnails();}else{state.exit.show();}

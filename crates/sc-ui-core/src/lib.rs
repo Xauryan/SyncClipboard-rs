@@ -30,6 +30,10 @@ pub enum UiAction {
         item_id: ItemId,
         plain_text_only: bool,
     },
+    BatchStar(Vec<ItemId>, bool),
+    BatchPin(Vec<ItemId>, bool),
+    BatchDelete(Vec<ItemId>, bool),
+    BatchPurge(Vec<ItemId>),
     ToggleStar(ItemId),
     TogglePin(ItemId),
     SetTitle {
@@ -102,6 +106,9 @@ pub enum UiPatch {
         item_id: ItemId,
         content_rev: i64,
         error: String,
+    },
+    RosterChanged {
+        pending: u32,
     },
     StatusUpdated(Status),
     CommandResult(CommandResult),
@@ -179,3 +186,30 @@ pub fn default_ttl() -> u32 {
 
 mod control;
 pub use control::*;
+
+/// Checked IDs are independent of the visible page, sort order and focus row.
+#[derive(Default)]
+pub struct SelectionSet(std::collections::HashSet<ItemId>);
+
+impl SelectionSet {
+    pub fn toggle(&mut self, id: ItemId) {
+        if !self.0.remove(&id) {
+            self.0.insert(id);
+        }
+    }
+    pub fn contains(&self, id: &ItemId) -> bool {
+        self.0.contains(id)
+    }
+    pub fn ids(&self) -> Vec<ItemId> {
+        self.0.iter().copied().collect()
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}

@@ -15,6 +15,10 @@ bool sc_ui_activate(const ScUi *ui, const uint8_t item_id[32], bool plain_text_o
 /* timeout_ms = 0 polls. NULL means timeout or closed. Free every returned
    UTF-8 JSON string exactly once, even after the session has been destroyed. */
 char *sc_ui_poll(const ScUi *ui, uint32_t timeout_ms);
+/* Blocking, independent of ScUi. Pass a UTF-8 IpcRequest JSON value.
+   The result is {"response":...,"qr":...} or {"error":"..."}.
+   Use sc_ui_free for every result, including errors. */
+char *sc_ui_control(const char *home, const char *request_json);
 void sc_ui_free(char *json);
 /* Stop sending and join the receiver before destroying. NULL is accepted. */
 void sc_ui_destroy(ScUi *ui);

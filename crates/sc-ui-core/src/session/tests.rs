@@ -217,3 +217,96 @@ fn hiding_drops_pending_thumbnails_without_a_failure_patch() {
     let _ = pending.send(Err(io::ErrorKind::InvalidData.into()));
     assert!(view.session.poll().is_none());
 }
+
+#[test]
+fn roster_event_does_not_invalidate_history() {
+    let view = View::new();
+    for pending in [2, 0] {
+        view._events
+            .send_replace(IpcEvent::RosterChanged { pending });
+        assert_eq!(
+            sc_ipc::serde_json::to_string(&view.patch()).expect("roster"),
+            format!(r#"{{"RosterChanged":{{"pending":{pending}}}}}"#)
+        );
+    }
+}
+
+#[test]
+fn batches_include_checked_ids_outside_the_loaded_page() {
+    let mut view = View::new();
+    let other = ItemId([8; 32]);
+    let mut selection = SelectionSet::default();
+    selection.toggle(ID);
+    selection.toggle(other);
+    let ids = selection.ids();
+    assert_eq!(ids.len(), 2);
+    for (action, expected) in [
+        (
+            UiAction::BatchStar(ids.clone(), true),
+            RecordPatch {
+                starred: Some(true),
+                ..Default::default()
+            },
+        ),
+        (
+            UiAction::BatchPin(ids.clone(), false),
+            RecordPatch {
+                pinned: Some(false),
+                ..Default::default()
+            },
+        ),
+        (
+            UiAction::BatchDelete(ids.clone(), true),
+            RecordPatch {
+                deleted: Some(true),
+                ..Default::default()
+            },
+        ),
+        (
+            UiAction::BatchDelete(ids.clone(), false),
+            RecordPatch {
+                deleted: Some(false),
+                ..Default::default()
+            },
+        ),
+    ] {
+        let json = sc_ipc::serde_json::to_vec(&action).expect("serialize");
+        view.session
+            .send(sc_ipc::serde_json::from_slice(&json).expect("deserialize"))
+            .expect("batch");
+        let (req, reply) = view.request();
+        assert_eq!(
+            req,
+            Request::BatchPatch {
+                item_ids: ids.clone(),
+                patch: expected
+            }
+        );
+        reply.send(Ok(Response::BatchUpdated(2))).expect("reply");
+        assert!(matches!(
+            view.patch(),
+            UiPatch::CommandResult(CommandResult {
+                item_id: None,
+                error: None,
+                handoff: false
+            })
+        ));
+        view.page(2);
+        assert!(selection.contains(&other));
+    }
+    view.session
+        .send(UiAction::BatchPurge(ids.clone()))
+        .expect("purge");
+    let (req, reply) = view.request();
+    assert_eq!(req, Request::PurgeItems(ids));
+    reply
+        .send(Ok(Response::Error("denied".into())))
+        .expect("reply");
+    assert!(
+        matches!(view.patch(), UiPatch::CommandResult(CommandResult { error: Some(s), .. }) if s=="denied")
+    );
+    selection.toggle(other);
+    assert_eq!(selection.ids(), [ID]);
+    selection.clear();
+    assert!(selection.is_empty());
+}

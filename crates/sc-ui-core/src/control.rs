@@ -63,6 +63,70 @@ pub async fn control(root: &Path, req: ControlRequest) -> io::Result<ControlRepl
     super::session::desktop_control(root, req).await
 }
 
+/// Probe the verified IPC endpoint before launching the native resident daemon.
+/// The process survives the ephemeral history window. A permission or protocol
+/// error must never start a second daemon.
+pub fn ensure_daemon() -> io::Result<()> {
+    use sc_ipc::asynchronous::{self as ipc, tokio};
+    use std::{
+        process::{Command, Stdio},
+        time::Duration,
+    };
+    let root = sc_ipc::home()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let probe = || {
+        runtime
+            .block_on(async {
+                match tokio::time::timeout(
+                    Duration::from_secs(1),
+                    ipc::request(&root, ControlRequest::Ping),
+                )
+                .await??
+                {
+                    ControlResponse::Ok => Ok(true),
+                    _ => Err(io::Error::other("scd Ping failed")),
+                }
+            })
+            .or_else(|e| match e.kind() {
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => Ok(false),
+                _ => Err(e),
+            })
+    };
+    if probe()? {
+        return Ok(());
+    }
+    let name = if cfg!(windows) { "scd.exe" } else { "scd" };
+    let sibling = std::env::current_exe()?.with_file_name(name);
+    let mut command = Command::new(if sibling.try_exists()? {
+        &sibling
+    } else {
+        Path::new(name)
+    });
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = command
+        .arg("daemon")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    for _ in 0..60 {
+        if probe()? {
+            return Ok(());
+        }
+        if let Some(status) = child.try_wait()? {
+            return Err(io::Error::other(format!("scd 已退出 ({status})")));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Err(io::Error::new(io::ErrorKind::TimedOut, "等待 scd 就绪超时"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -111,7 +111,49 @@ pub unsafe extern "C" fn sc_ui_poll(ui: *const ScUi, timeout_ms: u32) -> *mut c_
 }
 
 /// # Safety
-/// json must be null or an unmodified, unfreed pointer returned by sc_ui_poll.
+/// Non-null arguments point to readable NUL-terminated strings for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sc_ui_control(
+    home: *const c_char,
+    request_json: *const c_char,
+) -> *mut c_char {
+    let run = || -> std::io::Result<Vec<u8>> {
+        if request_json.is_null() {
+            return Err(std::io::Error::other("missing request"));
+        }
+        let root = if home.is_null() {
+            sc_ipc::home()?
+        } else {
+            // SAFETY: The caller keeps the non-null home string alive.
+            PathBuf::from(
+                unsafe { CStr::from_ptr(home) }
+                    .to_str()
+                    .map_err(std::io::Error::other)?,
+            )
+        };
+        // SAFETY: The non-null request is borrowed only during decoding.
+        let bytes = unsafe { CStr::from_ptr(request_json) }.to_bytes();
+        let request = serde_json::from_slice(bytes)?;
+        let runtime = sc_ipc::asynchronous::tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let reply = runtime.block_on(sc_ui_core::control(&root, request))?;
+        Ok(serde_json::to_vec(&reply)?)
+    };
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let bytes = run().unwrap_or_else(|error| {
+            serde_json::json!({"error": error.to_string()})
+                .to_string()
+                .into_bytes()
+        });
+        CString::new(bytes).expect("escaped JSON")
+    }))
+    .unwrap_or_else(|_| c"{\"error\":\"control failed\"}".to_owned());
+    result.into_raw()
+}
+
+/// # Safety
+/// json must be null or an unmodified, unfreed pointer returned by sc_ui_poll or sc_ui_control.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sc_ui_free(json: *mut c_char) {
     guard(|| {
