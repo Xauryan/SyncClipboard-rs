@@ -26,7 +26,9 @@ struct Patch: Decodable {
     }
     struct Thumbnail: Decodable { let itemId: [UInt8]; let contentRev: Int64; let path: String }
     struct ThumbnailError: Decodable { let error: String }
-    struct Result: Decodable { let error: String?; let handoff: Bool }
+    struct Result: Decodable { let itemId: [UInt8]?; let error: String?; let handoff: Bool }
+    struct Roster: Decodable { let pending: Int }
+    let RosterChanged: Roster?
     struct Status: Decodable { let online: Bool }
     let ResetSnapshot: Snapshot?
     let ApplyPatch: Batch?
@@ -40,6 +42,7 @@ struct Patch: Decodable {
 // AppKit. The receiver retains the handle through its final poll.
 final class Session {
     private let handle: OpaquePointer
+    var report: ((String) -> Void)?
 
     init?() {
         let ttl = UInt32(ProcessInfo.processInfo.environment["SC_UI_TTL"] ?? "12") ?? 12
@@ -49,8 +52,11 @@ final class Session {
 
     func send(_ action: Any) {
         guard let data = try? JSONSerialization.data(withJSONObject: action, options: .fragmentsAllowed),
-              let json = String(data: data, encoding: .utf8) else { return }
-        _ = json.withCString { sc_ui_send(handle, $0) }
+              let json = String(data: data, encoding: .utf8),
+              json.withCString({ sc_ui_send(handle, $0) }) else {
+            report?("历史会话不可用，请重新打开历史")
+            return
+        }
     }
 
     func receive(_ apply: @escaping (Patch?) -> Void) {
@@ -65,8 +71,11 @@ final class Session {
                     DispatchQueue.main.async { apply(nil) }
                     return
                 }
-                if let patch = try? decoder.decode(Patch.self, from: data) {
+                do {
+                    let patch = try decoder.decode(Patch.self, from: data)
                     DispatchQueue.main.async { apply(patch) }
+                } catch {
+                    DispatchQueue.main.async { self.report?(error.localizedDescription) }
                 }
             }
         }

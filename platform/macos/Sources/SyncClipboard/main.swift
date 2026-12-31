@@ -6,21 +6,20 @@ final class HistoryPanel: NSPanel {
     override var canBecomeKey: Bool { true }
 }
 
-final class MenuApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSearchFieldDelegate,
-                     NSTableViewDataSource, NSTableViewDelegate {
+final class MenuApp: NSObject, NSApplicationDelegate {
     private var status: NSStatusItem!
     private var hotKey: EventHotKeyRef?
     private var hotKeyHandler: EventHandlerRef?
-    private var helperURL: URL?
     private var ownedDaemon: Process?
     private var terminating = false
-    private var panel: NSPanel?
-    private var table: NSTableView?
-    private var session: Session?
-    private var rows: [Row] = []
-    private var revision: UInt64 = 0
-    private var query: UInt64 = 0
-    private var images: [[UInt8]: NSImage] = [:]
+    private var runtime: Runtime?
+    private var manager: Manager?
+    private var history: History?
+    private var timer: Timer?
+    private var refreshing = false
+    private var firstLaunch = true
+    private var navigation = 0
+    private var launchPage = Page.launch(CommandLine.arguments)
     private let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -28,15 +27,16 @@ final class MenuApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSearch
         status.button?.image = NSImage(systemSymbolName: "doc.on.clipboard", accessibilityDescription: "剪贴板历史")
         status.button?.target = self
         status.button?.action = #selector(toggle)
-        status.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        _ = status.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         pressure.setEventHandler { [weak self] in
-            self?.images.removeAll()
-            self?.session?.send("MemoryPressure")
+            self?.history?.memoryPressure()
         }
         pressure.resume()
         installHotKey()
         startHelperIfNeeded()
-        if CommandLine.arguments.contains("--history") { show() }
+        refresh()
+        timer = Timer.scheduledTimer(timeInterval: 2, target: self,
+            selector: #selector(refresh), userInfo: nil, repeats: true)
     }
 
     private func installHotKey() {
@@ -67,6 +67,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSearch
 
     func applicationWillTerminate(_ notification: Notification) {
         terminating = true
+        timer?.invalidate()
         if let hotKey { UnregisterEventHotKey(hotKey) }
         if let hotKeyHandler { RemoveEventHandler(hotKeyHandler) }
         stopOwnedDaemon()
@@ -76,20 +77,15 @@ final class MenuApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSearch
         guard let daemon = ownedDaemon else { return }
         ownedDaemon = nil
         guard daemon.isRunning else { return }
-        if let helper = helperURL {
-            let stop = Process()
-            stop.executableURL = helper
-            stop.arguments = ["stop"]
-            stop.standardOutput = FileHandle.nullDevice
-            stop.standardError = FileHandle.nullDevice
-            if (try? stop.run()) != nil {
-                let deadline = Date().addingTimeInterval(1.5)
-                while daemon.isRunning && Date() < deadline {
-                    Thread.sleep(forTimeInterval: 0.05)
-                }
-                if stop.isRunning { stop.terminate() }
-            }
+        // A control request may block on a stalled daemon. Keep the same
+        // bounded graceful-stop window and terminate only the Process we own.
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard daemon.isRunning else { return }
+            do { _ = try Daemon.call("Stop") }
+            catch { NSLog("SyncClipboard stop: %@", error.localizedDescription) }
         }
+        let deadline = Date().addingTimeInterval(1.5)
+        while daemon.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
         if daemon.isRunning {
             daemon.terminate()
             let deadline = Date().addingTimeInterval(0.5)
@@ -107,248 +103,187 @@ final class MenuApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSearch
             status.button?.toolTip = "未找到可执行的 SyncClipboard 后台服务"
             return
         }
-        helperURL = helper
         // Probe the same per-user endpoint the UI uses. A daemon started
         // manually outside the bundle can already own it.
-        DispatchQueue.global(qos: .userInitiated).async {
+        Daemon.request("Ping") { [weak self] reply in
+            guard let self, !self.terminating, case .failure = reply else { return }
             do {
-                let probe = Process()
-                probe.executableURL = helper
-                probe.arguments = ["status"]
-                probe.standardOutput = FileHandle.nullDevice
-                probe.standardError = FileHandle.nullDevice
-                try probe.run()
-                probe.waitUntilExit()
-                guard probe.terminationStatus != 0 else { return }
-                DispatchQueue.main.async {
-                    guard !self.terminating else { return }
-                    do {
-                        let daemon = Process()
-                        daemon.executableURL = helper
-                        daemon.arguments = ["daemon"]
-                        daemon.terminationHandler = { process in
-                            DispatchQueue.main.async {
-                                if self.ownedDaemon === process { self.ownedDaemon = nil }
-                                if !self.terminating && process.terminationStatus != 0 {
-                                    self.status.button?.toolTip = "后台服务已退出，请检查设备配置"
-                                }
-                            }
-                        }
-                        try daemon.run()
-                        self.ownedDaemon = daemon
-                    } catch {
-                        if !self.terminating {
-                            self.status.button?.toolTip = "无法启动后台服务 · " + error.localizedDescription
+                let daemon = Process()
+                daemon.executableURL = helper
+                daemon.arguments = ["daemon"]
+                daemon.terminationHandler = { [weak self] process in
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.ownedDaemon === process else { return }
+                        self.ownedDaemon = nil
+                        if !self.terminating && process.terminationStatus != 0 {
+                            self.status.button?.toolTip = "后台服务已退出，请检查设备配置"
                         }
                     }
                 }
+                try daemon.run()
+                self.ownedDaemon = daemon
             } catch {
-                DispatchQueue.main.async {
-                    if !self.terminating {
-                        self.status.button?.toolTip = "无法启动后台服务 · " + error.localizedDescription
-                    }
-                }
+                self.status.button?.toolTip = "无法启动后台服务 · " + error.localizedDescription
             }
         }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if panel == nil { show() }
+        if !flag { open(.history) }
         return true
+    }
+
+    private func report(_ error: Error) {
+        status.button?.toolTip = error.localizedDescription
+        let alert = NSAlert()
+        alert.messageText = "SyncClipboard"
+        alert.informativeText = error.localizedDescription
+        alert.runModal()
+    }
+
+    private func update(_ state: Runtime) {
+        let old = runtime?.state
+        runtime = state
+        status.button?.toolTip = state.error ?? state.label
+        history?.approvals(state.approvals)
+        manager?.update(state)
+        if !state.ready {
+            if old != state.state { manager?.close() }
+            history?.hide()
+            history = nil
+        }
+        if firstLaunch {
+            firstLaunch = false
+            if let page = launchPage { open(page) }
+            else if !state.ready { open(.onboarding) }
+        } else if old != state.state && (manager?.isVisible == true || !state.ready) {
+            open(.history)
+        }
+    }
+
+    @objc private func refresh() {
+        guard !terminating, !refreshing else { return }
+        refreshing = true
+        Daemon.request("Runtime") { [weak self] reply in
+            guard let self, !self.terminating else { return }
+            self.refreshing = false
+            do { self.update(try Runtime(reply.get())) }
+            catch { self.status.button?.toolTip = error.localizedDescription }
+        }
+    }
+
+    private func open(_ page: Page) {
+        navigation += 1
+        let version = navigation
+        Daemon.request("Runtime") { [weak self] result in
+            guard let self, !self.terminating, version == self.navigation else { return }
+            do {
+                let state = try Runtime(result.get())
+                self.firstLaunch = false
+                if self.runtime?.state != state.state {
+                    self.history?.hide()
+                    self.history = nil
+                }
+                self.runtime = state
+                self.status.button?.toolTip = state.label
+                Daemon.request("GetConfig") { [weak self] reply in
+                    guard let self, !self.terminating, version == self.navigation else { return }
+                    do {
+                        let config: Fields = try reply.get().value("Config")
+                        self.present(page, state: state, config: config)
+                    } catch { self.report(error) }
+                }
+            } catch { self.report(error) }
+        }
+    }
+
+    private func present(_ requested: Page, state: Runtime, config: Fields) {
+        var page = requested
+        if page != .settings && page != .service {
+            if state.state == "Unpaired" {
+                if page != .create && page != .join { page = .onboarding }
+            } else if !state.ready { page = .vault }
+            else if page == .onboarding { page = .history }
+        }
+        if page == .history {
+            manager?.close()
+            if history == nil {
+                history = History { [weak self] page in self?.open(page) }
+            }
+            history?.show(anchor: status.button, zoom: config["ui_zoom_percent"] as? Int ?? 100,
+                          approvals: state.approvals)
+        } else {
+            history?.hide()
+            if !state.ready { history = nil }
+            if manager == nil { manager = Manager { [weak self] page in self?.open(page) } }
+            manager?.show(page, runtime: state, config: config)
+        }
+    }
+
+    func toggleHistory() {
+        if history?.isVisible == true { history?.hide() }
+        else { open(.history) }
     }
 
     @objc private func toggle() {
-        if NSApp.currentEvent?.type == .rightMouseUp {
-            let menu = NSMenu()
-            menu.addItem(withTitle: "退出", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-            status.menu = menu
-            status.button?.performClick(nil)
-            status.menu = nil
-            return
-        }
-        toggleHistory()
-    }
-
-    private func toggleHistory() {
-        if panel != nil { hide(); return }
-        show()
-    }
-
-    private func show() {
-        if let session {
-            session.send("WindowShown")
-            setQuery("")
-        } else {
-            session = Session()
-            session?.receive { [weak self] patch in
-                guard let self else { return }
-                if let patch { self.apply(patch) }
-                else {
-                    self.session = nil
-                    // A reopen can race the final ShouldExit of the previous session.
-                    if self.panel != nil { self.hide(notify: false); self.show() }
-                }
-            }
-        }
-        guard session != nil else { NSSound.beep(); return }
-        let win = HistoryPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 540),
-            styleMask: [.nonactivatingPanel, .titled, .closable, .resizable], backing: .buffered, defer: false)
-        win.delegate = self
-        win.becomesKeyOnlyIfNeeded = true
-        win.isFloatingPanel = true
-        win.hidesOnDeactivate = false
-        win.isReleasedWhenClosed = false
-        win.title = "SyncClipboard"
-
-        let search = NSSearchField()
-        search.placeholderString = "搜索剪贴板历史"
-        search.delegate = self
-        let table = NSTableView()
-        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("item"))
-        column.resizingMask = .autoresizingMask
-        column.width = 420
-        table.addTableColumn(column)
-        table.headerView = nil
-        table.rowHeight = 48
-        table.delegate = self
-        table.dataSource = self
-        table.target = self
-        table.doubleAction = #selector(activate)
+        guard NSApp.currentEvent?.type == .rightMouseUp else { toggleHistory(); return }
         let menu = NSMenu()
-        for (i, label) in ["星标", "置顶", "删除"].enumerated() {
-            let item = menu.addItem(withTitle: label, action: #selector(edit(_:)), keyEquivalent: "")
-            item.tag = i
-            item.target = self
+        menu.autoenablesItems = false
+        func item(_ title: String, _ tag: Int, enabled: Bool = true) {
+            let entry = menu.addItem(withTitle: title, action: #selector(selectItem(_:)), keyEquivalent: "")
+            entry.target = self
+            entry.tag = tag
+            entry.isEnabled = enabled
         }
-        table.menu = menu
-        self.table = table
-        let scroll = NSScrollView()
-        scroll.documentView = table
-        scroll.hasVerticalScroller = true
-        let stack = NSStackView(views: [search, scroll])
-        stack.orientation = .vertical
-        stack.edgeInsets = NSEdgeInsets(top: 10, left: 12, bottom: 10, right: 12)
-        search.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -24).isActive = true
-        scroll.widthAnchor.constraint(equalTo: search.widthAnchor).isActive = true
-        win.contentView = stack
-        if let button = status.button, let screen = button.window?.screen, let origin = button.window?.frame.origin {
-            let frame = screen.visibleFrame
-            win.setFrameTopLeftPoint(NSPoint(x: max(frame.minX, min(frame.maxX - 460, origin.x - 230)), y: frame.maxY))
-        } else { win.center() }
-        panel = win
-        win.orderFrontRegardless()
-    }
-
-    private func hide(notify: Bool = true) {
-        if notify { session?.send("WindowHidden") }
-        panel?.orderOut(nil)
-        panel?.contentView = nil
-        panel = nil
-        table = nil
-        rows.removeAll()
-        images.removeAll()
-        _ = malloc_zone_pressure_relief(nil, 0)
-    }
-
-    func windowShouldClose(_ sender: NSWindow) -> Bool { hide(); return false }
-
-    func controlTextDidChange(_ notification: Notification) {
-        guard let field = notification.object as? NSSearchField else { return }
-        setQuery(field.stringValue)
-    }
-
-    private func setQuery(_ text: String) {
-        query += 1
-        let action: [String: Any] = ["query_id": query, "text": text]
-        session?.send(["SetQuery": action])
-    }
-
-    func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
-        guard let table, !textView.hasMarkedText() else { return false }
-        switch command {
-        case #selector(NSResponder.insertNewline(_:)): activate()
-        case #selector(NSResponder.cancelOperation(_:)): hide()
-        case #selector(NSResponder.moveUp(_:)), #selector(NSResponder.moveDown(_:)):
-            guard !rows.isEmpty else { return true }
-            let delta = command == #selector(NSResponder.moveUp(_:)) ? -1 : 1
-            let i = min(rows.count - 1, max(0, table.selectedRow + delta))
-            table.selectRowIndexes(IndexSet(integer: i), byExtendingSelection: false)
-            table.scrollRowToVisible(i)
-        default: return false
+        let active = runtime?.ready == true && runtime?.paused == false
+        item(runtime?.label ?? "正在连接后台服务…", 0, enabled: false)
+        menu.addItem(.separator())
+        item("打开历史", 1)
+        item("上传当前剪贴板", 2, enabled: active)
+        item("拉取并应用最新内容", 3, enabled: active && runtime?.online == true)
+        if runtime?.paused == true {
+            item("恢复同步", 7)
+        } else {
+            item("暂停 15 分钟", 4)
+            item("暂停 1 小时", 5)
+            item("暂停至手动恢复", 6)
         }
-        return true
-    }
-
-    @objc private func edit(_ sender: NSMenuItem) {
-        guard let index = table?.clickedRow, rows.indices.contains(index) else { return }
-        let command = ["ToggleStar", "TogglePin", "Delete"][sender.tag]
-        session?.send([command: rows[index].itemId])
-    }
-
-    @objc private func activate() {
-        guard let index = table?.selectedRow, rows.indices.contains(index) else { return }
-        let paste: [String: Any] = ["item_id": rows[index].itemId, "plain_text_only": NSEvent.modifierFlags.contains(.shift)]
-        session?.send(["CloseRequested": ["handoff_paste": paste]])
-    }
-
-    private func apply(_ patch: Patch) {
-        guard let table else { return }
-        if let snapshot = patch.ResetSnapshot {
-            rows = snapshot.rows
-            revision = snapshot.revision
-            images.removeAll()
-            table.reloadData()
-            if !rows.isEmpty { table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false) }
-        } else if let batch = patch.ApplyPatch {
-            guard batch.baseRevision == revision else { session?.send("RevisionMismatch"); return }
-            revision = batch.newRevision
-            for op in batch.ops { rows.append(contentsOf: op.Append.rows) }
-            table.reloadData()
-        } else if let thumb = patch.ThumbnailReady,
-                  let i = rows.firstIndex(where: { $0.itemId == thumb.itemId && $0.recordRev == thumb.contentRev }) {
-            if let image = NSImage(contentsOfFile: thumb.path) {
-                images[thumb.itemId] = image
-                table.reloadData(forRowIndexes: IndexSet(integer: i), columnIndexes: IndexSet(integer: 0))
-            } else {
-                let missing: [String: Any] = ["item_id": thumb.itemId, "content_rev": thumb.contentRev]
-                session?.send(["ThumbnailUnavailable": missing])
-            }
-        } else if let failure = patch.ThumbnailFailed {
-            panel?.title = failure.error
-        } else if let result = patch.CommandResult {
-            if let error = result.error { panel?.title = error }
-            else if result.handoff { hide(notify: false) }
-        } else if let status = patch.StatusUpdated {
-            panel?.title = status.online ? "SyncClipboard" : "SyncClipboard · 离线"
+        menu.addItem(.separator())
+        item("添加新设备", 8)
+        item("设置", 9)
+        if runtime?.encrypted == true {
+            item("加密空间 · 待审批 \(runtime?.approvals ?? 0)", 10)
+            item("锁定加密空间", 11, enabled: runtime?.state != "VaultLocked")
         }
+        menu.addItem(.separator())
+        item("退出", 12)
+        status.menu = menu
+        status.button?.performClick(nil)
+        status.menu = nil
     }
 
-    func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
-
-    func tableView(_ tableView: NSTableView, viewFor column: NSTableColumn?, row i: Int) -> NSView? {
-        let row = rows[i]
-        let cell = NSTableCellView()
-        let text = NSTextField(labelWithString: (row.pinned ? "↑ " : "") + (row.starred ? "★ " : "") +
-            (row.title.map { $0 + " · " } ?? "") + row.preview)
-        text.lineBreakMode = .byTruncatingTail
-        let hasImage = row.kind == "Image"
-        let x: CGFloat = hasImage ? 60 : 6
-        cell.frame = NSRect(x: 0, y: 0, width: column?.width ?? 420, height: 48)
-        text.frame = NSRect(x: x, y: 14, width: max(1, cell.bounds.width - x - 6), height: 20)
-        text.autoresizingMask = [.width]
-        cell.addSubview(text)
-        cell.textField = text
-        if hasImage {
-            let view = NSImageView(frame: NSRect(x: 4, y: 2, width: 48, height: 44))
-            view.image = images[row.itemId]
-            if view.image == nil { session?.send(["RequestThumbnails": [row.itemId]]) }
-            cell.addSubview(view)
-            cell.imageView = view
+    @objc private func selectItem(_ sender: NSMenuItem) {
+        let request: Any
+        switch sender.tag {
+        case 1: open(.history); return
+        case 2: request = "UploadCurrent"
+        case 3: request = "PullAndApply"
+        case 4, 5:
+            let delay: Int64 = sender.tag == 4 ? 900_000 : 3_600_000
+            request = ["Pause": Int64(Date().timeIntervalSince1970 * 1000) + delay]
+        case 6: request = ["Pause": Int64.max]
+        case 7: request = "Resume"
+        case 8: open(.invite); return
+        case 9: open(.settings); return
+        case 10: open(.vault); return
+        case 11: request = "LockVault"
+        case 12: NSApp.terminate(nil); return
+        default: return
         }
-        if i + 12 == rows.count || i + 1 == rows.count {
-            session?.send(["ViewportChanged": ["first_index": i, "visible_count": 1]])
+        Daemon.request(request) { [weak self] result in
+            if case .failure(let error) = result { self?.report(error) }
+            self?.refresh()
         }
-        return cell
     }
 }
 
