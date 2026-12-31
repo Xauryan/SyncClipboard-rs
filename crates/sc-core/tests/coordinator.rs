@@ -161,6 +161,7 @@ fn trigram_literal_search_and_bounded_short_cursor() -> Result<()> {
         let q = HistoryQuery {
             text: word.into(),
             filter: HistoryFilter {
+                link_only: false,
                 kind: Some(HistoryKind::Text),
                 tag: Some("本地标签".into()),
                 starred: Some(true),
@@ -229,5 +230,83 @@ fn snapshot_rollback_and_replay_never_replace_the_outbox() -> Result<()> {
     assert_eq!(c.next_append()?, pending);
     assert!(c.wanted()?.is_none());
     assert_eq!(c.history()?, ["pending", "fresh"]);
+    Ok(())
+}
+
+#[test]
+fn link_filter_survives_migration_and_invitations_never_enter_history() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("client");
+    let open = || SyncCoordinator::open(&path, SpaceId([1; 16]), Default::default(), 0);
+    let mut core = open()?;
+    assert_eq!(
+        core.capture(" syncclip://pair?v=2&tok=secret", false, None, 0)?,
+        Capture::Ignored
+    );
+    for (n, text) in [
+        "https://example.com/a?b=c",
+        "HTTP://[::1]:123",
+        "https://bad\nline",
+        "http://",
+        "ftp://example.com",
+        "https://a b",
+    ]
+    .iter()
+    .enumerate()
+    {
+        core.changes(&event(n as i64 + 1, text)?)?;
+    }
+    drop(core);
+    rusqlite::Connection::open(path.join("client.db"))?.execute_batch(
+        "ALTER TABLE client_items DROP COLUMN is_link;
+         ALTER TABLE client_items DROP COLUMN is_tree;
+         ALTER TABLE client_items DROP COLUMN size_bytes;",
+    )?;
+    for _ in 0..2 {
+        let core = open()?;
+        let page = core.query(&HistoryQuery {
+            filter: HistoryFilter {
+                link_only: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        })?;
+        assert_eq!(page.rows.len(), 2);
+        assert!(
+            page.rows
+                .iter()
+                .all(|r| r.is_link && !r.is_tree && r.size_bytes == r.preview.len() as u64)
+        );
+        assert_eq!(core.pending_count()?, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn retry_receipt_after_purge_snapshot_does_not_resurrect_outbox_copy() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut c = SyncCoordinator::open(
+        &tmp.path().join("client"),
+        SpaceId([1; 16]),
+        Default::default(),
+        0,
+    )?;
+    let Capture::Queued(op_id) = c.capture("forgotten", false, None, 1)? else {
+        anyhow::bail!("queue")
+    };
+    let id = c.query(&Default::default())?.rows[0].item_id;
+    c.begin_snapshot()?;
+    c.install_snapshot(SpaceEpoch(1), EventSeq::try_from(2_i64)?, HeadRev(2), None)?;
+    assert_eq!(c.pending_count()?, 1);
+    c.acknowledge(&Msg::AppendAck {
+        op_id,
+        event_seq: EventSeq::try_from(1_i64)?,
+        became_head: true,
+        head_item_id: Some(id),
+        head_rev: HeadRev(1),
+    })?;
+    assert_eq!(c.pending_count()?, 0);
+    assert!(c.history()?.is_empty());
+    assert!(c.head()?.is_none());
     Ok(())
 }

@@ -67,7 +67,8 @@ unimplemented = "deny"
 
 [profile.release]
 opt-level = "s"
-lto = "thin"
+# Keep the resident daemons and native panels within the v1.1 size budget.
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
 

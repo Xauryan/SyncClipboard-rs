@@ -32,6 +32,22 @@ pub(super) fn initialize(db: &mut Connection, cas: &Cas) -> Result<()> {
     }
     tx.execute_batch(include_str!("schema.sql"))?;
     tx.execute_batch(include_str!("history.sql"))?;
+    if !tx.column_exists(None, "client_items", "is_link")? {
+        tx.execute_batch(
+            "ALTER TABLE client_items ADD COLUMN is_link INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE client_items ADD COLUMN is_tree INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE client_items ADD COLUMN size_bytes INTEGER NOT NULL DEFAULT 0;",
+        )?;
+        let mut rows = tx.prepare("SELECT rowid,item_cbor FROM client_items ORDER BY rowid")?;
+        let mut update =
+            tx.prepare("UPDATE client_items SET is_link=?,is_tree=?,size_bytes=? WHERE rowid=?")?;
+        for row in rows.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))? {
+            let (rowid, bytes) = row?;
+            let item = decode_item(&bytes)?;
+            let (link, tree, size) = derived(&item, &text(&item, cas));
+            update.execute(params![link, tree, size as i64, rowid])?;
+        }
+    }
     if legacy {
         tx.execute_batch(
             "INSERT INTO pending_ops(rowid,space_id,op_id,item_id,captured_ms,is_live,item_cbor)
@@ -67,6 +83,48 @@ pub(super) fn initialize(db: &mut Connection, cas: &Cas) -> Result<()> {
     }
     tx.commit()?;
     Ok(())
+}
+
+fn is_link(text: &str) -> bool {
+    let Some((scheme, rest)) = text.split_once("://") else {
+        return false;
+    };
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        || text.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    if let Some(ip) = host.strip_prefix('[') {
+        return ip.split_once(']').is_some_and(|(addr, port)| {
+            addr.parse::<std::net::Ipv6Addr>().is_ok()
+                && (port.is_empty()
+                    || port
+                        .strip_prefix(':')
+                        .is_some_and(|s| s.parse::<u16>().is_ok()))
+        });
+    }
+    let name = match host.split_once(':') {
+        Some((name, port)) if port.parse::<u16>().is_ok() => name,
+        Some(_) => return false,
+        None => host,
+    };
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || ".-_".contains(c))
+}
+
+pub(crate) fn derived(item: &ClipItem, text: &str) -> (bool, bool, u64) {
+    let tree = item.representations.iter().any(|r| r.mime == Mime::Tree);
+    let size = item.representations.iter().fold(0_u64, |sum, r| {
+        sum.saturating_add(match &r.payload {
+            Payload::Inline(bytes) => bytes.len() as u64,
+            Payload::BlobRef { size, .. } => *size,
+        })
+    });
+    (is_link(text), tree, size.min(i64::MAX as u64))
 }
 
 pub(crate) fn kind(item: &ClipItem) -> HistoryKind {
@@ -164,14 +222,16 @@ pub(super) fn put(
     };
     ensure!(item.item_id() == change.item_id, "item digest mismatch");
     let text = text(item, cas);
-    let row=db.prepare_cached(&sql("INSERT INTO client_items(space_id,item_id,record_rev,item_cbor,title,starred,pinned,deleted,accessed_at_ms,kind,preview,file_name)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(space_id,item_id) DO UPDATE SET
+    let (link, tree, size) = derived(item, &text);
+    let row=db.prepare_cached(&sql("INSERT INTO client_items(space_id,item_id,record_rev,item_cbor,title,starred,pinned,deleted,accessed_at_ms,kind,preview,file_name,is_link,is_tree,size_bytes)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(space_id,item_id) DO UPDATE SET
         record_rev=excluded.record_rev,item_cbor=excluded.item_cbor,title=excluded.title,
         starred=excluded.starred,pinned=excluded.pinned,deleted=excluded.deleted,
-        accessed_at_ms=excluded.accessed_at_ms,kind=excluded.kind,preview=excluded.preview,file_name=excluded.file_name
+        accessed_at_ms=excluded.accessed_at_ms,kind=excluded.kind,preview=excluded.preview,file_name=excluded.file_name,
+        is_link=excluded.is_link,is_tree=excluded.is_tree,size_bytes=excluded.size_bytes
         WHERE excluded.record_rev>client_items.record_rev RETURNING rowid"))?
         .query_row(params![space.0,id,change.event_seq.get(),encode_item(item)?,item.title,meta.starred,meta.pinned,meta.deleted,
-            meta.accessed_at_ms,kind(item) as i64,preview(item,&text),meta.file_name],|r|r.get::<_,i64>(0)).optional()?;
+            meta.accessed_at_ms,kind(item) as i64,preview(item,&text),meta.file_name,link,tree,size as i64],|r|r.get::<_,i64>(0)).optional()?;
     let Some(row) = row else { return Ok(false) };
     db.prepare_cached(&sql(
         "DELETE FROM client_tags WHERE space_id=? AND item_id=?",
@@ -215,7 +275,7 @@ impl SyncCoordinator {
             Value::Blob(self.space.0.to_vec()),
             Value::Integer(filter.deleted.into()),
         ];
-        let mut sql=String::from("SELECT i.item_id,i.record_rev,i.kind,i.preview,i.title,i.starred,i.pinned,i.deleted,i.accessed_at_ms,i.rowid
+        let mut sql=String::from("SELECT i.item_id,i.record_rev,i.kind,i.preview,i.title,i.starred,i.pinned,i.deleted,i.accessed_at_ms,i.rowid,i.is_link,i.is_tree,i.size_bytes
             FROM client_items i WHERE i.space_id=? AND i.deleted=?");
         if let Some(c) = q.after {
             sql.push_str(" AND (i.pinned,i.accessed_at_ms,i.item_id)<(?,?,?)");
@@ -226,6 +286,7 @@ impl SyncCoordinator {
             ]);
         }
         for (column, value) in [
+            ("is_link", filter.link_only.then_some(1)),
             ("kind", filter.kind.map(|k| k as i64)),
             ("starred", filter.starred.map(i64::from)),
             ("pinned", filter.pinned.map(i64::from)),
@@ -293,6 +354,9 @@ impl SyncCoordinator {
                 item_id,
                 record_rev: row.get(1)?,
                 kind,
+                is_link: row.get(10)?,
+                is_tree: row.get(11)?,
+                size_bytes: u64::try_from(row.get::<_, i64>(12)?)?,
                 preview: row.get(3)?,
                 title: row.get(4)?,
                 tags: tags
@@ -336,8 +400,8 @@ impl SyncCoordinator {
         let text = text(&item, &self.cas);
         let tx = self.db.unchecked_transaction()?;
         let row = tx.query_row(
-            "UPDATE client_items SET preview=? WHERE space_id=? AND item_id=? RETURNING rowid",
-            params![preview(&item, &text), self.space.0, owner.0],
+            "UPDATE client_items SET preview=?,is_link=? WHERE space_id=? AND item_id=? RETURNING rowid",
+            params![preview(&item, &text),is_link(&text), self.space.0, owner.0],
             |r| r.get::<_, i64>(0),
         )?;
         tx.execute(

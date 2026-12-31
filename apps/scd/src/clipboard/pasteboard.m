@@ -21,6 +21,12 @@ static void sample(void) {
             return;
         }
         schedule(0.12);
+        // Query the daemon before reading data. Forget changes from the
+        // paused interval instead of replaying them on the next sample.
+        if (!sink(8, NULL, 0)) {
+            observed = change;
+            return;
+        }
         NSArray *available = board.types;
         if (!available) return;
         if ([available containsObject:@"org.nspasteboard.ConcealedType"] ||
@@ -109,7 +115,11 @@ void sc_mac_write(int kind, const void *bytes, size_t len, const void *html, siz
             NSArray *types = @[NSPasteboardTypePNG, @"public.jpeg", @"com.compuserve.gif",
                                @"org.webmproject.webp", NSPasteboardTypeTIFF, NSPasteboardTypeString];
             NSInteger change = [board clearContents];
-            if (![board setData:data forType:types[kind]]) {
+            if (kind == 6 && ![board setData:[NSData data] forType:@"org.nspasteboard.ConcealedType"]) {
+                NSLog(@"SyncClipboard could not mark sensitive text");
+                return;
+            }
+            if (![board setData:data forType:types[kind == 6 ? 5 : kind]]) {
                 NSLog(@"SyncClipboard pasteboard write failed");
                 return;
             }

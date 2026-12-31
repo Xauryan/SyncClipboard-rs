@@ -71,5 +71,48 @@ async fn native_roundtrip() -> Result<()> {
     };
     assert_eq!(image.mime, Mime::Png);
     assert_eq!(image.bytes.as_ref(), png);
+    // Keep the second native owner as an independent observer. Reapplying
+    // an unchanged Head must publish a second real selection.
+    let dir = tempfile::tempdir()?;
+    let server = sc_server::run_server(dir.path().join("server"), "127.0.0.1:0".parse()?).await?;
+    let code = server.pairing_uri(&server.address.to_string()).await?;
+    let credentials = sc_client::pair(&code, "native").await?;
+    let mut client =
+        sc_client::Client::start(&dir.path().join("client"), credentials, Default::default())?;
+    let _ = timeout(Duration::from_secs(5), client.status.wait_for(|s| s.online)).await??;
+    let capability = a.capability.borrow().clone();
+    let capture = tokio::spawn(a.attach(client.clone()));
+    let text = "manual pull";
+    for cmd in [
+        sc_client::Command::Push(text.into()),
+        sc_client::Command::PullAndApply,
+    ] {
+        client.request(cmd).await?;
+        let read = timeout(Duration::from_secs(5), b.reads.recv())
+            .await?
+            .context("clipboard closed")?;
+        ensure!(
+            matches!(read,Read::Text(t) if t==text),
+            "missing native apply"
+        );
+        let _ = timeout(
+            Duration::from_secs(5),
+            client
+                .status
+                .wait_for(|s| s.cursor.get() == 1 && s.pending == 0),
+        )
+        .await??;
+    }
+    let worker = scd::worker::Worker::lazy();
+    scd::clipboard::upload_current(&capability, &worker, &client).await?;
+    let _ = timeout(
+        Duration::from_secs(5),
+        client
+            .status
+            .wait_for(|s| s.cursor.get() == 2 && s.pending == 0),
+    )
+    .await??;
+    capture.abort();
+    worker.shutdown().await?;
     Ok(())
 }

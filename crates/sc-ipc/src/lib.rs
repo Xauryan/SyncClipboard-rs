@@ -1,6 +1,11 @@
 //! Same-version control messages. No network protocol or blob payloads.
+mod settings;
+pub use sc_model::{
+    Capabilities, DeviceInfo, Invitation, InvitationStatus, IssueInvitation, SpacePolicy,
+};
 use sc_model::{HistoryPage, HistoryQuery, ItemId, RecordPatch};
 use serde::{Deserialize, Serialize};
+pub use settings::*;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
@@ -46,6 +51,31 @@ pub enum IpcRequest {
     PushDir(PathBuf),
     PullDir(PathBuf),
     PanelPage,
+    Runtime,
+    GetConfig,
+    SetConfig(Config),
+    ConfigureBuiltin {
+        enabled: bool,
+        listen_mode: ListenMode,
+        endpoint: Option<String>,
+    },
+    SetAutoStart(bool),
+    SetZoom(u16),
+    Capabilities,
+    IssueInvitation(IssueInvitation),
+    InvitationStatus(String),
+    RevokeInvitation(String),
+    CopyInvitation(String),
+    Devices,
+    RevokeDevice(String),
+    GetPolicy,
+    SetPolicy(SpacePolicy),
+    Pause(i64),
+    Resume,
+    PullAndApply,
+    UploadCurrent,
+    PurgeItems(Vec<ItemId>),
+    LockVault,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +94,13 @@ pub enum IpcResponse {
         path: PathBuf,
         cached: bool,
     },
+    Runtime(RuntimeStatus),
+    Config(Config),
+    Capabilities(Capabilities),
+    Invitation(Invitation),
+    InvitationStatus(InvitationStatus),
+    Devices(Vec<DeviceInfo>),
+    Policy(SpacePolicy),
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize, Clone)]

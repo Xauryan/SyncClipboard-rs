@@ -20,6 +20,7 @@ extern "C" fn receive(kind: i32, data: *const u8, len: usize) -> bool {
         return false;
     };
     let read = match kind {
+        8 => return reads.enabled(),
         7 => Read::Wake,
         _ if !data.is_null() && len <= IMAGE_LIMIT => {
             // SAFETY: The synchronous callback borrows a live NSData. Copy before returning.
@@ -43,7 +44,7 @@ extern "C" fn receive(kind: i32, data: *const u8, len: usize) -> bool {
         }
         _ => return true,
     };
-    reads.try_send(read).is_ok()
+    reads.sender.try_send(read).is_ok()
 }
 
 pub(super) async fn run(
@@ -62,7 +63,14 @@ pub(super) async fn run(
     state.send_replace("macos".into());
     while let Some(write) = writes.recv().await {
         let (kind, bytes) = match &write.image {
-            None => (5, write.text.as_bytes()),
+            None => (
+                if sc_core::is_invitation(&write.text) {
+                    6
+                } else {
+                    5
+                },
+                write.text.as_bytes(),
+            ),
             Some(image) => (
                 match image.mime {
                     Mime::Png => 0,

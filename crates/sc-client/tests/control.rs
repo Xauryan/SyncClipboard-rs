@@ -738,3 +738,38 @@ async fn retention_is_opt_in_on_upgrade_and_protects_head_and_favorites() -> Res
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn retention_age_is_bounded_even_when_below_the_item_limit() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("server");
+    let server = run_server(&dir, "127.0.0.1:0".parse()?).await?;
+    let db = rusqlite::Connection::open(dir.join("server.db"))?;
+    db.execute_batch(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<101)
+        INSERT INTO server_items(space_id,item_id,record_rev,updated_at_ms,accessed_at_ms,item_cbor)
+        SELECT space_id,CAST(printf('%032d',i) AS BLOB),i,0,0,x'' FROM n,spaces;
+        UPDATE spaces SET event_seq=101;",
+    )?;
+    let count = || {
+        db.query_row("SELECT count(*) FROM server_items", [], |r| {
+            r.get::<_, i64>(0)
+        })
+    };
+    let cutoff = 90_i64 * 86_400_000;
+    server.maintain_at(cutoff - 1).await?;
+    assert_eq!(count()?, 101);
+    server.maintain_at(cutoff).await?;
+    assert_eq!(count()?, 1);
+    server.maintain_at(cutoff).await?;
+    assert_eq!(count()?, 0);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM server_events WHERE device_id IS NULL",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        101
+    );
+    Ok(())
+}

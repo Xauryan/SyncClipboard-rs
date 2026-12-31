@@ -92,8 +92,17 @@ pub(super) async fn run(
     loop {
         while let Some(event) = selection.conn.poll_for_event()? {
             if matches!(event, Event::KeyPress(_)) {
-                reads.send(Read::Show).await?;
+                reads.sender.send(Read::Show).await?;
                 continue;
+            }
+            if !reads.enabled() {
+                selection.incoming = None;
+                if matches!(
+                    event,
+                    Event::XfixesSelectionNotify(_) | Event::SelectionNotify(_)
+                ) {
+                    continue;
+                }
             }
             if let Some((atom, bytes)) = selection.process(event)?
                 && let Some(mime) = selection
@@ -102,7 +111,7 @@ pub(super) async fn run(
                     .find_map(|(target, mime)| (target == atom).then_some(mime))
                 && let Some(read) = Read::external(mime, bytes)
             {
-                reads.send(read).await?;
+                reads.sender.send(read).await?;
             }
         }
         selection.conn.flush()?;
@@ -115,6 +124,52 @@ pub(super) async fn run(
                 selection.conn.set_selection_owner(window, atoms.CLIPBOARD, CURRENT_TIME)?.check()?;
             }
         }
+    }
+}
+
+pub(super) async fn current() -> Result<Read> {
+    let (conn, screen) = x11rb::connect(None)?;
+    let root = conn.setup().roots[screen].root;
+    let window = conn.generate_id()?;
+    let atoms = Atoms::new(&conn)?.reply()?;
+    conn.create_window(
+        0,
+        window,
+        root,
+        0,
+        0,
+        1,
+        1,
+        0,
+        WindowClass::INPUT_ONLY,
+        0,
+        &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+    )?
+    .check()?;
+    let fd = monitor(conn.stream().as_fd())?;
+    let mut selection = Selection {
+        conn,
+        window,
+        atoms,
+        data: None,
+        incoming: None,
+        outgoing: HashMap::new(),
+    };
+    selection.convert(atoms.TARGETS)?;
+    loop {
+        while let Some(event) = selection.conn.poll_for_event()? {
+            if let Some((target, bytes)) = selection.process(event)?
+                && let Some((_, mime)) = selection
+                    .formats()
+                    .into_iter()
+                    .find(|(atom, _)| *atom == target)
+            {
+                return Read::external(mime, bytes)
+                    .ok_or_else(|| anyhow::anyhow!("unsupported clipboard"));
+            }
+        }
+        selection.conn.flush()?;
+        fd.readable().await?.clear_ready();
     }
 }
 
@@ -133,6 +188,9 @@ impl Selection {
 
     fn offered(&self, atom: Atom) -> Option<Arc<[u8]>> {
         let data = self.data.as_ref()?;
+        if atom == self.atoms.SENSITIVE && data.sensitive {
+            return Some(Arc::from(b"secret".as_slice()));
+        }
         if atom == self.atoms.HTML {
             return data.html.clone();
         }
@@ -285,7 +343,7 @@ impl Selection {
                 .formats()
                 .map(|(atom, _)| atom)
                 .into_iter()
-                .chain([a.HTML])
+                .chain([a.HTML, a.SENSITIVE])
             {
                 if self.offered(target).is_some() {
                     targets.push(target);

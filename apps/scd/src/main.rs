@@ -1,17 +1,18 @@
+mod autostart;
 mod history_cli;
+mod session;
 mod supervisor;
 mod thumbnails;
 mod vault;
 use anyhow::{Context, Result, ensure};
-use sc_client::{Client, Command, Credentials};
-use sc_core::ContentPolicy;
+use sc_client::{Client, Command};
 use sc_ipc::{IpcEvent, endpoint, home};
 use sc_ipc::{IpcFrame, IpcRequest as Request, IpcResponse as Response, asynchronous as ipc};
 use scd::clipboard::ClipboardPort;
 use std::{env, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::{Notify, OnceCell, watch},
+    sync::{Mutex, Notify, watch},
     time::timeout,
 };
 
@@ -60,12 +61,19 @@ async fn run() -> Result<()> {
                     _ => anyhow::bail!("usage: scd daemon [--mock] [--builtin-server]"),
                 }
             }
-            ensure!(!root.join("vault").try_exists()?, "use scd vault unlock");
             return daemon(root, mock, builtin, None).await;
         }
         Some("pair") => Request::Pair(args.next().context("expected pairing URI")?),
         Some("push") => Request::Push(args.next().context("expected text")?),
         Some("pull") => Request::Pull,
+        Some("pull-and-apply") => Request::PullAndApply,
+        Some("pause") => Request::Pause(
+            args.next()
+                .map(|s| s.parse())
+                .transpose()?
+                .unwrap_or(i64::MAX),
+        ),
+        Some("resume") => Request::Resume,
         Some("push-dir") => Request::PushDir(std::path::absolute(
             args.next().context("expected source directory")?,
         )?),
@@ -87,7 +95,7 @@ async fn run() -> Result<()> {
         Some("wake") => Request::Wake,
         Some("stop") => Request::Stop,
         _ => anyhow::bail!(
-            "scd daemon [--mock] [--builtin-server] | vault ... | pair <uri> | push <text> | pull | push-file <path> | pull-file <dest_dir> | push-dir <dir> | pull-dir <dest_dir> | history [--json] | search | star | pin | title | tags | delete | restore | activate | thumbnail | status | wake | stop"
+            "scd daemon [--mock] [--builtin-server] | vault ... | pair <uri> | push <text> | pull | pull-and-apply | pause [UNTIL_MS] | resume | push-file <path> | pull-file <dest_dir> | push-dir <dir> | pull-dir <dest_dir> | history [--json] | search | star | pin | title | tags | delete | restore | activate | thumbnail | status | wake | stop"
         ),
     };
     ensure!(args.next().is_none(), "unexpected argument");
@@ -119,9 +127,11 @@ async fn run() -> Result<()> {
 
 struct Daemon {
     root: PathBuf,
-    mock: bool,
-    builtin: bool,
-    session: OnceCell<(Client, watch::Receiver<String>)>,
+    session: Mutex<session::Session>,
+    changes: watch::Sender<()>,
+    revisions: watch::Sender<IpcEvent>,
+    capability: watch::Receiver<String>,
+    writes: tokio::sync::mpsc::Sender<sc_core::Write>,
     stop: Notify,
     thumbnails: thumbnails::Thumbnails,
     clipboard_worker: Arc<scd::worker::Worker>,
@@ -129,38 +139,91 @@ struct Daemon {
 }
 
 impl Daemon {
-    fn start(&self, mut credentials: Credentials) -> Result<(Client, watch::Receiver<String>)> {
-        if let Ok(endpoint) = env::var("SC_ENDPOINT") {
-            credentials.set_endpoint(&endpoint)?;
+    fn new(root: PathBuf, session: session::Session, port: &ClipboardPort) -> Self {
+        Self {
+            thumbnails: thumbnails::Thumbnails::new(&root),
+            clipboard_worker: Arc::new(scd::worker::Worker::lazy()),
+            last_open: Default::default(),
+            root,
+            session: Mutex::new(session),
+            changes: watch::channel(()).0,
+            revisions: watch::channel(IpcEvent::Revision {
+                revision: -1,
+                head_rev: 0,
+                online: false,
+                pending: 0,
+            })
+            .0,
+            capability: port.capability.clone(),
+            writes: port.writes.clone(),
+            stop: Notify::new(),
         }
-        let client = Client::start_with_peer(
-            &self.root,
-            credentials,
-            ContentPolicy::default(),
-            self.builtin && cfg!(unix),
-        )?;
-        self.attach(client)
     }
-    fn attach(&self, client: Client) -> Result<(Client, watch::Receiver<String>)> {
-        #[cfg(target_os = "linux")]
-        if !self.mock {
-            let tray = client.clone();
-            tokio::spawn(async move {
-                if let Err(e) = scd::desktop::integrate(tray).await {
-                    eprintln!("desktop bus: {e}");
+    async fn observe(&self) -> Result<()> {
+        let mut changes = self.changes.subscribe();
+        loop {
+            let (mut status, deadline, mut tray) = {
+                let session = self.session.lock().await;
+                changes.borrow_and_update();
+                let client = session.client();
+                let tray = scd::desktop::TrayState {
+                    paired: client.is_some(),
+                    paused: session.paused(),
+                    vault: client.is_some_and(Client::encrypted),
+                    ..Default::default()
+                };
+                (
+                    client.map(|c| c.status.clone()),
+                    session.config.pause_until_ms,
+                    tray,
+                )
+            };
+            loop {
+                let event = if let Some(status) = &mut status {
+                    let s = status.borrow_and_update();
+                    tray.online = s.online && !tray.paused;
+                    tray.pending = s.pending;
+                    IpcEvent::Revision {
+                        revision: s.history_revision,
+                        head_rev: s.head_rev.0,
+                        online: tray.online,
+                        pending: s.pending,
+                    }
+                } else {
+                    IpcEvent::Revision {
+                        revision: -1,
+                        head_rev: 0,
+                        online: false,
+                        pending: 0,
+                    }
+                };
+                scd::desktop::update(tray);
+                self.revisions.send_if_modified(|old| {
+                    if *old != event {
+                        *old = event;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                tokio::select! {
+                    changed=changes.changed()=>{changed?;break;}
+                    result=async{match &mut status{
+                        Some(s)=>s.changed().await,
+                        None=>std::future::pending().await,
+                    }}=>result?,
+                    _=resume_timer(deadline)=>{
+                        let mut session=self.session.lock().await;
+                        if session.config.pause_until_ms==deadline{
+                            let mut config=session.config.clone();
+                            config.pause_until_ms=None;
+                            session.configure(&self.root,config).await?;
+                        }
+                        break;
+                    }
                 }
-            });
-        }
-        let port = ClipboardPort::open(self.mock);
-        let capability = port.capability.clone();
-        let sync = client.clone();
-        let worker = self.clipboard_worker.clone();
-        tokio::spawn(async move {
-            if let Err(e) = port.attach_with_worker(sync, &worker).await {
-                eprintln!("clipboard: {e}");
             }
-        });
-        Ok((client, capability))
+        }
     }
 
     async fn handle(&self, request: Request) -> Result<Response> {
@@ -177,28 +240,102 @@ impl Daemon {
             }
             Request::Stop | Request::Ping => return Ok(Response::Ok),
             Request::Pair(uri) => {
-                ensure!(!self.root.join("vault").try_exists()?, "encrypted profile");
-                let mut paired = false;
-                self.session
-                    .get_or_try_init(|| async {
-                        let creds = sc_client::pair(&uri, "scd").await?;
-                        creds.save(&self.root)?;
-                        paired = true;
-                        self.start(creds)
+                self.session.lock().await.pair(&self.root, &uri).await?;
+                self.changes.send_replace(());
+                return Ok(Response::Ok);
+            }
+            Request::Runtime => {
+                let session = self.session.lock().await;
+                return Ok(Response::Runtime(
+                    session.status(self.capability.borrow().clone()),
+                ));
+            }
+            Request::GetConfig => {
+                return Ok(Response::Config(self.session.lock().await.config.clone()));
+            }
+            Request::SetConfig(_)
+            | Request::ConfigureBuiltin { .. }
+            | Request::SetAutoStart(_)
+            | Request::SetZoom(_)
+            | Request::Pause(_)
+            | Request::Resume => {
+                let mut session = self.session.lock().await;
+                let mut config = session.config.clone();
+                match request {
+                    Request::SetConfig(settings) => config = settings,
+                    Request::ConfigureBuiltin {
+                        enabled,
+                        listen_mode,
+                        endpoint,
+                    } => {
+                        config.builtin_server = enabled;
+                        config.listen_mode = listen_mode;
+                        config.endpoint = endpoint;
+                    }
+                    Request::SetAutoStart(enabled) => config.auto_start = enabled,
+                    Request::SetZoom(zoom) => config.ui_zoom_percent = zoom,
+                    Request::Pause(until) => config.pause_until_ms = Some(until),
+                    Request::Resume => config.pause_until_ms = None,
+                    _ => unreachable!(),
+                }
+                session.configure(&self.root, config).await?;
+                self.changes.send_replace(());
+                return Ok(Response::Ok);
+            }
+            Request::IssueInvitation(req) => {
+                let code = self.session.lock().await.invite(req).await?;
+                return Ok(Response::Invitation(code));
+            }
+            Request::CopyInvitation(uri) => {
+                sc_protocol::PairingUri::parse(&uri)?;
+                let capability = self.capability.borrow().clone();
+                ensure!(
+                    matches!(
+                        capability.as_str(),
+                        "mock"
+                            | "x11"
+                            | "ext-data-control"
+                            | "wlr-data-control"
+                            | "win32"
+                            | "macos"
+                    ),
+                    "sensitive clipboard format unavailable"
+                );
+                self.writes
+                    .send(sc_core::Write {
+                        receipt: 0,
+                        activated: false,
+                        text: uri,
+                        image: None,
+                        html: None,
                     })
-                    .await?;
-                ensure!(paired, "already paired");
+                    .await
+                    .context("clipboard unavailable")?;
                 return Ok(Response::Ok);
             }
             Request::Status => {
-                let Some((client, capability)) = self.session.get() else {
-                    return Ok(Response::Text("unpaired".into()));
+                let session = self.session.lock().await;
+                let Some(client) = session.client() else {
+                    return Ok(Response::Text(
+                        if self.root.join("vault").try_exists()? {
+                            "vault locked"
+                        } else {
+                            "unpaired"
+                        }
+                        .into(),
+                    ));
                 };
                 let status = client.status.borrow();
                 return Ok(Response::Text(format!(
                     "{} clipboard={} event_seq={} head_rev={} pending={} notice={:?} {}",
-                    if status.online { "online" } else { "offline" },
-                    capability.borrow().as_str(),
+                    if session.paused() {
+                        "paused"
+                    } else if status.online {
+                        "online"
+                    } else {
+                        "offline"
+                    },
+                    self.capability.borrow().as_str(),
                     status.cursor.get(),
                     status.head_rev.0,
                     status.pending,
@@ -208,8 +345,54 @@ impl Daemon {
             }
             _ => {}
         }
-        let (client, _) = self.session.get().context("pair this device first")?;
+        let (client, paused) = {
+            let session = self.session.lock().await;
+            (
+                session
+                    .client()
+                    .cloned()
+                    .context("pair this device first")?,
+                session.paused(),
+            )
+        };
+        let api = &client.transport;
         let cmd = match request {
+            Request::Capabilities => return Ok(Response::Capabilities(api.capabilities().await?)),
+            Request::InvitationStatus(id) => {
+                return Ok(Response::InvitationStatus(api.invitation(&id).await?));
+            }
+            Request::RevokeInvitation(id) => {
+                api.revoke_invitation(&id).await?;
+                return Ok(Response::Ok);
+            }
+            Request::Devices => return Ok(Response::Devices(api.devices().await?)),
+            Request::RevokeDevice(id) => {
+                client.remove_device(&id).await?;
+                return Ok(Response::Ok);
+            }
+            Request::GetPolicy => return Ok(Response::Policy(api.policy().await?)),
+            Request::SetPolicy(p) => return Ok(Response::Policy(api.set_policy(p).await?)),
+            Request::PurgeItems(ids) => Command::PurgeItems(ids),
+            Request::PullAndApply => {
+                ensure!(
+                    !paused && !self.writes.is_closed(),
+                    "clipboard paused or unavailable"
+                );
+                Command::PullAndApply
+            }
+            Request::UploadCurrent => {
+                ensure!(!paused, "sync paused");
+                let capability = self.capability.borrow().clone();
+                scd::clipboard::upload_current(&capability, &self.clipboard_worker, &client)
+                    .await?;
+                return Ok(Response::Ok);
+            }
+            Request::LockVault => {
+                ensure!(client.encrypted(), "no unlocked vault");
+                // Release all decrypted state, including pending native clipboard
+                // work, by ending the unlocked daemon's lifetime.
+                return Ok(Response::Ok);
+            }
             Request::Push(text) => Command::Push(text),
             Request::Pull => Command::Pull,
             Request::PushDir(path) => Command::PushDir(path),
@@ -219,7 +402,7 @@ impl Daemon {
             Request::History => Command::History,
             Request::Query(query) => return Ok(Response::Page(client.query(query).await?)),
             Request::PanelPage => {
-                return Ok(Response::Page(match scd::desktop::take_page(client) {
+                return Ok(Response::Page(match scd::desktop::take_page(&client) {
                     Some(page) => page,
                     None => client.query(Default::default()).await?,
                 }));
@@ -247,7 +430,7 @@ impl Daemon {
                 expected_head_rev,
                 plain_text_only,
             },
-            Request::Thumbnail(id) => return self.thumbnails.load(client, id).await,
+            Request::Thumbnail(id) => return self.thumbnails.load(&client, id).await,
             Request::Wake => Command::Wake,
             Request::GetHead => return Ok(Response::Head(client.status.borrow().head)),
             _ => anyhow::bail!("unsupported command"),
@@ -266,23 +449,13 @@ impl Daemon {
         else {
             anyhow::bail!("expected request")
         };
-        if matches!(request, Request::Subscribe)
-            && let Some((client, _)) = self.session.get()
-        {
-            let mut status = client.status.clone();
+        if matches!(request, Request::Subscribe) {
+            let mut status = self.revisions.subscribe();
             let (mut read, mut write) = tokio::io::split(stream);
             let disconnected = ipc::read_frame(&mut read);
             tokio::pin!(disconnected);
             loop {
-                let event = {
-                    let s = status.borrow_and_update();
-                    IpcEvent::Revision {
-                        revision: s.history_revision,
-                        head_rev: s.head_rev.0,
-                        online: s.online,
-                        pending: s.pending,
-                    }
-                };
+                let event = status.borrow_and_update().clone();
                 ipc::write_frame(&mut write, &IpcFrame::Event(event)).await?;
                 tokio::select! {
                     _=&mut disconnected=>return Ok(()),
@@ -290,16 +463,29 @@ impl Daemon {
                 }
             }
         }
-        let stopping = matches!(request, Request::Stop);
+        let stopping = matches!(request, Request::Stop | Request::LockVault);
         let response = self
             .handle(request)
             .await
             .unwrap_or_else(|e| Response::Error(format!("{e:#}")));
+        let stopping = stopping && matches!(response, Response::Ok);
         ipc::write_frame(&mut stream, &IpcFrame::Response(response)).await?;
         if stopping {
             self.stop.notify_one();
         }
         Ok(())
+    }
+}
+
+async fn resume_timer(deadline: Option<i64>) {
+    match deadline {
+        None | Some(i64::MAX) => std::future::pending().await,
+        Some(end) => {
+            tokio::time::sleep(Duration::from_millis(
+                end.saturating_sub(session::now_ms()).max(0) as u64,
+            ))
+            .await
+        }
     }
 }
 
@@ -312,54 +498,81 @@ async fn daemon(
     sc_storage::private_dir(&root)?;
     let endpoint = endpoint(&root);
     let listener = ipc::Listener::bind(&endpoint)?;
-    let daemon = Arc::new(Daemon {
-        thumbnails: thumbnails::Thumbnails::new(&root),
-        clipboard_worker: Arc::new(scd::worker::Worker::lazy()),
-        last_open: Default::default(),
-        root,
-        mock,
-        builtin,
-        session: OnceCell::new(),
-        stop: Notify::new(),
-    });
-    if let Some(session) = vault {
-        let client = Client::start_encrypted(&daemon.root, session, ContentPolicy::default())?;
-        let session = daemon.attach(client)?;
-        daemon
-            .session
-            .set(session)
-            .map_err(|_| anyhow::anyhow!("already started"))?;
-    } else if daemon.root.join("device").try_exists()? {
-        let session = daemon.start(Credentials::load(&daemon.root)?)?;
-        daemon
-            .session
-            .set(session)
-            .map_err(|_| anyhow::anyhow!("already started"))?;
-    }
-    let supervisor = builtin
-        .then(|| supervisor::Supervisor::launch(&daemon.root))
-        .transpose()?;
-    let result = loop {
-        tokio::select! {
-            stream = listener.accept() => {
-                let stream = match stream { Ok(stream) => stream, Err(error) => break Err(error.into()) };
-                let state = daemon.clone();
-                tokio::spawn(async move {
-                    let _ = state.serve(stream).await;
-                });
+    let (capture, active) = watch::channel(None);
+    let session = session::Session::open(&root, builtin, vault, capture).await?;
+    let port = ClipboardPort::open_for_session(mock, Some(active.clone()));
+    let daemon = Arc::new(Daemon::new(root, session, &port));
+    #[cfg(target_os = "linux")]
+    if !mock {
+        tokio::spawn(async move {
+            if let Err(e) = scd::desktop::integrate().await {
+                eprintln!("desktop bus: {e}");
             }
-            _ = daemon.stop.notified() => break Ok(()),
-            _ = tokio::signal::ctrl_c() => break Ok(()),
+        });
+    }
+    let worker = daemon.clipboard_worker.clone();
+    let clipboard_task = tokio::spawn(async move {
+        if let Err(e) = port.drive(active, &worker).await {
+            eprintln!("clipboard: {e:#}");
+        }
+    });
+    let result = {
+        let observe = daemon.observe();
+        tokio::pin!(observe);
+        loop {
+            tokio::select! {
+                stream = listener.accept() => {
+                    let stream = match stream { Ok(stream) => stream, Err(error) => break Err(error.into()) };
+                    let state = daemon.clone();
+                    tokio::spawn(async move {
+                        if let Err(e)=state.serve(stream).await{eprintln!("IPC: {e}");}
+                    });
+                }
+                error=&mut observe=>break error,
+                _ = daemon.stop.notified() => break Ok(()),
+                _ = tokio::signal::ctrl_c() => break Ok(()),
+            }
         }
     };
+    clipboard_task.abort();
+    daemon.session.lock().await.shutdown().await;
     let (clipboard, thumbnails) = tokio::join!(
         daemon.clipboard_worker.shutdown(),
         daemon.thumbnails.shutdown(),
     );
-    if let Some(supervisor) = supervisor {
-        supervisor.shutdown().await;
-    }
     clipboard?;
     thumbnails?;
     result
+}
+
+#[tokio::test(start_paused = true)]
+async fn timed_pause_resumes_and_persists_without_a_wall_clock_wait() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("home");
+    sc_storage::private_dir(&root)?;
+    let (tx, _active) = watch::channel(None);
+    let session = session::Session::open(&root, false, None, tx).await?;
+    let port = ClipboardPort::open(true);
+    let daemon = Daemon::new(root.clone(), session, &port);
+    let until = session::now_ms() + 900_000;
+    daemon.handle(Request::Pause(until)).await?;
+    assert!(daemon.session.lock().await.paused());
+    // Poll the observer before advancing its virtual clock. No task scheduling
+    // or IPC startup timing determines whether the timer is installed.
+    let observe = daemon.observe();
+    tokio::pin!(observe);
+    tokio::select! {biased;
+        result=&mut observe=>result?,
+        _=std::future::ready(())=>{}
+    }
+    tokio::time::advance(Duration::from_secs(901)).await;
+    tokio::select! {biased;
+        result=&mut observe=>result?,
+        _=std::future::ready(())=>{}
+    }
+    assert!(!daemon.session.lock().await.paused());
+    let persisted: sc_ipc::Config =
+        serde_json::from_reader(std::fs::File::open(root.join("config.json"))?)?;
+    assert_eq!(persisted.pause_until_ms, None);
+    Ok(())
 }

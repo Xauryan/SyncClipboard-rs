@@ -373,3 +373,47 @@ async fn encrypted_space_full_lifecycle() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn admin_device_delete_rotates_epoch_in_one_transaction() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let server =
+        sc_server::run_encrypted(tmp.path().join("server"), "127.0.0.1:0".parse()?).await?;
+    let ep = server.address.to_string();
+    let root = tmp.path().join("owner");
+    let mut owner = EncryptedSession::register(
+        &root,
+        &server.pairing_uri(&ep).await?,
+        DeviceKeys::owner()?,
+        &TestStore(2),
+    )
+    .await?;
+    owner.rotate(None).await?;
+    let code = owner
+        .transport
+        .invite(&IssueInvitation {
+            endpoint: ep,
+            alt: vec![],
+            ttl_secs: 300,
+        })
+        .await?;
+    let guest = EncryptedSession::register(
+        &tmp.path().join("guest"),
+        &code.uri,
+        DeviceKeys::new(owner.vault.device.public().signing)?,
+        &TestStore(3),
+    )
+    .await?;
+    let id = guest.transport.credentials.device;
+    owner.admit(id).await?;
+    let api = owner.transport.clone();
+    assert!(api.remove_device(&hex::encode(id.0)).await.is_err());
+    assert!(guest.transport.connect().await.is_ok());
+    let mut client = Client::start_encrypted(&root, owner, Default::default())?;
+    wait(&mut client, 0).await?;
+    client.remove_device(&hex::encode(id.0)).await?;
+    assert_eq!(client.key_epoch(), Some(2));
+    assert_eq!(api.roster().await?.epoch, 2);
+    assert!(guest.transport.connect().await.is_err());
+    Ok(())
+}

@@ -26,6 +26,18 @@ async fn bridge_call<T>(call: impl Future<Output = zbus::Result<T>>) -> Result<O
     }
 }
 
+static CLIENT: std::sync::Mutex<Option<zbus::Connection>> = std::sync::Mutex::new(None);
+pub(super) async fn current() -> Result<Read> {
+    let bus = CLIENT
+        .lock()
+        .expect("GNOME bridge")
+        .clone()
+        .context("GNOME bridge unavailable")?;
+    let proxy = zbus::Proxy::new(&bus, NAME, PATH, NAME).await?;
+    let text: String = proxy.call("ReadText", &()).await?;
+    Ok(Read::Text(text))
+}
+
 pub(super) async fn run(
     bus: zbus::Connection,
     reads: Reads,
@@ -36,6 +48,7 @@ pub(super) async fn run(
     let mut owners = proxy.receive_owner_changed().await?;
     let dbus = zbus::fdo::DBusProxy::new(&bus).await?;
     bus.request_name("org.syncclipboard.GnomeClient").await?;
+    *CLIENT.lock().expect("GNOME bridge") = Some(bus.clone());
     let mut changes = proxy.receive_signal("Changed").await?;
     // Subscribe before sampling ownership. Shell may start or enable the
     // extension long after scd has connected to the session bus.
@@ -59,6 +72,7 @@ pub(super) async fn run(
             }
             event = changes.next(), if active => {
                 event.context("clipboard bus disconnected")?;
+                if !reads.enabled(){echo=None;continue;}
                 let Some(text): Option<String> = bridge_call(proxy.call("ReadText", &())).await? else {
                     echo = None;
                     continue;
@@ -68,7 +82,7 @@ pub(super) async fn run(
                     _ if ContentPolicy::default().allows(&text, false) => Read::Text(text),
                     _ => continue,
                 };
-                reads.send(read).await?;
+                reads.sender.send(read).await?;
             }
             write = writes.recv() => {
                 let Some(write) = write else { return Ok(()) };
@@ -163,7 +177,18 @@ mod tests {
         let (tx, mut reads) = mpsc::channel(2);
         let (writes, rx) = mpsc::channel(1);
         let (state, mut status) = watch::channel(String::new());
-        let task = tokio::spawn(async move { run(bus, tx, rx, &state).await });
+        let task = tokio::spawn(async move {
+            run(
+                bus,
+                Reads {
+                    sender: tx,
+                    session: None,
+                },
+                rx,
+                &state,
+            )
+            .await
+        });
         timeout(WAIT, status.changed()).await??;
         assert!(status.borrow().starts_with("limited"));
         writes.send(write(1, "before registration")).await?;

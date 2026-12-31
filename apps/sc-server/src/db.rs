@@ -632,11 +632,13 @@ pub fn initialize(db: &mut Connection, encrypted: bool) -> Result<()> {
     }
     tx.execute("INSERT OR IGNORE INTO space_policies(space_id) SELECT space_id FROM spaces WHERE space_mode=0",[])?;
     tx.execute("INSERT INTO spaces(space_id,space_mode) SELECT randomblob(16),? WHERE NOT EXISTS (SELECT 1 FROM spaces)",[encrypted])?;
-    let (mode, count) = tx.query_row("SELECT space_mode,count(*) FROM spaces", [], |r| {
-        Ok((r.get::<_, bool>(0)?, r.get::<_, u32>(1)?))
-    })?;
+    let (consistent, count) = tx.query_row(
+        "SELECT min(space_mode=?),count(*) FROM spaces",
+        [encrypted],
+        |r| Ok((r.get::<_, bool>(0)?, r.get::<_, u32>(1)?)),
+    )?;
     ensure!(
-        mode == encrypted && (!encrypted || count == 1),
+        consistent && (!encrypted || count == 1),
         "use a separate server directory for each space mode"
     );
     if legacy_blobs {
@@ -775,6 +777,44 @@ pub(super) fn purge(
 mod tests {
     use super::*;
     use sc_storage::SnapshotLease;
+    #[test]
+    fn migrate_event_provenance_and_live_legacy_codes_once() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut db = sc_storage::open(root.path().join("server.db"))?;
+        initialize(&mut db, false)?;
+        db.execute_batch("DROP TABLE pairing_codes;
+            CREATE TABLE pairing_codes(code_hash BLOB PRIMARY KEY,space_id BLOB NOT NULL REFERENCES spaces,expires_at_ms INTEGER NOT NULL);
+            INSERT INTO pairing_codes SELECT zeroblob(32),space_id,300123 FROM spaces;
+            DROP TABLE server_events;
+            CREATE TABLE server_events(space_id BLOB NOT NULL REFERENCES spaces,event_seq INTEGER NOT NULL,
+                op_id BLOB,device_id BLOB NOT NULL REFERENCES devices,item_id BLOB NOT NULL,
+                event_cbor BLOB NOT NULL,PRIMARY KEY(space_id,event_seq)) WITHOUT ROWID;
+            INSERT INTO devices SELECT zeroblob(16),space_id,'legacy',zeroblob(32),NULL FROM spaces;
+            INSERT INTO server_events SELECT space_id,1,NULL,zeroblob(16),zeroblob(32),x'ff' FROM spaces;")?;
+        initialize(&mut db, false)?;
+        let invitation = |db: &Connection| {
+            db.query_row("SELECT invitation_id FROM pairing_codes WHERE code_hash=zeroblob(32) AND created_at_ms=123 AND purpose='join' AND consumed_at_ms IS NULL",[],|r|r.get::<_,[u8;16]>(0))
+        };
+        let id = invitation(&db)?;
+        initialize(&mut db, false)?;
+        assert_eq!(invitation(&db)?, id);
+        assert_eq!(
+            db.query_row(
+                "SELECT event_cbor FROM server_events WHERE device_id=zeroblob(16)",
+                [],
+                |r| r.get::<_, Vec<u8>>(0)
+            )?,
+            [255]
+        );
+        db.execute(
+            "INSERT INTO server_events SELECT space_id,2,NULL,NULL,zeroblob(32),x'' FROM spaces",
+            [],
+        )?;
+        assert!(db.execute("INSERT INTO server_events SELECT space_id,3,NULL,randomblob(16),zeroblob(32),x'' FROM spaces",[]).is_err());
+        assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
+        Ok(())
+    }
+
     #[test]
     fn legacy_shared_root_and_lease_expand_per_space() -> Result<()> {
         let root = tempfile::tempdir()?;

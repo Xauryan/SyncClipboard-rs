@@ -26,6 +26,9 @@ const IMAGES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"]
 
 impl Data {
     fn for_type(&self, name: &str) -> Option<Arc<[u8]>> {
+        if self.sensitive && name == "x-kde-passwordManagerHint" {
+            return Some(Arc::from(b"secret".as_slice()));
+        }
         if name == Mime::Html.as_str() {
             return self.html.clone();
         }
@@ -51,6 +54,9 @@ impl State {
 
     fn receive(&mut self, id: ObjectId) -> Option<Vec<(String, OwnedFd)>> {
         let formats = self.offers.remove(&id)?;
+        if !self.reads.enabled() {
+            return None;
+        }
         if formats
             .iter()
             .any(|m| m == &self.marker || m == "x-kde-passwordManagerHint")
@@ -64,7 +70,7 @@ impl State {
             .clone();
         let (writer, reader) = pipe::pipe().ok()?;
         let writer = writer.into_blocking_fd().ok()?;
-        let reads = self.reads.clone();
+        let reads = self.reads.sender.clone();
         let kind = mime
             .to_ascii_lowercase()
             .parse::<Mime>()
@@ -188,6 +194,7 @@ macro_rules! handlers {
                 for mime in TEXT { source.offer(mime.into()); }
                 if data.html.is_some() { source.offer(Mime::Html.as_str().into()); }
             } else { source.offer(data.mime.as_str().into()); }
+            if data.sensitive{source.offer("x-kde-passwordManagerHint".into());}
             source.offer(marker.into());
             device.set_selection(Some(&source));
         }
@@ -227,6 +234,25 @@ mod wlr {
 enum Backend {
     Ext(ext::Manager, ext::Device),
     Wlr(wlr::Manager, wlr::Device),
+}
+
+pub(super) async fn current(capability: &str) -> Result<Read> {
+    if capability == "gnome-bridge" {
+        return gnome::current().await;
+    }
+    anyhow::ensure!(
+        matches!(capability, "ext-data-control" | "wlr-data-control"),
+        "clipboard unavailable"
+    );
+    // A fresh data-control device receives the compositor's current offer,
+    // even when it predates daemon startup. It never claims the selection.
+    let (send, mut reads) = mpsc::channel(1);
+    let (_writes, rx) = mpsc::channel(1);
+    let (state, _) = watch::channel(String::new());
+    tokio::select! {
+        read=reads.recv()=>read.context("clipboard unavailable"),
+        res=run(Reads{sender:send,session:None},rx,&state)=>{res?;anyhow::bail!("clipboard unavailable")}
+    }
 }
 
 pub(super) async fn run(

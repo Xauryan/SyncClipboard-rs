@@ -74,6 +74,7 @@ pub enum Command {
     Snapshot(ClipItem),
     PullFile(PathBuf),
     Image(Image),
+    PullAndApply,
     Pull,
     History,
     Query(HistoryQuery, oneshot::Sender<Result<HistoryPage>>),
@@ -91,6 +92,8 @@ pub enum Command {
     },
     Wake,
     Screen(bool),
+    RevokeEncrypted(sc_model::DeviceId),
+    Endpoint(String),
     Network(bool),
     Describe(ItemId, oneshot::Sender<Result<ClipItem>>),
 }
@@ -113,6 +116,7 @@ pub struct Client {
     cas: sc_storage::Cas,
     policy: ContentPolicy,
     encrypted: Option<(sc_model::SpaceId, Arc<AtomicU32>)>,
+    pub transport: Transport,
     pub status: watch::Receiver<Status>,
     pub writes: watch::Receiver<Option<Write>>,
 }
@@ -128,19 +132,37 @@ impl Client {
         policy: ContentPolicy,
         local_peer: bool,
     ) -> Result<Self> {
+        Self::start_plain(root, credentials, policy, local_peer, true)
+    }
+
+    pub fn start_plain(
+        root: &Path,
+        credentials: Credentials,
+        policy: ContentPolicy,
+        local_peer: bool,
+        network: bool,
+    ) -> Result<Self> {
         ensure!(
             !credentials.encrypted && !root.join("vault").try_exists()?,
             "unlock the encrypted profile"
         );
         let core = SyncCoordinator::open(root, credentials.space, policy, now())?;
         let transport = Transport::new(credentials)?.local_peer(local_peer);
-        Self::launch(root, core, transport)
+        Self::launch(root, core, transport, network)
     }
 
     pub fn start_encrypted(
         root: &Path,
         session: crate::EncryptedSession,
         policy: ContentPolicy,
+    ) -> Result<Self> {
+        Self::start_vault(root, session, policy, true)
+    }
+    pub fn start_vault(
+        root: &Path,
+        session: crate::EncryptedSession,
+        policy: ContentPolicy,
+        network: bool,
     ) -> Result<Self> {
         let crate::EncryptedSession { vault, transport } = session;
         ensure!(
@@ -150,13 +172,38 @@ impl Client {
             "mismatched vault"
         );
         let core = SyncCoordinator::open_vault(root, vault, policy, now())?;
-        Self::launch(root, core, transport)
+        Self::launch(root, core, transport, network)
+    }
+    pub fn key_epoch(&self) -> Option<u32> {
+        self.encrypted
+            .as_ref()
+            .map(|(_, epoch)| epoch.load(Ordering::Acquire))
+    }
+    pub async fn remove_device(&self, id: &str) -> Result<()> {
+        if !self.encrypted() {
+            return self.transport.remove_device(id).await;
+        }
+        let mut raw = [0; 16];
+        hex::decode_to_slice(id, &mut raw)?;
+        self.request(Command::RevokeEncrypted(sc_model::DeviceId(raw)))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_endpoint(&mut self, ep: &str) -> Result<()> {
+        self.request(Command::Endpoint(ep.into())).await?;
+        self.transport.credentials.set_endpoint(ep)
     }
     pub fn encrypted(&self) -> bool {
         self.encrypted.is_some()
     }
 
-    fn launch(root: &Path, core: SyncCoordinator, transport: Transport) -> Result<Self> {
+    fn launch(
+        root: &Path,
+        core: SyncCoordinator,
+        transport: Transport,
+        network: bool,
+    ) -> Result<Self> {
         let policy = core.policy;
         let encrypted = core
             .vault
@@ -200,7 +247,7 @@ impl Client {
         tokio::spawn(
             Actor {
                 core,
-                transport,
+                transport: transport.clone(),
                 rx,
                 writes,
                 status,
@@ -210,7 +257,9 @@ impl Client {
                 plain_head: None,
                 activated: None,
                 screen: true,
-                network: true,
+                network,
+                purge: None,
+                applies: Vec::new(),
             }
             .run(),
         );
@@ -220,6 +269,7 @@ impl Client {
             cas,
             policy,
             encrypted,
+            transport,
             status: status_rx,
             writes: write_rx,
         })
@@ -417,6 +467,8 @@ struct Actor {
     rx: mpsc::Receiver<Request>,
     writes: watch::Sender<Option<Write>>,
     status: watch::Sender<Status>,
+    purge: Option<(EventSeq, Reply)>,
+    applies: Vec<Reply>,
     pulls: Vec<Reply>,
     plain_head: Option<HeadRev>,
     activated: Option<HeadRev>,
@@ -434,7 +486,7 @@ enum Transfer {
 }
 
 impl Actor {
-    fn update(&self) -> Result<()> {
+    fn update(&mut self) -> Result<()> {
         let state = self.core.state()?;
         let head = self.core.head()?;
         let pending = self.core.pending_count()?;
@@ -446,6 +498,9 @@ impl Actor {
             s.pending = pending;
             s.history_revision = history_revision;
         });
+        if let Some((_, reply)) = self.purge.take_if(|(seq, _)| *seq <= state.event_seq) {
+            let _ = reply.send(Ok(String::new()));
+        }
         Ok(())
     }
 
@@ -488,7 +543,7 @@ impl Actor {
         };
         let wake = matches!(
             command,
-            Command::Wake | Command::Screen(true) | Command::Network(true)
+            Command::Wake | Command::Screen(true) | Command::Network(true) | Command::Endpoint(_)
         );
         let push = matches!(command, Command::Push(_));
         if matches!(command, Command::Pull) && self.status.borrow().online {
@@ -547,6 +602,14 @@ impl Actor {
         let result = (|| {
             let mut report = String::new();
             let mut write = None;
+            if matches!(
+                command,
+                Command::Capture { .. } | Command::Rich { .. } | Command::Image(_)
+            ) {
+                for reply in self.applies.drain(..) {
+                    let _ = reply.send(Err(anyhow::anyhow!("local clipboard changed")));
+                }
+            }
             let outcome = match command {
                 Command::Rich { text, html } => {
                     let item = ClipItem {
@@ -654,6 +717,9 @@ impl Actor {
                     });
                     return Ok(String::new());
                 }
+                Command::PullAndApply | Command::RevokeEncrypted(_) => {
+                    anyhow::bail!("not connected to the server")
+                }
                 Command::Activate { .. } | Command::PurgeItems(_) | Command::Patch { .. } => {
                     anyhow::bail!("not connected to the server")
                 }
@@ -664,6 +730,10 @@ impl Actor {
                 }
                 Command::Screen(on) => {
                     self.screen = on;
+                    return Ok(String::new());
+                }
+                Command::Endpoint(endpoint) => {
+                    self.transport.credentials.set_endpoint(&endpoint)?;
                     return Ok(String::new());
                 }
                 Command::Network(on) => {
@@ -709,7 +779,9 @@ impl Actor {
         for reply in self.pulls.drain(..) {
             let _ = reply.send(text.clone().context("head is not available as text"));
         }
-        if self.core.consume_write(id)? && (image.is_some() || text.is_some()) {
+        let manual = !self.applies.is_empty();
+        let available = image.is_some() || text.is_some();
+        if (self.core.consume_write(id)? || manual) && available {
             let mut write = self.core.write(text.unwrap_or_default());
             write.image = image;
             write.activated = self.activated.take() == Some(self.core.state()?.head_rev);
@@ -723,6 +795,13 @@ impl Actor {
                 });
             }
             self.writes.send_replace(Some(write));
+        }
+        for reply in self.applies.drain(..) {
+            let _ = reply.send(if available {
+                Ok(String::new())
+            } else {
+                Err(anyhow::anyhow!("head cannot be applied to the clipboard"))
+            });
         }
         Ok(())
     }
@@ -747,8 +826,13 @@ impl Actor {
             if self.status.borrow().online {
                 backoff = 250;
             }
-            for reply in self.pulls.drain(..) {
+            for reply in self.pulls.drain(..).chain(self.applies.drain(..)) {
                 let _ = reply.send(Err(anyhow::anyhow!("disconnected during pull")));
+            }
+            if let Some((_, reply)) = self.purge.take() {
+                let _ = reply.send(Err(anyhow::anyhow!(
+                    "purged on server, local sync interrupted"
+                )));
             }
             self.core.disconnected(now());
             self.status.send_modify(|s| {
@@ -783,8 +867,9 @@ impl Actor {
                 result = &mut opening => break result??,
                 request = self.next_request() => {
                     let Some(req)=request else { return Ok(SessionEnd::Stop) };
+                    let moved=matches!(req.command,Command::Endpoint(_));
                     self.command(req);
-                    ensure!(self.network,"network offline");
+                    ensure!(!moved && self.network,"network changed");
                 }
             }
         };
@@ -857,14 +942,35 @@ impl Session {
             tokio::select! {
                 request = actor.next_request() => {
                     let Some(request) = request else { return Ok(SessionEnd::Stop) };
-                    if matches!(request.command,Command::PurgeItems(_)|Command::Patch{..}|Command::Activate{..}) {
+                    if let Command::RevokeEncrypted(id)=request.command {
+                        let result=async {
+                            ensure!(self.welcomed && !self.syncing && self.in_flight.is_none() && !self.uploading,"sync in progress");
+                            let vault=actor.core.vault.as_mut().context("encrypted profile required")?;
+                            actor.transport.revoke_encrypted(vault,id).await?;
+                            Ok(String::new())
+                        }.await;
+                        let _=request.reply.send(result);
+                    } else if matches!(request.command,Command::PullAndApply) {
+                        if !self.welcomed || self.syncing || actor.core.pending_count()?!=0 {
+                            let _=request.reply.send(Err(anyhow::anyhow!("sync in progress")));
+                            continue;
+                        }
+                        actor.applies.push(request.reply);
+                        self.failed_repair=None;
+                        let state=actor.core.state()?;
+                        send(&mut self.socket,Msg::SyncSince{space_epoch:state.space_epoch,event_seq:state.event_seq}).await?;
+                        self.sync_in_flight=Some(self.sync_target);
+                        self.syncing=true;
+                    } else if matches!(request.command,Command::PurgeItems(_)|Command::Patch{..}|Command::Activate{..}) {
                         self.mutate(actor,request).await?;
                     } else if let Command::PullDir(dir)=request.command{
                         self.pull_tree(actor,dir,request.reply);
                     } else if let Command::PullFile(dir) = request.command {
                         self.pull_file(actor, dir, request.reply);
                     } else {
+                        let moved=matches!(request.command,Command::Endpoint(_));
                         let wake=actor.command(request);
+                        ensure!(!moved,"endpoint changed");
                         ensure!(actor.network,"network offline");
                         if wake && actor.screen && self.welcomed{
                             self.failed_repair = None;
@@ -892,7 +998,7 @@ impl Session {
                                 // Only a wake, explicit pull or new Head may retry.
                                 self.failed_repair = Some(revision);
                                 actor.activated = None;
-                                for reply in actor.pulls.drain(..) {
+                                for reply in actor.pulls.drain(..).chain(actor.applies.drain(..)) {
                                     let _ = reply.send(Err(anyhow::anyhow!("{error:#}")));
                                 }
                                 actor.status.send_modify(|s| s.error = Some(format!("CAS repair: {error:#}")));
@@ -1130,13 +1236,13 @@ impl Session {
                 }
             }
         }
-        let target = if actor.pulls.is_empty() {
+        let target = if actor.pulls.is_empty() && actor.applies.is_empty() {
             actor.core.wanted()?
         } else {
             actor.core.head()?
         };
         let Some(id) = target else {
-            for reply in actor.pulls.drain(..) {
+            for reply in actor.pulls.drain(..).chain(actor.applies.drain(..)) {
                 let _ = reply.send(Err(anyhow::anyhow!("no head")));
             }
             return Ok(());
@@ -1154,7 +1260,10 @@ impl Session {
                     return Ok(());
                 }
                 let revision = actor.core.state()?.head_rev;
-                if actor.pulls.is_empty() && self.failed_repair == Some(revision) {
+                if actor.pulls.is_empty()
+                    && actor.applies.is_empty()
+                    && self.failed_repair == Some(revision)
+                {
                     return Ok(());
                 }
                 let pending = actor.core.begin_download(blob, now())?;
@@ -1290,7 +1399,9 @@ impl Session {
                 let (reply, _, _) = self.mutation.take().context("unexpected purge response")?;
                 self.sync_target = self.sync_target.max(*event_seq);
                 self.syncing = true;
-                let _ = reply.send(Ok(String::new()));
+                // Expose success only after the durable cursor includes the
+                // tombstones (also covers a concurrent snapshot restore).
+                actor.purge = Some((*event_seq, reply));
             }
             Msg::AppendAck {
                 op_id, event_seq, ..

@@ -5,7 +5,7 @@ bin=${1:-target/debug}
 tmp=$(mktemp -d)
 export SC_HOME="$tmp/home" SC_LISTEN="127.0.0.1:0"
 unset SC_ENDPOINT
-"$bin/scd" daemon --mock --builtin-server > "$tmp/invite" &
+"$bin/scd" daemon --mock --builtin-server > "$tmp/out" 2>"$tmp/err" &
 pid=$!
 cleanup() {
     "$bin/scd" stop >/dev/null 2>&1 || true
@@ -21,15 +21,17 @@ wait_for() {
     echo "Timeout waiting for $1" >&2
     exit 1
 }
-wait_for test -s "$tmp/invite"
-child=$(pgrep -P "$pid" -x sc-server)
-kill -KILL "$child"
-restarted() { [[ $(wc -l < "$tmp/invite") == 2 ]]; }
-wait_for restarted
-child=$(pgrep -P "$pid" -x sc-server)
-"$bin/scd" pair "$(tail -1 "$tmp/invite")"
-online() { "$bin/scd" status | grep -q "online .*event_seq=$1 .*pending=0"; }
+online() { "$bin/scd" status 2>/dev/null | grep -q "online .*event_seq=$1 .*pending=0"; }
 wait_for online 0
+first=$(pgrep -P "$pid" -x sc-server)
+cp "$SC_HOME/device" "$tmp/identity"
+kill -KILL "$first"
+restarted() { child=$(pgrep -P "$pid" -x sc-server) && [[ $child != "$first" ]]; }
+wait_for restarted
+wait_for online 0
+cmp "$tmp/identity" "$SC_HOME/device"
+test ! -s "$tmp/out"
+if grep -q 'syncclip://pair' "$tmp/err"; then exit 1; fi
 mkdir -p "$tmp/src/sub"
 printf "immutable payload" > "$tmp/src/sub/data"
 "$bin/scd" push-dir "$tmp/src"

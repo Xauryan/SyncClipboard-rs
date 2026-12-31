@@ -141,6 +141,27 @@ impl Transport {
             &self.epoch_data(&format!("epochs/{epoch}")).await?,
         )?)
     }
+    pub(crate) async fn revoke_encrypted(&self, vault: &mut Vault, id: DeviceId) -> Result<()> {
+        let roster = self.roster().await?;
+        self.catch_up(vault, roster.epoch, None).await?;
+        let transition = vault.rotate(&roster, Some(id))?;
+        let res = self
+            .request(
+                Method::DELETE,
+                &format!("devices/{}", hex::encode(id.0)),
+                body(transition.encode()?),
+            )
+            .await?;
+        ensure!(
+            res.status() == StatusCode::NO_CONTENT,
+            "revoke: HTTP {}",
+            res.status()
+        );
+        vault.install(&transition, None, None)?;
+        self.set_epoch(vault.epoch());
+        Ok(())
+    }
+
     pub async fn submit_transition(&self, t: &EpochTransition) -> Result<()> {
         let res = self
             .request(Method::POST, "epochs", body(t.encode()?))

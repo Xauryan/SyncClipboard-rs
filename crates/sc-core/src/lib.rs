@@ -26,6 +26,13 @@ impl Default for ContentPolicy {
     }
 }
 
+pub fn is_invitation(text: &str) -> bool {
+    const PREFIX: &str = "syncclip://pair?";
+    text.trim_start()
+        .get(..PREFIX.len())
+        .is_some_and(|s| s.eq_ignore_ascii_case(PREFIX))
+}
+
 impl ContentPolicy {
     pub fn read_text(self, cas: &Cas, item: ClipItem) -> Result<Option<String>> {
         let Some(rep) = item
@@ -53,6 +60,7 @@ impl ContentPolicy {
 
     pub fn allows(self, text: &str, sensitive: bool) -> bool {
         !sensitive
+            && !is_invitation(text)
             && !text.is_empty()
             && !text.contains('\0')
             && text.len() <= self.max_bytes.min(BLOB_LIMIT)
@@ -519,7 +527,7 @@ impl SyncCoordinator {
             head_rev,
             became_head,
             head_item_id,
-            ..
+            event_seq,
         } = ack
         else {
             anyhow::bail!("expected AppendAck")
@@ -532,7 +540,7 @@ impl SyncCoordinator {
         )?;
         // A lost acknowledgement can be retried after a snapshot that no
         // longer contains the purged copy. Discard only its outbox placeholder.
-        if self.vault.is_none() && let Msg::AppendAck{event_seq,..}=ack
+        if self.vault.is_none()
             && tx.query_row("SELECT event_seq>=?1 AND NOT EXISTS(SELECT 1 FROM pending_ops WHERE space_id=?2 AND item_id=?3)
                 AND EXISTS(SELECT 1 FROM client_items WHERE space_id=?2 AND item_id=?3 AND record_rev=0)
                 FROM client_space_state WHERE space_id=?2",params![event_seq.get(),self.space.0,id.0],|r|r.get::<_,bool>(0))? {

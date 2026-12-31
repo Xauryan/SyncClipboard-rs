@@ -194,11 +194,18 @@ impl Vault {
             if !self.index.matches(item_id, &item, &text, &term) {
                 continue;
             }
+            let (is_link, is_tree, size_bytes) = crate::history::derived(&item, &text);
+            if filter.link_only && !is_link {
+                continue;
+            }
             page.rows.push(HistoryRow {
                 item_id,
                 record_rev: r.get(1)?,
                 accessed_at_ms,
                 kind,
+                is_link,
+                is_tree,
+                size_bytes,
                 preview: preview(&item, &text),
                 title: item.title,
                 tags: item.tags,

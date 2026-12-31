@@ -22,6 +22,8 @@ mod x11;
 mod windows_write;
 
 pub enum Read {
+    #[cfg(windows)]
+    Menu(i32),
     Show,
     #[cfg(target_os = "macos")]
     Wake,
@@ -54,6 +56,7 @@ impl Read {
 
 #[cfg(target_os = "linux")]
 struct Data {
+    sensitive: bool,
     mime: Mime,
     bytes: std::sync::Arc<[u8]>,
     html: Option<std::sync::Arc<[u8]>>,
@@ -64,6 +67,7 @@ impl From<Write> for Data {
     fn from(write: Write) -> Self {
         if let Some(image) = write.image {
             Self {
+                sensitive: false,
                 mime: image.mime,
                 bytes: image.bytes,
                 html: None,
@@ -71,6 +75,7 @@ impl From<Write> for Data {
         } else {
             Self {
                 mime: Mime::Text,
+                sensitive: sc_core::is_invitation(&write.text),
                 bytes: write.text.into_bytes().into(),
                 html: write.html.map(|s| s.into_bytes().into()),
             }
@@ -85,7 +90,12 @@ async fn sanitize(worker: &Worker, html: &[u8]) -> Option<String> {
 
 impl Read {
     async fn command(self, worker: &Worker) -> Option<Command> {
+        if matches!(&self,Self::Text(t)|Self::Rich(t,_) if sc_core::is_invitation(t)) {
+            return None;
+        }
         let (text, receipt) = match self {
+            #[cfg(windows)]
+            Self::Menu(_) => return None,
             Self::Show => return None,
             #[cfg(target_os = "macos")]
             Self::Wake => return Some(Command::Wake),
@@ -138,13 +148,29 @@ pub struct ClipboardPort {
     pub capability: watch::Receiver<String>,
 }
 
-type Reads = mpsc::Sender<Read>;
+// Native backends must be able to service tray events and paste requests
+// while paused without fetching the contents of new clipboard offers.
+struct Reads {
+    sender: mpsc::Sender<Read>,
+    session: Option<watch::Receiver<Option<Client>>>,
+}
+impl Reads {
+    fn enabled(&self) -> bool {
+        self.session.as_ref().is_none_or(|session| {
+            session
+                .borrow()
+                .as_ref()
+                .is_some_and(|c| c.key_epoch() != Some(0))
+        })
+    }
+}
+
 type Writes = mpsc::Receiver<Write>;
 
 pub struct MockClipboard;
 
 impl MockClipboard {
-    async fn run(reads: Reads, mut writes: Writes) -> Result<()> {
+    async fn run(reads: mpsc::Sender<Read>, mut writes: Writes) -> Result<()> {
         while let Some(write) = writes.recv().await {
             reads.send(Read::Echo(write)).await?;
         }
@@ -154,6 +180,10 @@ impl MockClipboard {
 
 impl ClipboardPort {
     pub fn open(mock: bool) -> Self {
+        Self::open_for_session(mock, None)
+    }
+
+    pub fn open_for_session(mock: bool, session: Option<watch::Receiver<Option<Client>>>) -> Self {
         let (tx, reads) = mpsc::channel(16);
         let (writes, rx) = mpsc::channel(8);
         let (state, capability) = watch::channel("starting".to_owned());
@@ -162,7 +192,15 @@ impl ClipboardPort {
                 state.send_replace("mock".into());
                 MockClipboard::run(tx, rx).await
             } else {
-                native(tx, rx, &state).await
+                native(
+                    Reads {
+                        sender: tx,
+                        session,
+                    },
+                    rx,
+                    &state,
+                )
+                .await
             };
             if let Err(e) = result {
                 state.send_replace(format!("limited ({e:#})"));
@@ -181,52 +219,120 @@ impl ClipboardPort {
         self.attach_with_worker(client, &Worker::lazy()).await
     }
 
-    pub async fn attach_with_worker(mut self, mut client: Client, worker: &Worker) -> Result<()> {
+    pub async fn attach_with_worker(self, client: Client, worker: &Worker) -> Result<()> {
+        let (_tx, rx) = watch::channel(Some(client));
+        self.drive(rx, worker).await
+    }
+
+    /// One native listener for the daemon lifetime, including unpaired and
+    /// paused intervals. Never replay captured data across a session change.
+    pub async fn drive(
+        mut self,
+        mut sessions: watch::Receiver<Option<Client>>,
+        worker: &Worker,
+    ) -> Result<()> {
+        let mut current = sessions.borrow_and_update().clone();
         loop {
             tokio::select! {
                 biased;
-                Some(read) = self.reads.recv() => {
-                    if matches!(read,Read::Show){crate::desktop::show(&client);continue;}
-                    // Legacy conversion workers exchange filesystem paths. Never hand
-                    // vault content to them, even for temporary HTML cleanup.
-                    let read=if client.encrypted(){
-                        match read {
-                            Read::Rich(text,_)=>Read::Text(text),
-                            #[cfg(target_os="macos")]
-                            Read::Tiff(_)=>continue,
-                            #[cfg(windows)]
-                            Read::Dib(_)=>continue,
-                            read=>read,
-                        }
-                    }else{read};
-                    if let Some(command) = read.command(worker).await
-                        && let Err(error) = client.request(command).await {
+                changed=sessions.changed()=>{
+                    changed?;
+                    current=sessions.borrow_and_update().clone();
+                }
+                read=self.reads.recv()=>{
+                    let Some(read)=read else {return Ok(())};
+                    #[cfg(windows)]
+                    if let Read::Menu(id)=read {crate::desktop::dispatch(id);continue;}
+                    if matches!(read,Read::Show){
+                        if let Some(client)=&current{crate::desktop::show(client);}else{crate::desktop::dispatch(crate::desktop::HISTORY);}
+                        continue;
+                    }
+                    let Some(client)=&current else {continue};
+                    if let Some(command)=prepare(read,worker,client.encrypted()).await
+                        && !sessions.has_changed()? && let Err(error)=client.request(command).await{
                         eprintln!("capture: {error}");
                     }
                 }
-                changed = client.writes.changed() => {
-                    changed?;
-                    let write = client.writes.borrow_and_update().clone();
-                    if let Some(mut write) = write && !self.writes.is_closed() {
+                result=async{match &mut current{
+                    Some(client)=>client.writes.changed().await,
+                    None=>std::future::pending().await,
+                }}=>{
+                    result?;
+                    let Some(client)=&mut current else{continue};
+                    let next=client.writes.borrow_and_update().clone();
+                    if let Some(mut write)=next {
                         if client.encrypted(){write.html=None;}
-                        if let Some(html) = write.html.take() {
-                            write.html = sanitize(worker, html.as_bytes()).await;
-                            if client.writes.has_changed()? { continue; }
-                        }
+                        if let Some(html)=write.html.take(){write.html=sanitize(worker,html.as_bytes()).await;}
                         #[cfg(windows)]
-                        if self.native_windows {
-                            if let Err(error) = windows_write::prepare(&mut write, client.encrypted(), worker).await {
-                                eprintln!("clipboard: {error:#}");
-                                continue;
-                            }
-                            if client.writes.has_changed()? {continue;}
+                        if self.native_windows && let Err(e)=windows_write::prepare(&mut write,client.encrypted(),worker).await{
+                            eprintln!("clipboard: {e:#}");continue;
                         }
-                        self.writes.send(write).await?;
+                        if !client.writes.has_changed()? && !sessions.has_changed()? {self.writes.send(write).await?;}
                     }
                 }
             }
         }
     }
+}
+
+async fn prepare(read: Read, worker: &Worker, encrypted: bool) -> Option<Command> {
+    // Conversion workers accept plaintext paths only.
+    let read = if encrypted {
+        match read {
+            Read::Rich(text, _) => Read::Text(text),
+            #[cfg(target_os = "macos")]
+            Read::Tiff(_) => return None,
+            #[cfg(windows)]
+            Read::Dib(_) => return None,
+            read => read,
+        }
+    } else {
+        read
+    };
+    read.command(worker).await
+}
+
+pub async fn upload_current(capability: &str, worker: &Worker, client: &Client) -> Result<()> {
+    use anyhow::Context;
+    let read = if capability == "mock" {
+        let write = client
+            .writes
+            .borrow()
+            .clone()
+            .context("empty mock clipboard")?;
+        write.image.map_or(Read::Text(write.text), Read::Image)
+    } else {
+        #[cfg(target_os = "linux")]
+        {
+            tokio::time::timeout(std::time::Duration::from_secs(6), async {
+                if capability == "x11" {
+                    x11::current().await
+                } else {
+                    wayland::current(capability).await
+                }
+            })
+            .await??
+        }
+        #[cfg(windows)]
+        {
+            tokio::task::spawn_blocking(windows::current).await??
+        }
+        #[cfg(target_os = "macos")]
+        {
+            anyhow::bail!("manual upload is managed by the macOS app")
+        }
+    };
+    if let Read::Text(s) | Read::Rich(s, _) = &read {
+        anyhow::ensure!(
+            sc_core::ContentPolicy::default().allows(s, false),
+            "sensitive or unsupported clipboard"
+        );
+    }
+    let command = prepare(read, worker, client.encrypted())
+        .await
+        .context("unsupported clipboard")?;
+    client.request(command).await?;
+    Ok(())
 }
 
 async fn native(reads: Reads, writes: Writes, state: &watch::Sender<String>) -> Result<()> {
@@ -264,6 +370,29 @@ mod tests {
     use sc_model::BlobId;
     use std::time::Duration;
     use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn invitations_skip_conversion_and_carry_a_sensitive_hint() {
+        let text = "syncclip://pair?v=2&tok=private";
+        let worker = Worker::lazy();
+        for read in [
+            Read::Text(text.into()),
+            Read::Rich(text.into(), b"<i>private</i>".to_vec()),
+        ] {
+            assert!(read.command(&worker).await.is_none());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let data = Data::from(Write {
+                receipt: 0,
+                activated: false,
+                text: text.into(),
+                image: None,
+                html: None,
+            });
+            assert!(data.sensitive);
+        }
+    }
 
     #[tokio::test]
     async fn native_png_and_jpeg_with_large_exif_take_no_worker_path() -> Result<()> {

@@ -83,12 +83,12 @@ fn messages(
             0,
             w!("STATIC"),
             null(),
+            WS_POPUP,
             0,
             0,
             0,
             0,
-            0,
-            HWND_MESSAGE,
+            null_mut(),
             null_mut(),
             null_mut(),
             null(),
@@ -143,12 +143,18 @@ fn messages(
                     if !is_panel(target as HWND) {
                         TARGET.store(target, Ordering::Relaxed);
                     }
-                    let _ = reads.try_send(Read::Show);
+                    let _ = reads.sender.try_send(Read::Show);
+                }
+                TRAY if matches!(msg.lParam as u32, WM_RBUTTONUP | WM_CONTEXTMENU) => {
+                    if let Err(e) = popup(window, &reads) {
+                        eprintln!("tray: {e}");
+                    }
                 }
                 WRITE => {
                     let Some(write) = pending.lock().expect("clipboard slot").take() else {
                         continue;
                     };
+                    let sensitive = sc_core::is_invitation(&write.text);
                     let activated = write.activated;
                     let result = windows_write::commit(
                         write,
@@ -156,7 +162,13 @@ fn messages(
                         png,
                         |format, bytes| {
                             let guard = Clipboard::open(window)?;
-                            let result = publish(format, bytes);
+                            if sensitive {
+                                if exclude == 0 {
+                                    return Err(io::Error::last_os_error());
+                                }
+                                publish(exclude, &1_u32.to_le_bytes(), true)?;
+                            }
+                            let result = publish(format, bytes, !sensitive);
                             sequence = GetClipboardSequenceNumber();
                             guard.close()?;
                             result
@@ -181,7 +193,7 @@ fn messages(
                 }
                 WM_CLIPBOARDUPDATE => {
                     let current = GetClipboardSequenceNumber();
-                    if current == sequence || GetClipboardOwner() == window {
+                    if current == sequence || GetClipboardOwner() == window || !reads.enabled() {
                         continue;
                     }
                     if let Ok(guard) = Clipboard::open(window) {
@@ -191,7 +203,7 @@ fn messages(
                         {
                             drop(guard);
                             if matches!(
-                                reads.try_send(read),
+                                reads.sender.try_send(read),
                                 Err(mpsc::error::TrySendError::Closed(_))
                             ) {
                                 break;
@@ -213,6 +225,79 @@ fn messages(
         DestroyWindow(window);
     }
     Ok(())
+}
+
+fn popup(window: HWND, reads: &Reads) -> Result<()> {
+    use windows_sys::Win32::Foundation::POINT;
+    // SAFETY: The window and menu belong to this thread. AppendMenuW copies
+    // each NUL-terminated string. DestroyMenu runs on every return path.
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return Err(io::Error::last_os_error().into());
+        }
+        let result = (|| -> Result<()> {
+            for (id, label, enabled) in crate::desktop::menu() {
+                let wide: Vec<u16> = label.encode_utf16().chain([0]).collect();
+                if AppendMenuW(
+                    menu,
+                    if enabled { MF_STRING } else { MF_GRAYED },
+                    id as usize,
+                    wide.as_ptr(),
+                ) == 0
+                {
+                    return Err(io::Error::last_os_error().into());
+                }
+            }
+            let mut point = POINT::default();
+            if GetCursorPos(&mut point) == 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            // Save the paste target before the hidden popup takes focus.
+            let target = FOREGROUND.load(Ordering::Relaxed);
+            SetForegroundWindow(window);
+            let selected = TrackPopupMenuEx(
+                menu,
+                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                point.x,
+                point.y,
+                window,
+                null(),
+            );
+            PostMessageW(window, WM_NULL, 0, 0);
+            if selected != 0 {
+                let action = if selected == crate::desktop::HISTORY {
+                    if target != window as usize && !is_panel(target as HWND) {
+                        TARGET.store(target, Ordering::Relaxed);
+                    }
+                    Read::Show
+                } else {
+                    Read::Menu(selected)
+                };
+                reads
+                    .sender
+                    .try_send(action)
+                    .map_err(|_| anyhow::anyhow!("tray queue unavailable"))?;
+            }
+            Ok(())
+        })();
+        DestroyMenu(menu);
+        result
+    }
+}
+
+pub(super) fn current() -> Result<Read> {
+    let _guard = Clipboard::open(null_mut())?;
+    // SAFETY: Registered names are static and the clipboard is open on this thread.
+    unsafe {
+        let exclude = RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
+        anyhow::ensure!(
+            exclude != 0 && IsClipboardFormatAvailable(exclude) == 0,
+            "sensitive clipboard"
+        );
+        load(RegisterClipboardFormatW(w!("PNG")))
+            .ok_or_else(|| anyhow::anyhow!("unsupported clipboard"))
+    }
 }
 
 struct Clipboard;
@@ -306,7 +391,7 @@ fn load_text() -> Option<String> {
     }
 }
 
-fn publish(format: u32, bytes: &[u8]) -> io::Result<()> {
+fn publish(format: u32, bytes: &[u8], clear: bool) -> io::Result<()> {
     // SAFETY: The fresh movable block fits the byte slice. Ownership
     // passes to Windows only on success. Every failure frees our own block.
     unsafe {
@@ -318,7 +403,7 @@ fn publish(format: u32, bytes: &[u8]) -> io::Result<()> {
         if !data.is_null() {
             data.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
             GlobalUnlock(handle);
-            if EmptyClipboard() != 0 && !SetClipboardData(format, handle).is_null() {
+            if (!clear || EmptyClipboard() != 0) && !SetClipboardData(format, handle).is_null() {
                 return Ok(());
             }
         }

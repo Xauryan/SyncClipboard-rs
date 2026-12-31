@@ -10,3 +10,4 @@ workspace = true
 [dependencies]
 sc-model.workspace = true
 sc-ipc = { workspace = true, features = ["tokio", "ui-json"] }
+qrcodegen-no-heap = "1.8.1"

@@ -46,6 +46,9 @@ impl View {
         let row = HistoryRow {
             item_id: ID,
             record_rev: revision,
+            is_link: false,
+            is_tree: false,
+            size_bytes: 0,
             kind: HistoryKind::Image,
             preview: String::new(),
             title: None,

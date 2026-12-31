@@ -31,6 +31,7 @@ pub enum HistoryKind {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HistoryFilter {
+    pub link_only: bool,
     pub kind: Option<HistoryKind>,
     pub starred: Option<bool>,
     pub pinned: Option<bool>,
@@ -68,6 +69,9 @@ impl Default for HistoryQuery {
 pub struct HistoryRow {
     pub item_id: ItemId,
     pub record_rev: i64,
+    pub is_link: bool,
+    pub is_tree: bool,
+    pub size_bytes: u64,
     pub kind: HistoryKind,
     pub preview: String,
     pub title: Option<String>,

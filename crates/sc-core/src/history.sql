@@ -10,6 +10,9 @@ CREATE TABLE IF NOT EXISTS client_items (
     accessed_at_ms INTEGER NOT NULL,
     kind INTEGER NOT NULL,
     preview TEXT NOT NULL,
+    is_link INTEGER NOT NULL DEFAULT 0,
+    is_tree INTEGER NOT NULL DEFAULT 0,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
     file_name TEXT,
     PRIMARY KEY(space_id,item_id),
     UNIQUE(space_id,deleted,pinned,accessed_at_ms,item_id)

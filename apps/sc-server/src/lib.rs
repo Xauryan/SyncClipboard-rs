@@ -87,6 +87,7 @@ struct App {
     cas: sc_storage::Cas,
     peer: Option<sc_storage::Cas>,
     space: SpaceId,
+    listen_ip: std::net::IpAddr,
     spki_pin: [u8; 32],
     encrypted: bool,
     attempts: Mutex<http::PairingLimit>,
@@ -256,6 +257,7 @@ async fn start(
         db_path: root.join("server.db"),
         verifiers: Arc::new(tokio::sync::Semaphore::new(2)),
         space,
+        listen_ip: address.ip().to_canonical(),
         spki_pin: spki_sha256,
         encrypted,
         cas: sc_storage::Cas::new(if root.join("server-cas").is_dir() {

@@ -225,15 +225,17 @@ async fn pair(
     if req.identity.is_some() != app.encrypted || (req.recovery.is_some() && !app.encrypted) {
         return Err(Status::FORBIDDEN);
     }
+    let local = ip.to_canonical().is_loopback() || ip.to_canonical() == app.listen_ip;
     let reply = app
         .query(move |db| {
             let tx = db.transaction_with_behavior(Immediate)?;
             if tx.execute(
                 "UPDATE pairing_codes SET consumed_at_ms=?3 WHERE space_id=?1 AND code_hash=?2
                 AND expires_at_ms>?3 AND consumed_at_ms IS NULL AND revoked_at_ms IS NULL
+                AND (purpose='join' OR ?5)
                 AND EXISTS(SELECT 1 FROM spaces WHERE space_id=?1 AND space_mode=?4)
                 AND (issued_by IS NULL OR EXISTS(SELECT 1 FROM devices WHERE device_id=issued_by AND revoked_at IS NULL AND space_id=?1))",
-                params![req.space_id.0, blake3::hash(&req.code).as_bytes(), now_ms(),req.identity.is_some()],
+                params![req.space_id.0, blake3::hash(&req.code).as_bytes(), now_ms(),req.identity.is_some(),local],
             )? == 0
             {
                 return Ok(None);

@@ -20,7 +20,10 @@ impl Actor {
             tokio::select! {
                 result=&mut io=>return result,
                 request=self.next_request()=>{
-                    self.command(request.context("client stopped")?);
+                    let req=request.context("client stopped")?;
+                    let moved=matches!(req.command,Command::Endpoint(_));
+                    self.command(req);
+                    ensure!(self.network && !moved,"network changed");
                 }
             }
         }
