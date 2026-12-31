@@ -173,11 +173,13 @@ pub(super) async fn authorize(
         .await
         .map_err(http::failure)?
         .ok_or(Status::FORBIDDEN)?;
-    if h.get("x-csrf-token")
-        .is_none_or(|v| v.as_bytes() != s.csrf.as_bytes())
-    {
-        return Err(Status::FORBIDDEN);
-    }
+    let csrf = h.get("x-csrf-token").ok_or(Status::FORBIDDEN)?;
+    #[expect(
+        deprecated,
+        reason = "use ring 0.17's slice comparison for the CSRF nonce"
+    )]
+    ring::constant_time::verify_slices_are_equal(csrf.as_bytes(), s.csrf.as_bytes())
+        .map_err(|_| Status::FORBIDDEN)?;
     request.extensions_mut().insert(s);
     Ok(next.run(request).await)
 }
@@ -255,7 +257,7 @@ fn admin(db: &Connection, quota: &quota::Quota) -> Result<Value> {
         .map(|id| account(db, id?, true))
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(json!({
-        "disk_used_bytes":disk.total_space()-disk.free_space(),
+        "disk_used_bytes":disk.total_space().saturating_sub(disk.free_space()),
         "disk_total_bytes":disk.total_space(),
         "used_bytes":quota::physical(db)?,
         "quota_bytes":quota.limit,

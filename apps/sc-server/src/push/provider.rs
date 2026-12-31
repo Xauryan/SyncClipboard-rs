@@ -82,7 +82,7 @@ impl Https {
         #[expect(deprecated, reason = "use the same ring provider as the sync port")]
         let tls =
             ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
-                .with_protocol_versions(&[&rustls::version::TLS13])?
+                .with_safe_default_protocol_versions()?
                 .with_root_certificates(roots)
                 .with_no_client_auth();
         Ok(Self(Arc::new(tls).into()))

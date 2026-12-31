@@ -204,31 +204,18 @@ async fn seal(
     };
     let length = quota::length(req.headers(), max)?;
     let ticket = quota::reserve(&app, peer, Some(id), length, max, None).await?;
-    let checked = async {
-        let data = read(req.into_body(), ticket.limit)
-            .await
-            .map_err(|status| {
-                if status == Status::PAYLOAD_TOO_LARGE {
-                    ticket.overflow
-                } else {
-                    status
-                }
-            })?;
-        let cas = app.cas.clone();
-        tokio::task::spawn_blocking(move || {
-            inspect(&cas, id, &data, directory).map(|checked| (data, checked))
-        })
+    let data = read(req.into_body(), ticket.limit)
         .await
-        .map_err(|_| Status::INTERNAL_SERVER_ERROR)?
-    }
-    .await;
-    let (data, checked) = match checked {
-        Ok(pair) => pair,
-        Err(status) => {
-            ticket.release(&app).await?;
-            return Err(status);
-        }
-    };
+        .map_err(|status| match status {
+            Status::PAYLOAD_TOO_LARGE => ticket.overflow,
+            other => other,
+        })?;
+    let cas = app.cas.clone();
+    let (data, checked) = tokio::task::spawn_blocking(move || {
+        inspect(&cas, id, &data, directory).map(|checked| (data, checked))
+    })
+    .await
+    .map_err(|_| Status::INTERNAL_SERVER_ERROR)??;
     quota::publish(
         &app,
         peer,

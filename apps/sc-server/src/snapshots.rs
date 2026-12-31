@@ -29,20 +29,14 @@ pub async fn create(
     let snapshot = app
         .query(move |db| {
             let tx = db.transaction_with_behavior(Immediate)?;
-            let (epoch, seq, mode) = tx.query_row(
-                "SELECT space_epoch,event_seq,space_mode FROM spaces WHERE space_id=?",
-                [peer.space.0],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, i64>(2)?,
-                    ))
-                },
-            )?;
-            if (mode != 0) != peer.key_epoch.is_some() {
-                return Ok(Err(Status::FORBIDDEN));
+            if !db::active(&tx, peer)? {
+                return Ok(Err(Status::UNAUTHORIZED));
             }
+            let (epoch, seq) = tx.query_row(
+                "SELECT space_epoch,event_seq FROM spaces WHERE space_id=?",
+                [peer.space.0],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )?;
             // Delete the parent leases so retries also release the old GC/log cut.
             let now = now_ms() / 1000;
             tx.execute("DELETE FROM snapshot_leases WHERE expires_at <= ?", [now])?;

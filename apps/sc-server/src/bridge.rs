@@ -6,16 +6,18 @@ use crate::{
 };
 use axum::{
     Extension,
-    body::to_bytes,
     extract::{Path, Request, State},
     http::{HeaderMap, StatusCode as Status, header},
     response::{IntoResponse, Response},
 };
+use futures_util::TryStreamExt;
 use rusqlite::{OptionalExtension, TransactionBehavior::Immediate, params};
 use sc_model::{BlobId, ClipItem, Mime, OpId, Payload, Representation, image_size};
 use sc_protocol::{BLOB_LIMIT, INLINE_LIMIT, WireMessage as Msg, decode_item};
 use serde_json::json;
-use std::{sync::Arc, time::Duration};
+use std::{io, sync::Arc, time::Duration};
+use tokio::io::AsyncReadExt;
+use tokio_util::io::StreamReader;
 
 fn json_response(value: serde_json::Value) -> Response {
     (
@@ -74,6 +76,47 @@ pub(super) fn issue_in(
     ))
 }
 
+async fn read_clipboard(
+    app: &Arc<App>,
+    peer: Principal,
+    mime: Mime,
+    request: Request,
+) -> Result<(Vec<u8>, Option<quota::Ticket>), Status> {
+    let length = quota::length(request.headers(), BLOB_LIMIT)?;
+    let stream = request
+        .into_body()
+        .into_data_stream()
+        .map_err(io::Error::other);
+    let mut reader = StreamReader::new(stream);
+    let mut bytes = Vec::new();
+    if mime == Mime::Text && length.is_none_or(|n| n <= INLINE_LIMIT as u64) {
+        // Keep the remainder of a frame crossing the boundary in the reader.
+        // Only EOF within the inline limit is exempt from CAS accounting.
+        (&mut reader)
+            .take((INLINE_LIMIT + 1) as u64)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|_| Status::BAD_REQUEST)?;
+        if bytes.len() <= INLINE_LIMIT {
+            return Ok((bytes, None));
+        }
+        if length.is_some() {
+            return Err(Status::PAYLOAD_TOO_LARGE);
+        }
+    }
+    let ticket = quota::reserve(app, peer, None, length, BLOB_LIMIT, None).await?;
+    let remaining = (ticket.limit + 1).saturating_sub(bytes.len());
+    reader
+        .take(remaining as u64)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|_| Status::BAD_REQUEST)?;
+    if bytes.len() > ticket.limit {
+        return Err(ticket.overflow);
+    }
+    Ok((bytes, Some(ticket)))
+}
+
 pub async fn append(
     State(app): State<Arc<App>>,
     Extension(peer): Extension<Principal>,
@@ -95,59 +138,31 @@ pub async fn append(
             .filter(|m| m.compressed_media())
             .ok_or(Status::UNSUPPORTED_MEDIA_TYPE)?,
     };
-    let length = quota::length(request.headers(), BLOB_LIMIT)?;
-    let inline = mime == Mime::Text && length.is_some_and(|n| n <= INLINE_LIMIT as u64);
-    let ticket = if inline {
-        None
-    } else {
-        Some(quota::reserve(&app, peer, None, length, BLOB_LIMIT, None).await?)
-    };
-    let max = ticket.as_ref().map_or(INLINE_LIMIT, |t| t.limit);
-    let body =
-        tokio::time::timeout(Duration::from_secs(30), to_bytes(request.into_body(), max)).await;
-    let bytes = match body {
-        Ok(Ok(bytes))
-            if !bytes.is_empty()
-                && (mime != Mime::Text
-                    || (std::str::from_utf8(&bytes).is_ok() && !bytes.contains(&0)))
-                && (!mime.compressed_media() || image_size(mime, &bytes).is_some()) =>
-        {
-            bytes
-        }
-        other => {
-            let status = match other {
-                Err(_) => Status::REQUEST_TIMEOUT,
-                Ok(Err(_)) => ticket
-                    .as_ref()
-                    .map_or(Status::PAYLOAD_TOO_LARGE, |t| t.overflow),
-                _ => Status::UNPROCESSABLE_ENTITY,
-            };
-            if let Some(t) = ticket {
-                t.release(&app).await?;
-            }
-            return Err(status);
-        }
-    };
-    let size = bytes.len() as u64;
-    let payload = if mime == Mime::Text && bytes.len() <= INLINE_LIMIT {
-        if let Some(t) = ticket {
-            t.release(&app).await?;
-        }
-        Payload::Inline(bytes.to_vec())
-    } else {
+    let (bytes, ticket) = tokio::time::timeout(
+        Duration::from_secs(30),
+        read_clipboard(&app, peer, mime, request),
+    )
+    .await
+    .map_err(|_| Status::REQUEST_TIMEOUT)??;
+    if bytes.is_empty()
+        || (mime == Mime::Text && (std::str::from_utf8(&bytes).is_err() || bytes.contains(&0)))
+        || (mime.compressed_media() && image_size(mime, &bytes).is_none())
+    {
+        return Err(Status::UNPROCESSABLE_ENTITY);
+    }
+    let payload = if let Some(ticket) = ticket {
+        let size = bytes.len() as u64;
         let id = BlobId::digest(&bytes);
         app.query(move |db| Ok(sc_storage::begin_upload(db, id, now_ms() / 1000)?))
             .await
             .map_err(failure)?;
-        quota::write(
-            &app,
-            peer,
-            id,
-            ticket.ok_or(Status::BAD_REQUEST)?,
-            move |cas| cas.put(id, &bytes[..]).map_err(|e| failure(e.into())),
-        )
+        quota::write(&app, peer, id, ticket, move |cas| {
+            cas.put(id, &bytes[..]).map_err(|e| failure(e.into()))
+        })
         .await?;
         Payload::BlobRef { id, size }
+    } else {
+        Payload::Inline(bytes)
     };
     let mut op_id = OpId([0; 16]);
     getrandom::fill(&mut op_id.0).map_err(|_| Status::INTERNAL_SERVER_ERROR)?;

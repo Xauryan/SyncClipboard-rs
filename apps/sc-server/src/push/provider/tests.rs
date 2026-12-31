@@ -36,11 +36,20 @@ impl Drop for Mock {
     }
 }
 impl Mock {
-    async fn listen() -> Result<(Self, Https)> {
-        let tmp = tempfile::tempdir()?;
-        let (acceptor, _) = crate::tls(tmp.path())?;
+    async fn listen(version: &'static rustls::SupportedProtocolVersion) -> Result<(Self, Https)> {
+        let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+        let key = PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der());
+        let cert = identity.cert.der().clone();
         let mut roots = RootCertStore::empty();
-        roots.add(fs::read(tmp.path().join("cert.der"))?.into())?;
+        roots.add(cert.clone())?;
+        #[expect(deprecated, reason = "same ring provider as the server")]
+        let config = rustls::ServerConfig::builder_with_provider(
+            rustls::crypto::ring::default_provider().into(),
+        )
+        .with_protocol_versions(&[version])?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key.into())?;
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
         let socket = TcpListener::bind("127.0.0.1:0").await?;
         let origin = format!("https://localhost:{}", socket.local_addr()?.port());
         let (tx, rx) = mpsc::channel(8);
@@ -73,7 +82,7 @@ impl Mock {
 
 #[tokio::test]
 async fn direct_signs_jwt_refreshes_once_and_recognizes_only_unregistered() -> Result<()> {
-    let (mut mock, http) = Mock::listen().await?;
+    let (mut mock, http) = Mock::listen(&rustls::version::TLS13).await?;
     // Synthetic test-only key, generated offline. It has no associated account.
     let account = ServiceAccount {
         project_id: "demo-fcm".into(),
@@ -178,7 +187,7 @@ async fn register(router: &Router, peer: &PairResponse, token: &str, status: Sta
 #[tokio::test]
 async fn relay_wss_suppression_debounce_and_exact_token_cleanup() -> Result<()> {
     let tmp = tempfile::tempdir()?;
-    let (mut mock, http) = Mock::listen().await?;
+    let (mut mock, http) = Mock::listen(&rustls::version::TLS12).await?;
     for url in [
         "http://localhost",
         "https://relay.test/path",

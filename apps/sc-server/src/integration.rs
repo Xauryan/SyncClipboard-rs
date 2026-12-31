@@ -50,6 +50,10 @@ pub(super) async fn pair(router: &Router, uri: &str) -> Result<PairResponse> {
         identity: None,
         recovery: None,
     };
+    pair_device(router, req).await
+}
+
+async fn pair_device(router: &Router, req: PairRequest) -> Result<PairResponse> {
     let reply = router
         .clone()
         .oneshot(Request::post("/v1/devices/pair").body(Body::from(req.encode()?))?)
@@ -451,6 +455,218 @@ fn put(id: BlobId, n: usize, body: Body) -> Result<Request<Body>> {
         .body(body)?)
 }
 
+async fn wait_for_release(db: &Connection) -> Result<()> {
+    let mut holds = db.prepare("SELECT 1 FROM reservations LIMIT 1")?;
+    timeout(Duration::from_secs(3), async {
+        while holds.exists([])? {
+            tokio::task::yield_now().await;
+        }
+        Ok::<_, rusqlite::Error>(())
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_tree_and_overflowing_stream_release_the_instance_budget() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let server = start(
+        tmp.path().join("server"),
+        "127.0.0.1:0".parse()?,
+        None,
+        false,
+        Some(4),
+        push::Push::default(),
+    )
+    .await?;
+    let router = sync(&server);
+    let device = pair(
+        &router,
+        &server.pairing_uri(&server.address.to_string()).await?,
+    )
+    .await?;
+    let db = sc_storage::open(&server.app.db_path)?;
+    let holds = || {
+        db.query_row("SELECT count(*) FROM reservations", [], |r| {
+            r.get::<_, i64>(0)
+        })
+    };
+    let id = BlobId::digest(b"data");
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let stalled = Body::from_stream(stream::once(async move {
+        let _ = tx.send(());
+        std::future::pending::<io::Result<Bytes>>().await
+    }));
+    let tree = Request::put(format!("/v1/trees/{}", hex::encode(id.0)))
+        .header(header::CONTENT_LENGTH, 4)
+        .body(stalled)?;
+    // Dropping the request after the first body poll models an HTTP/2 reset
+    // between reservation and publication, without a timing-dependent sleep.
+    let mut request = Box::pin(api(&router, &device.token, tree));
+    tokio::select! {
+        _ = &mut request => anyhow::bail!("tree body must be pending"),
+        ready = timeout(Duration::from_secs(3), rx) => ready??,
+    }
+    assert_eq!(holds()?, 1);
+    drop(request);
+    wait_for_release(&db).await?;
+
+    let stream = Body::from_stream(stream::iter(
+        [b"data".as_slice(), b"!"].map(Ok::<_, io::Error>),
+    ));
+    let upload = Request::put(format!("/v1/blobs/{}", hex::encode(id.0))).body(stream)?;
+    assert_eq!(
+        api(&router, &device.token, upload).await.status(),
+        Status::INSUFFICIENT_STORAGE
+    );
+    assert_eq!(holds()?, 0);
+    assert!(!server.app.cas.path(id).exists());
+    // Failing after consume rolls the DELETE back. The guard must remain armed.
+    db.execute_batch(
+        "CREATE TRIGGER reject_grant BEFORE INSERT ON blob_spaces
+        BEGIN SELECT raise(ABORT,'injected grant failure'); END;",
+    )?;
+    assert_eq!(
+        api(&router, &device.token, put(id, 4, Body::from("data"))?)
+            .await
+            .status(),
+        Status::INTERNAL_SERVER_ERROR
+    );
+    wait_for_release(&db).await?;
+    db.execute("DROP TRIGGER reject_grant", [])?;
+    assert_eq!(
+        api(&router, &device.token, put(id, 4, Body::from("data"))?)
+            .await
+            .status(),
+        Status::NO_CONTENT
+    );
+    assert_eq!(holds()?, 0);
+    server.shutdown().await
+}
+
+#[tokio::test]
+async fn unknown_length_bridge_text_only_charges_blobs() -> Result<()> {
+    use sc_protocol::INLINE_LIMIT;
+    let tmp = tempfile::tempdir()?;
+    let server = run_server(tmp.path().join("server"), "127.0.0.1:0".parse()?).await?;
+    let router = sync(&server);
+    let owner = pair(
+        &router,
+        &server.pairing_uri(&server.address.to_string()).await?,
+    )
+    .await?;
+    let issue = Request::post("/v1/devices/bridge-token").body(Body::empty())?;
+    let bridge = data(api(&router, &owner.token, issue).await).await?;
+    let mut token = [0; 32];
+    hex::decode_to_slice(
+        bridge["token"].as_str().context("bridge token")?,
+        &mut token,
+    )?;
+    let db = sc_storage::open(&server.app.db_path)?;
+    db.execute("UPDATE accounts SET quota_bytes=0", [])?;
+    let post = |body| {
+        Request::post("/bridge/v1/clipboard")
+            .header(header::CONTENT_TYPE, "text/plain")
+            .body(body)
+    };
+    let current = || Request::get("/bridge/v1/current?format=raw").body(Body::empty());
+    let text = "t".repeat(INLINE_LIMIT);
+    let inline = Body::from_stream(stream::iter([
+        Ok::<_, io::Error>("t".to_owned()),
+        Ok(text[1..].to_owned()),
+    ]));
+    assert_eq!(
+        api(&router, &token, post(inline)?).await.status(),
+        Status::NO_CONTENT
+    );
+    let reply = api(&router, &token, current()?).await;
+    assert_eq!(to_bytes(reply.into_body(), INLINE_LIMIT).await?, text);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM blobs", [], |r| r.get::<_, i64>(0))?,
+        0
+    );
+
+    let oversized = Body::from_stream(
+        stream::iter([Ok::<_, io::Error>(format!("{text}!"))]).chain(stream::pending()),
+    );
+    let response = timeout(
+        Duration::from_secs(3),
+        api(&router, &token, post(oversized)?),
+    )
+    .await?;
+    assert_eq!(response.status(), Status::INSUFFICIENT_STORAGE);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM reservations", [], |r| r
+            .get::<_, i64>(0))?,
+        0
+    );
+
+    let large = format!("{text}abcdef");
+    db.execute("UPDATE accounts SET quota_bytes=?", [large.len() as i64])?;
+    // The bridge discovers the digest after reservation. A deleting object
+    // forces begin_upload to fail before the CAS writer takes the ticket.
+    let id = BlobId::digest(large.as_bytes());
+    db.execute("INSERT INTO blobs VALUES(?,2,0)", [id.0])?;
+    assert_eq!(
+        api(&router, &token, post(Body::from(large.clone()))?)
+            .await
+            .status(),
+        Status::SERVICE_UNAVAILABLE
+    );
+    wait_for_release(&db).await?;
+    db.execute("DELETE FROM blobs WHERE blob_id=?", [id.0])?;
+
+    // The first frame crosses the inline boundary and the second completes it.
+    let body = Body::from_stream(stream::iter([
+        Ok::<_, io::Error>(format!("{text}abc")),
+        Ok("def".to_owned()),
+    ]));
+    assert_eq!(
+        api(&router, &token, post(body)?).await.status(),
+        Status::NO_CONTENT
+    );
+    let reply = api(&router, &token, current()?).await;
+    assert_eq!(to_bytes(reply.into_body(), large.len()).await?, large);
+    assert_eq!(quota::logical(&db, 1)?, large.len() as i64);
+    server.shutdown().await
+}
+
+#[tokio::test]
+async fn snapshot_creation_rechecks_the_authenticated_principal() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let server = run_server(tmp.path().join("server"), "127.0.0.1:0".parse()?).await?;
+    let device = pair(
+        &sync(&server),
+        &server.pairing_uri(&server.address.to_string()).await?,
+    )
+    .await?;
+    let peer = Principal {
+        account_id: 1,
+        space: server.app.space,
+        id: device.device_id,
+        permissions: Permissions::Manager,
+        key_epoch: None,
+    };
+    let db = sc_storage::open(&server.app.db_path)?;
+    // The request passed authentication before the account or device changed.
+    for change in [
+        "UPDATE accounts SET disabled=1",
+        "UPDATE accounts SET disabled=0; UPDATE devices SET revoked_at=1",
+        "DELETE FROM pairing_codes; DELETE FROM devices; DELETE FROM spaces; DELETE FROM accounts",
+    ] {
+        db.execute_batch(change)?;
+        let result =
+            snapshots::create(axum::extract::State(server.app.clone()), Extension(peer)).await;
+        assert_eq!(result.err(), Some(Status::UNAUTHORIZED));
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM snapshot_leases", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+    }
+    server.shutdown().await
+}
+
 #[tokio::test]
 async fn transactional_quota_blocks_before_read_and_charges_each_space() -> Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -696,6 +912,83 @@ async fn resumable_quota_recovery_expiry_and_revocation() -> Result<()> {
         Status::NO_CONTENT
     );
     assert_eq!(reserved()?, 0);
+    server.shutdown().await
+}
+
+#[tokio::test]
+async fn encrypted_web_revocation_only_removes_pending_members() -> Result<()> {
+    use sc_protocol::encrypted::Identity;
+    let tmp = tempfile::tempdir()?;
+    let server = run_encrypted(tmp.path().join("server"), "127.0.0.1:0".parse()?).await?;
+    let router = sync(&server);
+    let db = sc_storage::open(&server.app.db_path)?;
+    let join = async |n: u8| {
+        let uri = server.pairing_uri(&server.address.to_string()).await?;
+        let invitation = PairingUri::parse(&uri)?;
+        pair_device(
+            &router,
+            PairRequest {
+                space_id: invitation.space_id,
+                code: invitation.token,
+                name: "phone".into(),
+                identity: Some(Identity {
+                    signing: [n; 32],
+                    exchange: [n + 1; 32],
+                }),
+                recovery: (n == 1).then_some([42; 32]),
+            },
+        )
+        .await
+    };
+    let owner = join(1).await?;
+    let member = join(2).await?;
+    let pending = join(3).await?;
+    db.execute(
+        "UPDATE device_keys SET approved=1 WHERE device_id=?",
+        [member.device_id.0],
+    )?;
+    let (mut browser, token) = Browser::local(&server).await?;
+    browser
+        .write("POST", "/login", json!({"token":token}))
+        .await?;
+    let session = browser.get().await?;
+    let space = session["spaces"][0]["id"]
+        .as_str()
+        .context("encrypted space")?;
+    for (device, expected) in [
+        (&owner, Status::CONFLICT),
+        (&member, Status::CONFLICT),
+        (&pending, Status::NO_CONTENT),
+    ] {
+        // A pending device may still poll the roster until revoked.
+        let roster = || Request::get("/v1/epochs").body(Body::empty());
+        assert_eq!(
+            api(&router, &device.token, roster()?).await.status(),
+            Status::OK
+        );
+        let path = format!(
+            "/spaces/{space}/devices/{}/revoke",
+            hex::encode(device.device_id.0)
+        );
+        browser.send("POST", &path, Value::Null, expected).await?;
+        let status = api(&router, &device.token, roster()?).await.status();
+        assert_eq!(
+            status,
+            if expected == Status::CONFLICT {
+                Status::OK
+            } else {
+                Status::UNAUTHORIZED
+            }
+        );
+    }
+    assert_eq!(
+        db.query_row(
+            "SELECT device_id FROM devices WHERE revoked_at IS NOT NULL",
+            [],
+            |r| r.get::<_, [u8; 16]>(0)
+        )?,
+        pending.device_id.0
+    );
     server.shutdown().await
 }
 

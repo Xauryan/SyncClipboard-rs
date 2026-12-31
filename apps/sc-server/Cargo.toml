@@ -26,7 +26,7 @@ hex.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["client"] }
 ring.workspace = true
-rustls.workspace = true
+rustls = { workspace = true, features = ["tls12"] }
 rusqlite.workspace = true
 sc-model.workspace = true
 sc-protocol.workspace = true

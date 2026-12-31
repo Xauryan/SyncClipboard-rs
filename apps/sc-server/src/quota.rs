@@ -156,6 +156,7 @@ pub(super) fn length(headers: &HeaderMap, limit: usize) -> Result<Option<u64>, S
 }
 
 pub(super) struct Ticket {
+    app: Option<Arc<App>>,
     id: i64,
     upload: Option<[u8; 16]>,
     pub limit: usize,
@@ -170,7 +171,7 @@ pub(super) async fn reserve(
     limit: usize,
     upload: Option<[u8; 16]>,
 ) -> Result<Ticket, Status> {
-    let quota = app.quota.clone();
+    let owner = app.clone();
     app.query(move |db| {
         let tx = db.transaction_with_behavior(Immediate)?;
         if !db::writable(&tx, peer)? {
@@ -178,7 +179,7 @@ pub(super) async fn reserve(
         }
         let now = now_ms() / 1000;
         expire(&tx, now)?;
-        let Some(available) = quota.available(&tx, peer.account_id)? else {
+        let Some(available) = owner.quota.available(&tx, peer.account_id)? else {
             return Ok(Err(Status::INSUFFICIENT_STORAGE));
         };
         let mut prepaid = false;
@@ -198,7 +199,7 @@ pub(super) async fn reserve(
         }
         // Even a duplicate is streamed into a temporary file and verified.
         let budget = if prepaid {
-            fs2::available_space(&quota.path)?
+            fs2::available_space(&owner.quota.path)?
         } else {
             available
         };
@@ -223,6 +224,7 @@ pub(super) async fn reserve(
             Status::PAYLOAD_TOO_LARGE
         };
         Ok(Ok(Ticket {
+            app: Some(owner),
             id,
             upload,
             limit: bound as usize,
@@ -247,17 +249,26 @@ fn active_upload(
     )
 }
 
-impl Ticket {
-    pub async fn release(self, app: &Arc<App>) -> Result<(), Status> {
-        app.query(move |db| {
-            db.execute("DELETE FROM reservations WHERE id=?", [self.id])?;
-            Ok(())
-        })
-        .await
-        .map_err(failure)
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        let Some(app) = self.app.take() else { return };
+        // A cancelled request may drop its result on a worker holding the DB
+        // lock. Never re-enter it here. Expiry/recovery covers runtime shutdown.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let id = self.id;
+        runtime.spawn_blocking(move || {
+            let db = app.db.lock().expect("database lock");
+            if let Err(error) = db.execute("DELETE FROM reservations WHERE id=?", [id]) {
+                eprintln!("release upload reservation: {error}");
+            }
+        });
     }
+}
 
-    pub fn consume(&self, tx: &Transaction<'_>, peer: Principal, bytes: u64) -> Result<bool> {
+impl Ticket {
+    fn consume(&self, tx: &Transaction<'_>, peer: Principal, bytes: u64) -> Result<bool> {
         ensure!(bytes <= self.limit as u64, "upload exceeds reservation");
         let now = now_ms() / 1000;
         if let Some(session) = self.upload
@@ -270,6 +281,18 @@ impl Ticket {
                 "DELETE FROM reservations WHERE id=? AND device_id=? AND expires_at>?",
                 params![self.id, peer.id.0, now],
             )? == 1)
+    }
+
+    fn release(self, tx: Transaction<'_>) -> Result<()> {
+        tx.execute("DELETE FROM reservations WHERE id=?", [self.id])?;
+        self.commit(tx)
+    }
+
+    fn commit(mut self, tx: Transaction<'_>) -> Result<()> {
+        // A seal or commit error rolls back consume's DELETE too.
+        tx.commit()?;
+        self.app = None;
+        Ok(())
     }
 }
 
@@ -304,8 +327,7 @@ pub(super) async fn publish(
         let mut db = app.db.lock().expect("database lock");
         let tx = db.transaction_with_behavior(Immediate)?;
         if let Err(status) = written {
-            tx.execute("DELETE FROM reservations WHERE id=?", [ticket.id])?;
-            tx.commit()?;
+            ticket.release(tx)?;
             return Ok(Err(status));
         }
         let bytes = app.cas.path(id).metadata()?.len();
@@ -319,14 +341,11 @@ pub(super) async fn publish(
                 "INSERT OR REPLACE INTO blob_sizes VALUES(?,?)",
                 params![id.0, i64::try_from(bytes)?],
             )?;
-            tx.execute("DELETE FROM reservations WHERE id=?", [ticket.id])?;
+            ticket.release(tx)?;
+            return Ok(Err(status));
         }
-        tx.commit()?;
-        Ok(if status.is_success() {
-            Ok(status)
-        } else {
-            Err(status)
-        })
+        ticket.commit(tx)?;
+        Ok(Ok(status))
     })
     .await
     .map_err(|_| Status::INTERNAL_SERVER_ERROR)?
