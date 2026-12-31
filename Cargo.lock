@@ -2270,7 +2270,7 @@ dependencies = [
 
 [[package]]
 name = "sc-client"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -2304,7 +2304,7 @@ dependencies = [
 
 [[package]]
 name = "sc-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "bech32",
@@ -2330,7 +2330,7 @@ dependencies = [
 
 [[package]]
 name = "sc-ffi-android"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -2355,7 +2355,7 @@ dependencies = [
 
 [[package]]
 name = "sc-ffi-ui"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "sc-ipc",
  "sc-model",
@@ -2364,7 +2364,7 @@ dependencies = [
 
 [[package]]
 name = "sc-ipc"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "blake3",
  "libc",
@@ -2380,7 +2380,7 @@ dependencies = [
 
 [[package]]
 name = "sc-model"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "blake3",
  "serde",
@@ -2389,7 +2389,7 @@ dependencies = [
 
 [[package]]
 name = "sc-protocol"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "base64",
  "blake3",
@@ -2402,7 +2402,7 @@ dependencies = [
 
 [[package]]
 name = "sc-server"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -2437,7 +2437,7 @@ dependencies = [
 
 [[package]]
 name = "sc-storage"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "blake3",
  "reflink-copy",
@@ -2450,7 +2450,7 @@ dependencies = [
 
 [[package]]
 name = "sc-ui-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "qrcodegen-no-heap",
  "sc-ipc",
@@ -2459,7 +2459,7 @@ dependencies = [
 
 [[package]]
 name = "sc-ui-linux"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "gtk4",
  "sc-ui-core",
@@ -2467,7 +2467,7 @@ dependencies = [
 
 [[package]]
 name = "sc-ui-win"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "sc-ui-core",
  "windows",
@@ -2475,7 +2475,7 @@ dependencies = [
 
 [[package]]
 name = "sc-worker"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "ammonia",
  "anyhow",
@@ -2492,7 +2492,7 @@ dependencies = [
 
 [[package]]
 name = "scd"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "argon2",

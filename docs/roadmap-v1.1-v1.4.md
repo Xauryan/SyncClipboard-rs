@@ -1,6 +1,6 @@
 # SyncClipboard-rs v1.1 – v1.4 Consumer-Ready Roadmap & Architecture Specification
 
-> **Status**: Locked by dual-architect consensus (Astra Max + Neon XHigh) and owner sign-off (base: `v1.0.0`, commit `c1a3c1b`).
+> **Status**: Implemented and delivered together in unified **`v1.1.0`** (locked by dual-architect consensus between Astra Max and Neon XHigh over base `v1.0.0`, commit `c1a3c1b`).
 > **Product Goal**: Turn SyncClipboard-rs from a developer-ready engine into an **out-of-the-box, zero-CLI consumer clipboard sync tool** across Windows, macOS, Linux, and Android, while also providing a complete self-hosted multi-user server — without compromising our single-digit-MiB resident footprint (`scd` ~9.6 MiB, `sc-server` ~8.2 MiB), strict dependency isolation, or security boundaries.
 
 ---

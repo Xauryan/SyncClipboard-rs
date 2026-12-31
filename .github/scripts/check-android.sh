@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 base=platform/android
 if grep -REn 'androidx\.compose|androidx\.activity\.compose|@Composable' \
-    "$base"/{app,quick-entry,system-integration,rust-bridge}/src/main/java; then
+    "$base"/{app,quick-entry,system-integration,rust-bridge,push-fcm}/src/main/java; then
     echo 'Compose may only be used in ui-main' >&2
     exit 1
 fi

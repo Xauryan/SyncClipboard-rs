@@ -37,12 +37,14 @@ jobs:
       - name: Install GTK 4 development libraries
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev dbus-daemon
-      - name: Check formatting, dependency boundaries and GNOME extension syntax
+      - name: Check formatting, dependency boundaries and JS/WebUI tests
         if: runner.os == 'Linux'
         run: |
           cargo fmt --all --check
           bash .github/scripts/check-dependencies.sh
           node --input-type=module --check < platform/gnome-extension/extension.js
+          node --test apps/sc-server/web/app.test.mjs
+          node --test tools/sc-push-relay/worker.test.mjs
       - run: cargo check -p sc-ipc --no-default-features --locked
       - name: Build CLI test binaries, desktop UI and bridges
         run: cargo build --locked -p scd -p sc-worker -p sc-server -p sc-ffi-ui ${{ matrix.apps }}

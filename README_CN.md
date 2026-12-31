@@ -2,7 +2,7 @@
 
 <h1>SyncClipboard-rs</h1>
 
-<p><strong>Linux、Windows、macOS 与 Android 的自托管剪贴板同步工具</strong></p>
+<p><strong>面向 Windows、macOS、Linux 与 Android 的零 CLI 开箱即用自托管剪贴板同步工具</strong></p>
 
 <p><a href="README.md">English</a> · <strong>简体中文</strong></p>
 
@@ -32,15 +32,15 @@
 
 </div>
 
-**SyncClipboard-rs** 通过自建服务同步剪贴板历史、图片和文件。桌面客户端使用 Rust 和各平台的原生历史面板。Android 提供独立应用，iOS 可在明文空间使用快捷指令。
+**SyncClipboard-rs** 是一套基于 Rust 核心与四端原生界面的轻量级自托管剪贴板同步套件。支持在 Windows、macOS、Linux 和 Android 之间同步文本、富文本、图片、文件、目录与可检索历史——既支持桌面端一键创建内置服务开箱即用，也支持单容器多账号 Docker 部署与轻量 Web 管理台——同时将后台常驻守护进程内存控制在 10 MiB 左右。
 
-**SyncClip vNext** 协议通过 WSS 传递事件，通过 HTTPS 传输内容。它与原版 .NET SyncClipboard、SignalR 和 WebDAV 服务端不兼容。
+**SyncClip vNext** 协议使用整型键 CBOR + WSS 传输实时事件，使用 TLS 1.3 + HTTP/2 传输 BLAKE3 内容寻址对象，与原版 .NET SyncClipboard、SignalR 和 WebDAV 服务端不兼容。
 
-## 快速上手
+## 30 秒零 CLI 快速上手
 
-### 1. 安装发行包
+### 1. 下载发行包
 
-从同一份 [GitHub Release](https://github.com/Xauryan/SyncClipboard-rs/releases) 下载设备对应的安装包和 `SHA256SUMS`。标签发布流程会生成五个包。
+前往 [GitHub Releases](https://github.com/Xauryan/SyncClipboard-rs/releases) 下载对应平台的压缩包或安装包以及 `SHA256SUMS`。
 
 | 平台 | 发布文件 |
 | --- | --- |
@@ -50,128 +50,43 @@
 | macOS 13+ (Apple Silicon) | `syncclipboard-macos-arm64.zip` |
 | Android 9+ (arm64-v8a) | `syncclipboard-android-arm64.apk` |
 
-在 Linux 下载目录运行 `sha256sum --ignore-missing -c SHA256SUMS`，确认所下载的文件显示 `OK`。在 macOS 或 Windows 上，分别用 `shasum -a 256 <file>` 或 `Get-FileHash <file> -Algorithm SHA256` 计算摘要，与对应行核对。
+运行前核验校验和：
+- Linux：`sha256sum --ignore-missing -c SHA256SUMS`
+- macOS：`shasum -a 256 <file>`
+- Windows：`Get-FileHash <file> -Algorithm SHA256`
 
-解压后将桌面程序保留在同一目录。下面的 Bash 示例假定每个终端的 `PATH` 都包含该目录。macOS 用户将 `SyncClipboard.app` 移到“应用程序”后，可用 `export PATH="/Applications/SyncClipboard.app/Contents/Helpers:$PATH"` 使用 CLI。首次打开应用和 Android 验签步骤见下方平台说明。
+请将解压后的桌面程序（`scd`、`sc-server`、`sc-worker`、`sc-ui-*`）保留在同一目录；macOS 将 `SyncClipboard.app` 拖入 `/Applications`。
 
-### 2. 每个桌面配置目录启动一个守护进程
+### 2. 图形化向导两步完成双端同步
 
-**终端 1 · 连接已有服务端**　启动守护进程并保持运行。如果 macOS 应用或系统服务已将它启动，直接使用终端 2。
+1. **直接打开客户端**（`sc-ui-win.exe`、`sc-ui-linux` 或 `SyncClipboard.app`），程序会自动拉起后台 `scd` 并进入首次引导向导。
+2. 选择 **在本机创建同步服务**（可选标准空间或端到端加密空间），在可信局域网下确认开启局域网 TLS 1.3 访问。
+3. 点击 **添加新设备** 生成一次性配对二维码（复制邀请链接时自动附带系统敏感排除标记，不进入剪贴板历史）。
+4. 在手机或第二台电脑上选择 **加入已有服务**，使用 Android 离线扫码（Camera2 + ZXing）或粘贴邀请码完成配对；也支持按需 mDNS 发现局域网匿名服务（`_syncclip._tcp.local.`），配对前始终强制核验 SPKI SHA-256 指纹。
 
-```sh
-scd daemon
-```
+### 3. 系统托盘与富历史面板
 
-**终端 1 · 本机托管服务端**　首次在本机试用时，用下面的命令替换上一条。该命令本身就会运行守护进程，并监督同一程序目录中的 `sc-server` 子进程。请妥善保管终端输出的邀请链接。
+三端桌面托盘（Windows `WS_POPUP`、macOS `NSStatusItem`、Linux `com.canonical.dbusmenu`）统一提供：实时状态、打开历史、上传当前剪贴板、拉取并应用最新、暂停同步（15 分钟 / 1 小时 / 手动恢复）、添加新设备、设置、锁定加密空间和退出，并支持原生开机自启。
 
-```sh
-scd daemon --builtin-server
-```
+四端历史界面均支持：
+- **全部 / 文本 / 图片 / 文件 / 链接 / 星标 / 回收站** 筛选条，以及明文 FTS5 全文检索 / 加密空间有界内存检索；
+- **图片网格视图**、**跨页多选批量操作**（星标 / 置顶 / 软删 / 永久删除）与 **50%–200% 缩放**。
 
-内置服务默认监听 `127.0.0.1:8765`。每次服务端启动都签发 `SC_PAIR_CODES` 个一次性 `syncclip://pair?...` 邀请链接，默认 **1 个**，每个有效期 **5 分钟**。托管服务的桌面首次配对也需要一个邀请。不要重复启动 `scd daemon`，每个 `SC_HOME` 只运行一个守护进程。两个终端须使用同一配置目录，Unix 默认为 `~/.syncclip`，Windows 默认为 `%LOCALAPPDATA%\.syncclip`。
+## 平台能力矩阵
 
-### 3. 在终端 2 配对
-
-在首次接入明文空间的客户端运行下列命令，按提示粘贴一条完整邀请链接。输入时不会回显。其他每台设备各用一条不同的邀请。Android 用户直接将链接粘贴到应用的配对界面。
-
-```bash
-(
-  set -e
-  read -r -s -p 'Invite URI > ' INVITE
-  printf '\n'
-  scd pair "$INVITE"
-  scd status
-)
-```
-
-配对信息在重启后保留。建立连接期间，第一次查看状态可能短暂显示 `offline`。读取刚发送的文件或目录前，请等到状态为 `online` 且 `pending=0`。用 `scd stop` 停止守护进程时，其托管的服务端也会退出。
-
-### 4. 试用文本、单文件和目录同步
-
-在明文空间的终端 2 一次性执行整段命令。它会更新当前剪贴板条目，在新的临时目录中生成样例文件，并逐一比对下载结果。测试期间避免复制其他内容。两个 `cmp` 命令在比对成功时都没有输出。
-
-```bash
-(
-  set -e
-  wait_for_sync() {
-    for attempt in {1..100}; do
-      if scd status | grep -q '^online .* pending=0 '; then return 0; fi
-      sleep 0.1
-    done
-    scd status >&2
-    return 1
-  }
-
-  wait_for_sync
-  scd push 'Hello from SyncClipboard-rs'
-  wait_for_sync
-  scd pull
-  printf '\n'
-  scd search Hello
-
-  demo=$(mktemp -d)
-  cd "$demo"
-  mkdir -p ./project
-  printf 'SyncClipboard-rs\n' > ./project/report.txt
-  scd push-file ./project/report.txt
-  wait_for_sync
-  mkdir -p ./downloads
-  scd pull-file ./downloads
-  cmp ./project/report.txt ./downloads/report.txt
-
-  scd push-dir ./project
-  wait_for_sync
-  scd pull-dir ./restored
-  cmp ./project/report.txt ./restored/report.txt
-)
-```
-
-### 5. 接入局域网中的多台设备
-
-用 `SC_LISTEN` 指定监听地址，用 `SC_ENDPOINT` 指定设备可访问的 `host:port`，不加协议前缀，用 `SC_PAIR_CODES` 指定待配对的客户端数量。请将 `192.168.1.20` 换成服务端的局域网地址。以下启动方式任选一种。若前面的本机试用占用了该端口，请先将它停止。已配对的客户端如果改连另一台服务端，请在启动前为两个终端指定同一个新配置目录，例如 `export SC_HOME="$HOME/.syncclip-lan"`。
-
-**桌面主机内置服务**
-
-```sh
-SC_LISTEN=0.0.0.0:8765 SC_ENDPOINT=192.168.1.20:8765 SC_PAIR_CODES=2 scd daemon --builtin-server
-```
-
-**独立终端或另一台主机上的服务端**
-
-```sh
-SC_SERVER_DIR=./sc-data SC_LISTEN=0.0.0.0:8765 SC_ENDPOINT=192.168.1.20:8765 SC_PAIR_CODES=2 sc-server
-```
-
-**在仓库根目录构建并启动 Docker 容器**
-
-```sh
-docker build -f packaging/docker/Dockerfile -t syncclipboard-server .
-docker run --rm -p 8765:8765 -e SC_LISTEN=0.0.0.0:8765 \
-  -e SC_ENDPOINT=192.168.1.20:8765 -e SC_PAIR_CODES=2 \
-  -v syncclip-data:/data syncclipboard-server
-```
-
-镜像以 `65532:65532` 身份运行。如果改用宿主机目录绑定挂载到 `/data`，该目录的权限须为 `0700`，容器内看到的所有者须为 UID `65532`。连接独立服务或 Docker 服务的桌面设备按第 2、3 步操作。
-
-## 平台能力
-
-下表按当前客户端已经接入的功能列示。破折号表示该客户端暂未提供此功能。系统剪贴板能写入的格式与服务端能存储的格式可能不同。
-
-| 能力 | Linux | Windows | macOS | Android | iOS 快捷指令 |
+| 能力 | Windows | macOS | Linux | Android | iOS 快捷指令 |
 | --- | --- | --- | --- | --- | --- |
-| 文本和图片 | X11 / Wayland¹ | 文本、PNG、JPEG² | NSPasteboard | 分享 / 快捷入口 | 上传 / 读取 |
-| 单文件 | CLI | CLI | CLI | 分享 / 导出 | 仅读取 |
-| 分层目录（`TreeManifest`） | 明文 CLI | 明文 CLI | 明文 CLI | — | — |
-| 自动监听剪贴板 | X11 / Wayland¹ | Win32 | 自适应采样 | Root 或 Shizuku，文本 | — |
-| 历史面板 | GTK4 | Win32 + Direct2D | Swift + AppKit | Compose Material 3 | — |
-| 内置服务 | 支持 | 支持 | 支持 | — | — |
-| 端到端加密（`vault`） | CLI | CLI | CLI | — | — |
+| 零 CLI 向导、二维码与设置 | Win32 + Direct2D | Swift + AppKit | GTK4 | Compose M3 + 离线扫码 | — |
+| 文本、HTML 与图片 | 文本、`CF_HTML`、PNG、JPEG、GIF、WebP | NSPasteboard | X11 / Wayland¹ | 分享、快捷入口、图片网格 | 上传 / 读取（明文） |
+| 显式开启的文件/目录自动同步 | 单文件 ≤16 MiB，目录 ≤32 MiB² | 单文件 ≤16 MiB，目录 ≤32 MiB² | 单文件 ≤16 MiB，目录 ≤32 MiB² | 分享 / 导出（单文件） | 单文件读取 |
+| 历史面板激活后自动粘贴 | 原生 `Ctrl+V` | 复制 + 快捷键 | 可选 X11 `xtest`³ / Wayland 提示 | — | — |
+| 系统托盘与开机自启 | 托盘 + HKCU Run | `NSMenu` + `SMAppService` | `dbusmenu` + `systemd`/XDG | 前台服务（Root/Shizuku） | — |
+| 按需局域网发现（mDNS） | 纯 Rust UDP | 纯 Rust UDP | 纯 Rust UDP | `NsdManager` | — |
+| 完整图形化 E2EE + OS 钥匙串 | DPAPI / CredMan | Keychain `ThisDeviceOnly` | `zbus` Secret Service | AndroidKeyStore AES-GCM | — |
+| 可选自托管 Doze 推送唤醒 | — | — | — | 隔离 `:push-fcm`⁴ | — |
 
-### ¹ Linux 与 GNOME Wayland
-
-运行 `sc-ui-linux` 打开历史面板，X11 还支持 `Ctrl+Alt+V`。Wayland 依次尝试 `ext-data-control-v1` 和 `zwlr-data-control-v1`。两者都不可用时，可安装 GNOME Shell 45–49 扩展，通过 D-Bus **仅桥接纯文本**。守护进程可先冷启动，扩展就绪后会自动接入。桥接在锁屏时暂停，解锁后恢复，期间跳过的写入不会重放。
-
-在源码目录或解压后的 Linux 归档目录安装扩展。注销并重新登录后，再运行 `gnome-extensions enable gnome-bridge@syncclipboard.org`。
+### ¹ Linux、Wayland 与 GNOME Shell
+使用 `sc-ui-linux` 或 X11 热键 `Ctrl+Alt+V` 打开历史面板。Wayland 依次尝试 `ext-data-control-v1` 与 `zwlr-data-control-v1`。若 GNOME Shell 45–49 缺少 data-control，可安装可选扩展通过 D-Bus 桥接纯文本（锁屏自动暂停、解锁自动恢复）：
 
 ```sh
 dest="$HOME/.local/share/gnome-shell/extensions/gnome-bridge@syncclipboard.org"
@@ -179,184 +94,121 @@ mkdir -p "$dest"
 cp platform/gnome-extension/extension.js platform/gnome-extension/metadata.json "$dest/"
 ```
 
-可选的 [systemd 用户服务](packaging/linux/syncclipd.service) 使用 `~/.local/bin/scd`。[桌面启动项](packaging/linux/syncclipboard.desktop) 会启动 `sc-ui-linux`，该程序需要在 `PATH` 中。
+注销重新登录后运行 `gnome-extensions enable gnome-bridge@syncclipboard.org`。
 
-### ² Windows 剪贴板
+### ² 显式开启的文件与目录剪贴板同步
+文件同步**默认关闭**，需在设置中显式开启。开启后，不超过 16 MiB（可配）的单文件会自动上传并在接收端安全物化，写回剪贴板（`CF_HDROP`、`public.file-url`、`text/uri-list`）前双重校验 `local_clipboard_generation` 与 `head_rev` 防止覆盖本地新复制内容。目录同步为独立开关（默认 32 MiB / 256 项 / 深度 8 / 250 ms 只读预检）。本地捕获始终忽略剪切操作（Windows `DROPEFFECT_MOVE`、GNOME 与 KDE Dolphin 剪切标记）和云占位符（OneDrive/iCloud），且绝不改写本地剪贴板。加密空间严禁自动落盘明文文件，需使用显式 `pull-file` 或 Android 活跃会话导出。
 
-用 `Ctrl+Alt+V` 或 `sc-ui-win.exe` 打开历史面板。PNG 零转码直通。明文空间收到远端 JPEG 后，`sc-worker` 会自动转成 PNG 再写入。加密空间跳过这项转换。Windows 暂不支持 GIF、WebP 或 HTML 格式写回，富文本条目仍可使用其中的纯文本。
+### ³ X11 可选自动粘贴与 Wayland
+Linux 绝不注入 `Ctrl+C`（避免终端误发 `SIGINT`）。X11 开启自动粘贴后使用纯 Rust `x11rb::xtest`，校验焦点与修饰键释放后向普通窗口发送 `Ctrl+V`、向识别出的终端发送 `Ctrl+Shift+V`。Wayland 绝不使用 `/dev/uinput`，激活条目后写入剪贴板并展示温和的粘贴提示。
 
-自动粘贴需要用户在本机显式激活条目、剪贴板写入成功且能确认目标窗口。转换或写入失败时会停止粘贴，避免静默误粘贴旧剪贴板内容。单纯的远端更新不会触发 `Ctrl+V`。
-
-### macOS 13+
-
-两份归档都使用 `MACOSX_DEPLOYMENT_TARGET=13.0` 和 ad-hoc 签名，未经 Apple 公证。若 Gatekeeper 阻止首次启动，请先核验下载文件和来源。确认可信后，在**系统设置 → 隐私与安全 → 安全性**中找到 SyncClipboard，选择“**仍要打开**”并按提示确认。[Apple 操作说明](https://support.apple.com/zh-cn/guide/mac-help/mh40616/mac)介绍了如何为单个应用设置例外。
-
-菜单栏应用注册全局热键 `Ctrl+Option+V` 来打开历史面板。它会先检查现有守护进程，按需拉起 `Contents/Helpers/scd`，退出时只清理自己启动的进程。CI 在 Intel 上原生构建 x86_64 并交叉构建 arm64。Mach-O 架构、最低系统版本和签名检查无法覆盖 Apple Silicon 真机上的运行行为。
-
-### Android
-
-Release 流程生成已签名、可直接安装的 `syncclipboard-android-arm64.apk`。本地或 PR 在没有签名凭据时会生成 `app-release-unsigned.apk`，安装前需自行签名。使用 Android Build Tools 验签后，请将签名证书的 SHA-256 摘要与下方官方指纹核对，忽略大小写和冒号分隔符。
+### ⁴ Android 签名校验、E2EE 与可选自托管推送
+正式 Release 生成经 V1/V2/V3 签名且 16 KiB 对齐的可直接安装 APK，可用以下指纹验签：
 
 ```sh
 "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs syncclipboard-android-arm64.apk
 ```
 
-`7D:D2:25:12:8B:ED:07:4E:4C:84:F7:2D:65:D1:B9:96:B3:FF:61:28:A2:9B:C1:BD:9E:76:0C:C3:56:B5:A3:BB`
+官方签名指纹：`7D:D2:25:12:8B:ED:07:4E:4C:84:F7:2D:65:D1:B9:96:B3:FF:61:28:A2:9B:C1:BD:9E:76:0C:C3:56:B5:A3:BB`
 
-标准后端仅提供快捷设置磁贴、桌面小组件、系统分享和选中文本等手动入口。后台自动监听文本需要启动前台服务，并授权 Root 或 Shizuku。Rust 核心已支持目录和端到端加密，Android 桥接和界面尚未接入这两项能力。
+- **零 GMS 可用**：离线扫码采用系统 Camera2 + R8 裁剪后的 `zxing:core`（无 ML Kit / Play Services Vision）。`:push-fcm` 模块移除 `FirebaseInitProvider` 且排除全部 Firebase Analytics/Measurement 依赖，仅在自建服务端下发公开的 4 项客户端参数时才动态初始化 `FirebaseOptions`；非 GMS 设备（如华为 / AOSP / GrapheneOS）优雅降级、零崩溃。
+- **Android E2EE**：基于硬件 `AndroidKeyStore` AES-GCM 与 Argon2id 双槽封装本地密钥；加密图片预览全程在内存中解码渲染（零明文写盘），锁定空间时立即撤销全部 `FileProvider` 临时授权并清空导出缓存。
 
-### 明文空间的 iOS 快捷指令
+### macOS 13+
+两份 macOS 归档最低支持 `MACOSX_DEPLOYMENT_TARGET=13.0`，采用由内向外 ad-hoc 签名（未经 Apple 公证）。首次启动如遇 Gatekeeper 提示，请在**系统设置 → 隐私与安全 → 安全性**点击 **仍要打开**。由于 `kSecUseDataProtectionKeychain` 需要带钥匙串权限的正式签名，未签名构建会自动回退至 Argon2id 口令槽解锁。
 
-签发令牌的桌面设备和 iPhone 都需要信任 HTTPS 证书，且证书须匹配访问的主机名。默认自签名证书只覆盖 `localhost`，仅信任它仍无法匹配局域网 IP。手机访问时请使用受信任且匹配主机名的证书，或在桥接服务前配置使用此类证书的 HTTPS 反向代理。原生客户端继续使用已固定公钥指纹的服务端地址。
+## 端到端加密（E2EE）
 
-在已配对的 Unix 桌面上，将 `BASE_URL` 替换成自己的可信服务地址。下列 Bash 示例从明文配置的设备文件读取第 5 个字段作为设备令牌，仅用于调用 `POST /v1/devices/bridge-token`。
+可在首次引导向导、设置页或通过 `sc-server --encrypted` 创建独立的端到端加密空间。加密空间与明文空间物理隔离，采用 Ed25519 设备签名、RFC 9180 HPKE（X25519）密钥轮换、每条记录独立随机 DEK 与 64 KiB XChaCha20-Poly1305 流式附件加密。
 
-```bash
-BASE_URL=https://clip.example.org
-bridge_json=$(
-  set -eu
-  read -r endpoint space device pin device_token < "${SC_HOME:-$HOME/.syncclip}/device"
-  printf 'Authorization: Bearer %s\n' "$device_token" |
-    curl -fsS -X POST -H @- "$BASE_URL/v1/devices/bridge-token"
-)
-```
+- **双槽密钥封装**：随机 256-bit `LocalVaultKey` 同时由系统钥匙串（槽 1）与 Argon2id 口令 KEK（槽 2）独立封装；修改口令或开关“本机记住密钥”**无需重写加密数据库**。普通成员可用 OS 钥匙串零口令自动解锁；唯一空间管理员强制保留口令兜底。
+- **恢复码边界**：Bech32m 恢复码用于恢复各代加密剪贴板内容；管理员签名身份需单独妥善保管口令或管理员设备以保留成员审批与轮换权限。
+- **服务端清理兼容**：加密空间支持不解密前提下的原子永久删除（`PurgeItems`）与空间保留策略；目录同步与 iOS 快捷指令桥接保持明文空间专用。
 
-`$bridge_json` 中的私密 JSON 响应包含 `token` 和 `device_id`。只把返回的桥接 `token` 传给快捷指令，在“**获取 URL 内容**”中设置 `Authorization: Bearer <bridge-token>`。保留 `device_id`，以便日后用桌面设备令牌调用 `POST /v1/devices/{device_id}/revoke` 撤销授权。
+## 自托管多账号服务端、轻量 WebUI 与可选推送
 
-- **上传**使用 `POST /bridge/v1/clipboard`。直接发送不超过 4 MiB 的原始请求体，`Content-Type` 使用 `text/plain`（UTF-8）、`image/png`、`image/jpeg`、`image/gif` 或 `image/webp`。暂不支持上传任意文件。
-- **读取**当前文本、图片或单文件的原始内容使用 `GET /bridge/v1/current?format=raw`。`GET /bridge/v1/current` 返回 JSON，其中包含内联文本或相对路径 `attachment_url`。下载附件时使用同一桥接令牌。
-
-## 桌面端加密空间
-
-用新数据目录启动 `sc-server --encrypted`，已有明文空间无法原地转换。两台局域网客户端可使用下面的配置，请替换示例地址。如果已有明文服务在运行，使用不同的端口。
+使用静态 musl `FROM scratch` 镜像（**10.69 MiB**，非特权用户 `65532:65532`）部署单容器多账号服务：
 
 ```sh
-SC_SERVER_DIR=./private-space SC_LISTEN=0.0.0.0:8766 SC_ENDPOINT=192.168.1.20:8766 \
-  SC_PAIR_CODES=2 sc-server --encrypted
+docker build -f packaging/docker/Dockerfile -t syncclipboard-server .
+docker run --rm \
+  -p 8765:8765 \
+  -p 127.0.0.1:8766:8766 \
+  -e SC_LISTEN=0.0.0.0:8765 \
+  -e SC_ENDPOINT=sync.example.org:8765 \
+  -e SC_WEBUI_LISTEN=0.0.0.0:8766 \
+  -e SC_WEBUI_BEHIND_PROXY=1 \
+  -e SC_ADMIN_USER=admin \
+  -e SC_ADMIN_PASSWORD='change-me-strong-password' \
+  -e SC_INSTANCE_QUOTA_BYTES=10737418240 \
+  -v syncclip-data:/data \
+  syncclipboard-server
 ```
 
-在每个客户端终端执行 `export SC_HOME="$HOME/.syncclip-private"`。两台设备分别使用不同的邀请（`INVITE_A` 和 `INVITE_B`）。示例使用 Linux 的 `systemd-ask-password`。其他桌面平台可用密码管理器通过标准输入传入本机口令。
+- **严格端口隔离**：同步端口 `8765` 仅运行 `SyncClip vNext`（TLS 1.3 + SPKI Pin + 全局 `Origin -> 403`）。零构建嵌入式 WebUI（裸体积 `<36 KiB` / gzip `<13.5 KiB`）仅通过可选环境变量 `SC_WEBUI_LISTEN` 开启，非回环地址强制要求 TLS 或显式声明 `SC_WEBUI_BEHIND_PROXY=1`。WebUI 仅提供控制面管理（多账号、单账号逻辑配额与实例物理配额及 `507` 拦截、保留策略、动态二维码邀请、设备吊销、iOS Bridge 令牌、GC 与用量对账），绝不接触剪贴板正文或 E2EE 私钥。
+- **可选自托管 Android 推送**：本项目**不运营任何官方公共推送中继**。需要 Android Doze 后台唤醒的自托管用户，可直接在 `sc-server` 配置自己的免费 Firebase 项目（`FcmDirect`，零 Firebase Admin SDK），或自行部署仓库附带的 Cloudflare Worker 模板 [tools/sc-push-relay/](tools/sc-push-relay/README.md)（`FcmRelay`）。全部唤醒载荷严格无正文（固定 `{"v":"1","type":"sync"}`，高优先级，60s TTL）。
+- 完整环境变量、多账号管理与双层配额说明见 [packaging/docker/deploy.md](packaging/docker/deploy.md)。
 
-**设备 A** 创建空间。请离线备份恢复码，并通过可信渠道将 A 输出的 `signing=` 公钥交给 B。
+## CLI 速查
 
-```sh
-systemd-ask-password 'Local passphrase' | scd vault create "$INVITE_A"
-systemd-ask-password 'Local passphrase' | scd vault recovery
-```
-
-**设备 B** 将收到的公钥作为 `A_SIGNING` 加入，并把输出的 `device=` 标识交给 A 核对。
-
-```sh
-systemd-ask-password 'Local passphrase' | scd vault join "$INVITE_B" "$A_SIGNING"
-```
-
-**设备 A** 核对标识后批准 B 加入。
-
-```sh
-systemd-ask-password 'Local passphrase' | scd vault admit "$B_DEVICE"
-```
-
-**各桌面设备**解锁配置后即启动守护进程。请用相同 `SC_HOME` 的另一终端执行 CLI 命令。
-
-```sh
-systemd-ask-password 'Local passphrase' | scd vault unlock
-```
-
-撤销 B 时，A 可执行 `systemd-ask-password 'Local passphrase' | scd vault revoke "$B_DEVICE"`。该操作为后续内容轮换空间密钥。被撤销设备已经取得的数据和密钥仍保留在该设备上。
-
-客户端使用 Ed25519 签名和 HPKE 轮换并分发空间密钥。客户端对本地历史和待发记录进行密封，使用 XChaCha20-Poly1305 以 64 KiB 分块加密附件，并在内存中检索加密历史。服务端仍能看到设备公钥、时间戳和密文长度等元数据。系统剪贴板、终端输出和导出文件可能包含明文。加密空间暂不支持目录同步、快捷指令桥接、历史编辑和依赖 worker 的预览。详见[加密设计与限制](docs/milestone-5.md)。
+桌面全功能同样支持命令行自动化：
+- `scd daemon [--builtin-server]` / `scd stop` / `scd status` / `scd pair <URI>`
+- `scd push <text>` / `scd pull` / `scd search <query>` / `scd push-file <path>` / `scd pull-file <dir>` / `scd push-dir <dir>` / `scd pull-dir <dir>`
+- `scd vault create | join | admit | unlock | rotate | revoke | recovery | recover | info`
+- `sc-server invite --home <dir> --endpoint <host:port>`（服务端运行期间也可离线动态签发 `v=2` 邀请）
 
 ## 系统架构
 
 ```mermaid
 flowchart LR
-    UI["GTK4 / Win32 / AppKit"] <-->|IPC| D["scd"]
+    UI["Win32/D2D · GTK4 · Swift/AppKit"] <-->|IPC| D["scd"]
     D <-->|jobs| W["sc-worker"]
-    D -.->|"--builtin-server"| S["sc-server"]
-    D <-->|WSS + HTTPS| S
-    A["Android"] <-->|JNI| R["sc-ffi-android"]
-    R <-->|WSS + HTTPS| S
-    I["iOS Shortcuts"] <-->|HTTPS| S
+    D -.->|"--supervised CBOR"| S["sc-server :8765"]
+    D <-->|WSS + HTTPS TLS 1.3| S
+    A["Android Compose / Quick Entry"] <-->|JNI| R["sc-ffi-android"]
+    R <-->|WSS + HTTPS TLS 1.3| S
+    S -.->|"可选无正文唤醒"| F["自托管 FCM / Worker"]
+    B["管理浏览器"] <-->|可选 SC_WEBUI_LISTEN| S
+    I["iOS 快捷指令（明文）"] <-->|HTTPS| S
 ```
 
-- **桌面进程**　`scd` 负责同步和剪贴板集成，不包含历史面板或图像编解码库。macOS 版链接系统 AppKit 来使用 `NSPasteboard` 和 `NSWorkspace`。原生面板共用 `sc-ui-core`。Swift 通过 `sc-ffi-ui` 接入，该桥接库不包含数据库或 HTTP 客户端。
-- **历史记录**　`sc-core` 协调本地变更和远端事件，`sc-client` 负责重连和追平服务端进度。明文空间使用 SQLite FTS5 检索。桌面面板通过 `sc-ipc` 使用 Unix 域套接字或 Windows 命名管道与守护进程通信。CI 检查[各 crate 的依赖边界](.github/scripts/check-dependencies.sh)。
-- **媒体处理**　`sc-worker` 按需启动，负责图像转码、缩略图和 HTML 清洗。解码前会检查像素尺寸和内存需求。Linux 用 `RLIMIT_AS` 对地址空间设置 256 MiB 硬限，Windows 用 Job Object 对进程内存设置 256 MiB 硬限。macOS 依赖解码前的像素和内存准入检查，未设置对应的操作系统硬限。
-- **Android**　Compose 只用于 `ui-main`，原生快捷入口位于 `quick-entry`。分享入口从 `ParcelFileDescriptor` 分离出原始文件描述符（Raw FD），由 Rust 流式写入内容寻址存储，避免将整个文件载入 Java 或 JNI 堆。
-- **同步**　配对时根据邀请链接中的 SPKI SHA-256 摘要固定 TLS 1.3 服务端公钥。CBOR 事件通过 WSS 传输。HTTPS 负责 BLAKE3 内容寻址对象、大文件的 2 MiB 分块上传和 HTTP Range 续传。内置服务使用独立存储，在 Unix 上可通过 reflink 或硬链接复用已校验的本地对象，无法复用时回退到复制。
-- **目录**　`TreeManifest` 为每层目录保存一份清单。客户端分页探测对象是否存在，每页最多 4,096 个 ID，跳过已知子树并上传缺失对象。一次 `POST /v1/trees/{root}/plan` 请求返回包含清单和叶块 ID 的闭包计划。缺失的叶块内容随后单独下载。
+CI 通过 [check-dependencies.sh](.github/scripts/check-dependencies.sh) 与 [check-android.sh](.github/scripts/check-android.sh) 严格守护依赖隔离：`sc-model` 零 I/O、`sc-core` 零 Tokio/HTTP/GUI、`sc-ipc` 默认零 Tokio、`sc-ui-core`/`sc-ffi-ui` 零数据库/TLS/媒体编解码、`scd` 零 GUI/媒体/OpenSSL、`sc-server` 零 `sc-ipc`/Firebase Admin SDK/OpenSSL/GUI，Android `:quick-entry` 与 `:push-fcm` 零 Compose。
 
-## 实测数据
+## 实测数据（`v1.1.0`）
 
-### 回环延迟
-
-[里程碑 5](docs/milestone-5.md) 在提交 `32f6cef` 上采样，环境为 Ubuntu 26.04.1 x86_64、Intel Core i9-14900K、Rust 1.101.0 Release 构建和本地 ext4。两台客户端和服务端位于同一进程，共用单线程 Tokio 运行时，经 `127.0.0.1` 进行真实 TCP、TLS 1.3、WSS 和 HTTPS 回环通信。测试关闭同机 CAS 共享。每组独立启动 10 次，每次预热 1 次后计时 10 次，共 100 个样本。
-
-| 场景 | P50 | P95 | P99 |
+### Linux 已连接空载 RSS（`tests/idle.py`，20 次采样中位数）
+| 进程 | 明文模式 | 加密模式 | 目标门禁 |
 | --- | ---: | ---: | ---: |
-| 明文短文本 | 0.982 ms | 1.524 ms | 2.721 ms |
-| 加密短文本 | 0.928 ms | 1.283 ms | 1.566 ms |
-| 明文 3840 × 2160 PNG（1,768,279 字节） | 44.701 ms | 72.954 ms | 123.766 ms |
-| 加密 8 MiB 文件 | 181.859 ms | 287.697 ms | 310.526 ms |
+| `scd` | **9.73 MiB** | **10.13 MiB** | < 10.5 MiB |
+| `sc-server` | **7.95 MiB** | **7.88 MiB** | < 9.0 MiB |
 
-短文本和 PNG 计时截止于接收端发出写入事件，不含系统剪贴板写入。文件计时包含加密、传输、解密和导出。结果不含跨主机网络延迟和界面渲染。两组短文本中位数的微小差异不足以推断加密开销。可查阅[排序后的样本](docs/milestone-5-samples.csv)。
-
-### Linux 已连接空载 RSS
-
-同一提交下运行 `scd daemon --mock` 或 `scd vault unlock --mock`，历史为空，独立服务端只有一个在线客户端。空闲 3 秒后，[测量脚本](tests/idle.py)每 250 毫秒采集一次 `VmRSS`，取 20 次中位数。未计入桌面集成、历史面板、worker 和解锁瞬时峰值。
-
-| 进程 | 明文 | 加密 |
+### 发行产物体积
+| 产物 | 实测体积 | 预算门禁 |
 | --- | ---: | ---: |
-| `scd` | **9.60 MiB** | **9.56 MiB** |
-| `sc-server` | 8.21 MiB | 8.20 MiB |
+| `sc-ui-win.exe`（Windows GNU Release） | **783.0 KiB** | < 800 KiB |
+| `sc-ui-linux`（Linux GTK4 Release） | **783.0 KiB** | < 950 KiB |
+| 嵌入式 WebUI（`index.html` + `app.css` + `app.js`） | **34.5 KiB** 裸 / **12.9 KiB** gzip | < 60 KiB / < 25 KiB |
+| `sc-server` `FROM scratch` Docker 镜像 | **10.69 MiB** | < 12 MiB |
+| `app-release-unsigned.apk`（Android arm64） | **9.78 MiB** | — |
 
-### 历史构建体积
-
-下表是里程碑 5 复审修复后记录的本地文件体积。桌面文件不含系统动态库。Windows 样本由 Linux 使用 MinGW GNU 交叉构建，正式 Windows Release 使用 MSVC。Android 样本未签名。签名 APK 和归档的实际体积随构建而变化。
-
-| 平台 | 文件 | 体积 |
-| --- | --- | ---: |
-| Linux x86_64 | `scd` / `sc-server` / `sc-worker` | 9.01 / 6.35 / 2.46 MiB |
-| Linux x86_64 | `sc-ui-linux` | 786 KiB |
-| Windows x86_64 | `scd.exe` / `sc-server.exe` / `sc-worker.exe` | 6.47 / 5.65 / 2.11 MiB |
-| Windows x86_64 | `sc-ui-win.exe` | 635.5 KiB |
-| Android arm64 | `app-release-unsigned.apk` | 8.47 MiB |
+回环同步延迟（Ubuntu x86_64 Release，真实 TCP/TLS 1.3/WSS/HTTPS，100 样本，见 `docs/milestone-5.md`）：明文短文本 **0.98 ms** P50、加密短文本 **0.93 ms** P50、4K PNG **44.7 ms** P50、加密 8 MiB 文件 **181.9 ms** P50。
 
 ## 从源码构建
 
-使用稳定版 Rust 和仓库中的 `Cargo.lock`，在仓库根目录执行命令。
+在仓库根目录使用稳定版 Rust（Edition 2024）与仓库锁定的 `Cargo.lock` 构建：
 
 | 平台 | 构建依赖 | 构建命令 |
 | --- | --- | --- |
-| Linux x86_64 | C 编译器、`pkg-config`、GTK 4.8+ 开发文件（Ubuntu 的 `libgtk-4-dev`） | `cargo build --release --locked -p scd -p sc-worker -p sc-server -p sc-ui-linux` |
-| Windows x86_64 | Rust MSVC、Visual Studio C++ Build Tools、PowerShell | `./packaging/windows/build.ps1` |
-| macOS 13+ | Xcode、Swift 5.9+、所选架构的 Rust 目标 | `bash packaging/macos/build.sh` |
-
-macOS 脚本默认使用 `uname -m`。要在 `target/` 下生成两份归档，可运行 CI 和正式发布共用的打包入口。
-
-```sh
-rustup target add x86_64-apple-darwin aarch64-apple-darwin
-bash packaging/macos/build.sh x86_64
-bash packaging/macos/build.sh arm64
-```
-
-**Android arm64** 在 Linux x86_64 上构建，需要 JDK 21、Gradle 9.5.0，且 `ANDROID_HOME` 指向安装了平台 36、Build Tools 36.0.0 和 NDK 28.2.13676358 的 SDK。构建未签名包时无需设置签名变量。
-
-```sh
-rustup target add aarch64-linux-android
-export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
-bash .github/scripts/android-native.sh
-bash .github/scripts/build-android.sh
-bash .github/scripts/check-android.sh platform/android/app/build/outputs/apk/release/app-release-unsigned.apk
-```
-
-本地签名构建通过环境变量提供 `ANDROID_KEYSTORE_PATH`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS` 和 `ANDROID_KEY_PASSWORD`。执行相同的构建命令。校验同目录中的 `app-release.apk` 时，请设置 `REQUIRE_SIGNED=1`。签名材料请保存在仓库之外。
+| Linux x86_64 | C 编译器、`pkg-config`、`libgtk-4-dev` | `cargo build --release --locked -p scd -p sc-worker -p sc-server -p sc-ui-linux` |
+| Windows x86_64 | Rust MSVC、VS C++ Build Tools、PowerShell | `./packaging/windows/build.ps1` |
+| macOS 13+ | Xcode、Swift 5.9+、对应 Rust 目标 | `bash packaging/macos/build.sh x86_64` / `arm64` |
+| Android arm64 | JDK 21、Gradle 9.5.0、Android SDK 36、NDK 28.2.13676358 | `bash .github/scripts/android-native.sh && bash .github/scripts/build-android.sh` |
 
 ## 相关文档
 
-- [架构设计](docs/architecture.md) · [贡献指南](CONTRIBUTING.md) · [更新日志](CHANGELOG.md) · [安全问题报告](SECURITY.md)
-- [核心同步](docs/milestone-1.md) · [媒体与传输](docs/milestone-2.md) · [历史与面板](docs/milestone-3.md) · [目录与 Android](docs/milestone-4.md) · [加密与实测](docs/milestone-5.md)
+- [架构设计](docs/architecture.md) · [v1.1 消费级路线图](docs/roadmap-v1.1-v1.4.md) · [Docker 与多账号部署](packaging/docker/deploy.md) · [可选自托管 FCM 中继](tools/sc-push-relay/README.md)
+- [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md) · [安全报告](SECURITY.md)
 
 ## 致谢与许可
 
-本项目受 [Jeric-X/SyncClipboard](https://github.com/Jeric-X/SyncClipboard) 和 [Jeric-X/syncclipboard-mobile](https://github.com/Jeric-X/syncclipboard-mobile) 启发，采用 [MIT 许可证](LICENSE)。
+受 [Jeric-X/SyncClipboard](https://github.com/Jeric-X/SyncClipboard) 和 [Jeric-X/syncclipboard-mobile](https://github.com/Jeric-X/syncclipboard-mobile) 启发，基于 [MIT 许可证](LICENSE) 开源。
