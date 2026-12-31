@@ -6,11 +6,16 @@ mod epochs;
 mod http;
 mod management;
 mod supervision;
-pub use management::offline_invite;
+pub use management::{create_space, offline_invite};
+#[cfg(test)]
+mod integration;
 mod policy;
+mod push;
+mod quota;
 mod snapshots;
 mod trees;
 mod uploads;
+mod web;
 mod ws;
 
 use anyhow::{Context, Result};
@@ -46,10 +51,36 @@ fn now_ms() -> i64 {
 }
 
 #[derive(Clone, Copy)]
-struct Device {
+struct Principal<S = SpaceId, D = DeviceId> {
+    account_id: i64,
+    space: S,
+    id: D,
+    permissions: Permissions,
     key_epoch: Option<u32>,
-    id: DeviceId,
-    space: SpaceId,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Permissions {
+    Admin,
+    User,
+    Manager,
+    Member,
+    Pending,
+    Bridge,
+}
+
+#[derive(Clone, Copy)]
+enum Revocation {
+    Device(DeviceId),
+    Account(i64),
+}
+impl Revocation {
+    fn affects(self, peer: Principal) -> bool {
+        match self {
+            Self::Device(id) => id == peer.id,
+            Self::Account(id) => id == peer.account_id,
+        }
+    }
 }
 
 // Integration tests can stop one request at a protocol boundary without
@@ -88,11 +119,15 @@ struct App {
     peer: Option<sc_storage::Cas>,
     space: SpaceId,
     listen_ip: std::net::IpAddr,
+    endpoint: String,
+    passwords: Arc<tokio::sync::Semaphore>,
     spki_pin: [u8; 32],
     encrypted: bool,
     attempts: Mutex<http::PairingLimit>,
     changes: broadcast::Sender<(SpaceId, u64, EventSeq, Bytes)>,
-    revoked: broadcast::Sender<DeviceId>,
+    revoked: broadcast::Sender<Revocation>,
+    quota: quota::Quota,
+    push: push::Push,
     stop: CancellationToken,
 }
 
@@ -112,6 +147,7 @@ impl App {
             let mut db = sc_storage::open(path)?;
             let tx = db.transaction_with_behavior(Immediate)?;
             uploads::protect_active(&tx, now)?;
+            quota::expire_grants(&tx, now)?;
             let marked = sc_storage::mark_in(&tx, now)?;
             tx.commit()?;
             Ok((marked, sc_storage::sweep_limited(&mut db, &cas, 500)?))
@@ -130,6 +166,8 @@ impl App {
 
 pub struct Server {
     pub address: SocketAddr,
+    pub web_address: Option<SocketAddr>,
+    _instance: fs::File,
     pub spki_sha256: [u8; 32],
     app: Arc<App>,
     task: JoinHandle<Result<()>>,
@@ -217,11 +255,27 @@ pub async fn run_with_peer(
     bind: SocketAddr,
     peer: Option<&Path>,
 ) -> Result<Server> {
-    start(root, bind, peer, false).await
+    start(
+        root,
+        bind,
+        peer,
+        false,
+        quota::configured()?,
+        push::Push::configured()?,
+    )
+    .await
 }
 
 pub async fn run_encrypted(root: impl AsRef<Path>, bind: SocketAddr) -> Result<Server> {
-    start(root, bind, None, true).await
+    start(
+        root,
+        bind,
+        None,
+        true,
+        quota::configured()?,
+        push::Push::configured()?,
+    )
+    .await
 }
 
 async fn start(
@@ -229,27 +283,41 @@ async fn start(
     bind: SocketAddr,
     peer: Option<&Path>,
     encrypted: bool,
+    limit: Option<u64>,
+    push: push::Push,
 ) -> Result<Server> {
     let root = root.as_ref();
     sc_storage::private_dir(root)?;
+    // Restart recovery can release incomplete request holds only after the
+    // previous listener stopped. Offline management still uses normal SQLite.
+    let instance = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join("server.lock"))?;
+    instance
+        .try_lock()
+        .context("server directory already in use")?;
     let listener = TcpListener::bind(bind).await?;
     let address = listener.local_addr()?;
     let (acceptor, spki_sha256) = tls(root).context("load server identity")?;
+    let web = web::Listener::configured(&acceptor).await?;
+    let web_address = web.as_ref().map(|l| l.socket.local_addr()).transpose()?;
     let mut db = sc_storage::open(root.join("server.db"))?;
     db::initialize(&mut db, encrypted)?;
-    // Preserve sessions created before upload completion receipts were added.
-    if !db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('uploads') WHERE name='completed')",
-        [],
-        |r| r.get::<_, bool>(0),
-    )? {
-        db.execute(
-            "ALTER TABLE uploads ADD COLUMN completed INTEGER NOT NULL DEFAULT 0
-             CHECK(completed IN (0,1))",
-            [],
-        )?;
-    }
-    let space = SpaceId(db.query_row("SELECT space_id FROM spaces", [], |r| r.get(0))?);
+    web::initialize(&mut db)?;
+    let (space, _) = db::primary(&db)?;
+    let cas_dir = if root.join("server-cas").is_dir() {
+        root.join("server-cas")
+    } else {
+        root.join("cas")
+    };
+    let cas = sc_storage::Cas::new(&cas_dir)?;
+    let quota = quota::Quota {
+        path: cas_dir,
+        limit,
+    };
+    quota::recover(&mut db, &cas)?;
     let app = Arc::new(App {
         #[cfg(feature = "test-barriers")]
         next_page: RequestBarrier::default(),
@@ -261,18 +329,22 @@ async fn start(
         verifiers: Arc::new(tokio::sync::Semaphore::new(2)),
         space,
         listen_ip: address.ip().to_canonical(),
+        endpoint: std::env::var("SC_ENDPOINT")
+            .ok()
+            .filter(|e| !e.trim().is_empty())
+            .unwrap_or_else(|| address.to_string()),
+        passwords: Arc::new(tokio::sync::Semaphore::new(2)),
         spki_pin: spki_sha256,
         encrypted,
-        cas: sc_storage::Cas::new(if root.join("server-cas").is_dir() {
-            root.join("server-cas")
-        } else {
-            root.join("cas")
-        })?,
+        cas,
+        quota,
+        push,
         attempts: Mutex::default(),
         changes: broadcast::channel(64).0,
         revoked: broadcast::channel(32).0,
         stop: CancellationToken::new(),
     });
+    push::Push::start(&app)?;
     let collector = app.clone();
     tokio::spawn(async move {
         loop {
@@ -285,52 +357,83 @@ async fn start(
             }
         }
     });
-    let routes = http::routes(app.clone());
-    let stop = app.stop.clone();
+    let sync = serve(
+        listener,
+        Some(acceptor),
+        http::routes(app.clone()),
+        app.stop.clone(),
+    );
+    let running = app.clone();
     let task = tokio::spawn(async move {
-        loop {
-            let (stream, peer) = tokio::select! {
-                _ = stop.cancelled() => return Ok(()),
-                accepted = listener.accept() => match accepted {
-                    Ok(peer) => peer,
-                    Err(error) => {
-                        eprintln!("accept: {error}");
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        continue;
-                    }
-                },
-            };
-            let _ = stream.set_nodelay(true);
-            #[cfg(target_os = "linux")]
-            let _ =
-                socket2::SockRef::from(&stream).set_tcp_user_timeout(Some(Duration::from_secs(8)));
-            let routes: Router = routes.clone().layer(Extension(peer.ip()));
-            let acceptor = acceptor.clone();
-            let stop = stop.clone();
-            tokio::spawn(async move {
-                let Ok(Ok(tls)) =
-                    tokio::time::timeout(Duration::from_secs(8), acceptor.accept(stream)).await
-                else {
-                    return;
-                };
-                let service = TowerToHyperService::new(routes);
-                let mut http = auto::Builder::new(TokioExecutor::new());
-                http.http1()
-                    .timer(TokioTimer::new())
-                    .header_read_timeout(Duration::from_secs(8));
-                tokio::select! {
-                    _ = stop.cancelled() => {},
-                    _ = http.serve_connection_with_upgrades(TokioIo::new(tls), service) => {},
-                }
-            });
+        if let Some(web) = web {
+            tokio::try_join!(sync, web.run(running, None))?;
+            Ok(())
+        } else {
+            sync.await
         }
     });
     Ok(Server {
+        _instance: instance,
         address,
+        web_address,
         spki_sha256,
         app,
         task,
     })
+}
+
+async fn serve(
+    listener: TcpListener,
+    acceptor: Option<TlsAcceptor>,
+    routes: Router,
+    stop: CancellationToken,
+) -> Result<()> {
+    loop {
+        let (stream, peer) = tokio::select! {
+            _ = stop.cancelled() => return Ok(()),
+            accepted = listener.accept() => match accepted {
+                Ok(peer) => peer,
+                Err(error) => {
+                    eprintln!("accept: {error}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            },
+        };
+        let _ = stream.set_nodelay(true);
+        #[cfg(target_os = "linux")]
+        let _ = socket2::SockRef::from(&stream).set_tcp_user_timeout(Some(Duration::from_secs(8)));
+        let routes: Router = routes.clone().layer(Extension(peer.ip()));
+        let acceptor = acceptor.clone();
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            if let Some(acceptor) = acceptor {
+                if let Ok(Ok(tls)) =
+                    tokio::time::timeout(Duration::from_secs(8), acceptor.accept(stream)).await
+                {
+                    connection(tls, routes, stop).await;
+                }
+            } else {
+                connection(stream, routes, stop).await;
+            }
+        });
+    }
+}
+
+async fn connection(
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    routes: Router,
+    stop: CancellationToken,
+) {
+    let service = TowerToHyperService::new(routes);
+    let mut http = auto::Builder::new(TokioExecutor::new());
+    http.http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(8));
+    tokio::select! {
+        _ = stop.cancelled() => {},
+        _ = http.serve_connection_with_upgrades(TokioIo::new(stream), service) => {},
+    }
 }
 
 #[cfg(test)]

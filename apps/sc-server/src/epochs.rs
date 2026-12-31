@@ -1,4 +1,4 @@
-use crate::{App, Device, http::failure, now_ms};
+use crate::{App, Principal, http::failure, now_ms};
 use axum::{
     Extension,
     body::{Body, to_bytes},
@@ -41,7 +41,7 @@ fn roster(db: &Connection, space: SpaceId) -> anyhow::Result<Roster> {
 
 pub async fn list(
     State(app): State<Arc<App>>,
-    Extension(peer): Extension<Device>,
+    Extension(peer): Extension<Principal>,
 ) -> Result<Vec<u8>, Status> {
     app.query(move |db| Ok(roster(db, peer.space)?.encode()?))
         .await
@@ -49,7 +49,7 @@ pub async fn list(
 }
 pub async fn get(
     State(app): State<Arc<App>>,
-    Extension(peer): Extension<Device>,
+    Extension(peer): Extension<Principal>,
     Path(epoch): Path<u32>,
 ) -> Result<Vec<u8>, Status> {
     app.query(move |db| {
@@ -67,7 +67,7 @@ pub async fn get(
 }
 pub async fn grant(
     State(app): State<Arc<App>>,
-    Extension(peer): Extension<Device>,
+    Extension(peer): Extension<Principal>,
     Path(epoch): Path<u32>,
 ) -> Result<Vec<u8>, Status> {
     app.query(move |db| {
@@ -86,7 +86,7 @@ pub async fn grant(
 
 pub async fn submit(
     State(app): State<Arc<App>>,
-    Extension(peer): Extension<Device>,
+    Extension(peer): Extension<Principal>,
     body: Body,
 ) -> Result<Status, Status> {
     let bytes = tokio::time::timeout(Duration::from_secs(8), to_bytes(body, CONTROL_LIMIT))
@@ -100,7 +100,7 @@ pub async fn submit(
         if result == Status::NO_CONTENT
             && let Some(id) = t.revoke
         {
-            let _ = revoked.send(id);
+            let _ = revoked.send(crate::Revocation::Device(id));
         }
         Ok(result)
     })
@@ -112,11 +112,14 @@ pub async fn submit(
 // token revocation. A losing candidate never changes either table.
 pub(super) fn apply(
     db: &mut Connection,
-    peer: Device,
+    peer: Principal,
     t: &EpochTransition,
     bytes: &[u8],
 ) -> anyhow::Result<Status> {
     let tx = db.transaction_with_behavior(Immediate)?;
+    if !crate::management::allowed(&tx, peer)? {
+        return Ok(Status::FORBIDDEN);
+    }
     let pk = tx.query_row(
         "SELECT signing FROM space_admin a JOIN device_keys k ON a.owner=k.device_id
          JOIN devices d ON d.device_id=a.owner WHERE a.space_id=? AND a.owner=? AND revoked_at IS NULL",

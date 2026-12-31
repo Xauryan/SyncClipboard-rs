@@ -1,8 +1,8 @@
 //! Scoped devices share the regular append transaction, receipts and WSS fan-out.
 use crate::{
-    App, Device, db, download,
+    App, Principal, db, download,
     http::{blob, failure},
-    now_ms,
+    now_ms, quota,
 };
 use axum::{
     Extension,
@@ -30,45 +30,53 @@ fn json_response(value: serde_json::Value) -> Response {
 
 pub async fn issue(
     State(app): State<Arc<App>>,
-    Extension(peer): Extension<Device>,
+    Extension(peer): Extension<Principal>,
 ) -> Result<Response, Status> {
-    let mut id = [0; 16];
-    let mut token = [0; 32];
-    getrandom::fill(&mut id).map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
-    getrandom::fill(&mut token).map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
-    let hash = *blake3::hash(&token).as_bytes();
     let issued = app
         .query(move |db| {
             let tx = db.transaction_with_behavior(Immediate)?;
-            let changed = tx.execute(
-                "UPDATE spaces SET membership_rev=membership_rev+1
-             WHERE space_id=? AND space_mode=0",
-                [peer.space.0],
-            )?;
-            if changed == 0 {
-                return Ok(false);
+            if !crate::management::allowed(&tx, peer)? {
+                return Ok(None);
             }
-            tx.execute(
-                "INSERT INTO devices VALUES (?,?,'Shortcuts',?,NULL)",
-                params![id, peer.space.0, hash],
-            )?;
-            tx.execute("INSERT INTO bridge_devices VALUES (?)", [id])?;
+            let result = issue_in(&tx, peer.space)?;
             tx.commit()?;
-            Ok(true)
+            Ok(result)
         })
         .await
-        .map_err(failure)?;
-    if !issued {
-        return Err(Status::FORBIDDEN);
+        .map_err(failure)?
+        .ok_or(Status::FORBIDDEN)?;
+    Ok(json_response(issued))
+}
+
+pub(super) fn issue_in(
+    tx: &rusqlite::Transaction<'_>,
+    space: sc_model::SpaceId,
+) -> anyhow::Result<Option<serde_json::Value>> {
+    let mut id = [0; 16];
+    let mut token = [0; 32];
+    getrandom::fill(&mut id)?;
+    getrandom::fill(&mut token)?;
+    let hash = *blake3::hash(&token).as_bytes();
+    if tx.execute(
+        "UPDATE spaces SET membership_rev=membership_rev+1 WHERE space_id=? AND space_mode=0",
+        [space.0],
+    )? == 0
+    {
+        return Ok(None);
     }
-    Ok(json_response(
+    tx.execute(
+        "INSERT INTO devices VALUES (?,?,'Shortcuts',?,NULL)",
+        params![id, space.0, hash],
+    )?;
+    tx.execute("INSERT INTO bridge_devices VALUES (?)", [id])?;
+    Ok(Some(
         json!({"device_id":hex::encode(id),"token":hex::encode(token)}),
     ))
 }
 
 pub async fn append(
     State(app): State<Arc<App>>,
-    Extension(peer): Extension<Device>,
+    Extension(peer): Extension<Principal>,
     request: Request,
 ) -> Result<Status, Status> {
     let content = request
@@ -87,35 +95,58 @@ pub async fn append(
             .filter(|m| m.compressed_media())
             .ok_or(Status::UNSUPPORTED_MEDIA_TYPE)?,
     };
-    let bytes = tokio::time::timeout(
-        Duration::from_secs(30),
-        to_bytes(request.into_body(), BLOB_LIMIT),
-    )
-    .await
-    .map_err(|_| Status::REQUEST_TIMEOUT)?
-    .map_err(|_| Status::PAYLOAD_TOO_LARGE)?;
+    let length = quota::length(request.headers(), BLOB_LIMIT)?;
+    let inline = mime == Mime::Text && length.is_some_and(|n| n <= INLINE_LIMIT as u64);
+    let ticket = if inline {
+        None
+    } else {
+        Some(quota::reserve(&app, peer, None, length, BLOB_LIMIT, None).await?)
+    };
+    let max = ticket.as_ref().map_or(INLINE_LIMIT, |t| t.limit);
+    let body =
+        tokio::time::timeout(Duration::from_secs(30), to_bytes(request.into_body(), max)).await;
+    let bytes = match body {
+        Ok(Ok(bytes))
+            if !bytes.is_empty()
+                && (mime != Mime::Text
+                    || (std::str::from_utf8(&bytes).is_ok() && !bytes.contains(&0)))
+                && (!mime.compressed_media() || image_size(mime, &bytes).is_some()) =>
+        {
+            bytes
+        }
+        other => {
+            let status = match other {
+                Err(_) => Status::REQUEST_TIMEOUT,
+                Ok(Err(_)) => ticket
+                    .as_ref()
+                    .map_or(Status::PAYLOAD_TOO_LARGE, |t| t.overflow),
+                _ => Status::UNPROCESSABLE_ENTITY,
+            };
+            if let Some(t) = ticket {
+                t.release(&app).await?;
+            }
+            return Err(status);
+        }
+    };
     let size = bytes.len() as u64;
-    if bytes.is_empty()
-        || (mime == Mime::Text && (std::str::from_utf8(&bytes).is_err() || bytes.contains(&0)))
-        || (mime.compressed_media() && image_size(mime, &bytes).is_none())
-    {
-        return Err(Status::UNPROCESSABLE_ENTITY);
-    }
     let payload = if mime == Mime::Text && bytes.len() <= INLINE_LIMIT {
+        if let Some(t) = ticket {
+            t.release(&app).await?;
+        }
         Payload::Inline(bytes.to_vec())
     } else {
         let id = BlobId::digest(&bytes);
         app.query(move |db| Ok(sc_storage::begin_upload(db, id, now_ms() / 1000)?))
             .await
             .map_err(failure)?;
-        let cas = app.cas.clone();
-        tokio::task::spawn_blocking(move || cas.put(id, &bytes[..]))
-            .await
-            .map_err(|_| Status::INTERNAL_SERVER_ERROR)?
-            .map_err(|e| failure(e.into()))?;
-        app.query(move |db| db::seal_leaf(db, peer.space, id))
-            .await
-            .map_err(failure)?;
+        quota::write(
+            &app,
+            peer,
+            id,
+            ticket.ok_or(Status::BAD_REQUEST)?,
+            move |cas| cas.put(id, &bytes[..]).map_err(|e| failure(e.into())),
+        )
+        .await?;
         Payload::BlobRef { id, size }
     };
     let mut op_id = OpId([0; 16]);
@@ -152,7 +183,7 @@ pub async fn append(
 
 pub async fn current(
     State(app): State<Arc<App>>,
-    Extension(peer): Extension<Device>,
+    Extension(peer): Extension<Principal>,
     request: Request,
 ) -> Result<Response, Status> {
     let item = app
@@ -207,7 +238,7 @@ pub async fn current(
 
 pub async fn attachment(
     State(app): State<Arc<App>>,
-    Extension(peer): Extension<Device>,
+    Extension(peer): Extension<Principal>,
     Path(hex): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, Status> {
@@ -242,7 +273,7 @@ pub async fn attachment(
 
 async fn serve(
     app: &Arc<App>,
-    peer: Device,
+    peer: Principal,
     id: BlobId,
     mime: Mime,
     headers: &HeaderMap,

@@ -1,12 +1,12 @@
 use crate::{
-    App, Device, db,
+    App, Principal, db,
     http::{blob, failure},
-    now_ms,
+    now_ms, quota,
 };
 use axum::{
     Extension,
     body::{Body, Bytes, to_bytes},
-    extract::{Path, State},
+    extract::{Path, Request, State},
     http::{StatusCode as Status, header},
     response::{IntoResponse, Response},
 };
@@ -35,18 +35,9 @@ fn cbor(data: Vec<u8>) -> Response {
 
 // Check again in the transaction: the request body and CAS work can outlive
 // a device's authorization or a change of space mode.
-fn permitted(db: &Connection, peer: Device) -> rusqlite::Result<bool> {
-    db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM devices JOIN spaces USING(space_id)
-        WHERE device_id=? AND space_id=? AND revoked_at IS NULL AND space_mode=0)",
-        params![peer.id.0, peer.space.0],
-        |r| r.get(0),
-    )
-}
-
 pub async fn have(
     State(app): State<Arc<App>>,
-    Extension(peer): Extension<Device>,
+    Extension(peer): Extension<Principal>,
     body: Body,
 ) -> Result<Response, Status> {
     let mut page =
@@ -54,7 +45,7 @@ pub async fn have(
     let data = app
         .query(move |db| {
             let tx = db.transaction_with_behavior(Immediate)?;
-            if !permitted(&tx, peer)? {
+            if !db::writable(&tx, peer)? {
                 return Ok(None);
             }
             let expires = now_ms() / 1000 + UPLOAD_TTL_SECS;
@@ -74,6 +65,8 @@ pub async fn have(
                     for id in std::mem::take(group) {
                         if pin.execute(params![expires, id.0, peer.space.0, role])? == 0 {
                             group.push(id);
+                        } else {
+                            tx.execute("UPDATE blob_spaces SET expires_at=max(expires_at,?) WHERE space_id=? AND blob_id=?",params![expires,peer.space.0,id.0])?;
                         }
                     }
                 }
@@ -111,20 +104,20 @@ pub fn summary(
 
 pub async fn seal_tree(
     State(app): State<Arc<App>>,
-    Extension(peer): Extension<Device>,
+    Extension(peer): Extension<Principal>,
     Path(hex): Path<String>,
-    body: Body,
+    req: Request,
 ) -> Result<Status, Status> {
-    seal(app, peer, blob(&hex)?, body, true).await
+    seal(app, peer, blob(&hex)?, req, true).await
 }
 
 pub async fn seal_chunks(
     State(app): State<Arc<App>>,
-    Extension(peer): Extension<Device>,
+    Extension(peer): Extension<Principal>,
     Path(hex): Path<String>,
-    body: Body,
+    req: Request,
 ) -> Result<Status, Status> {
-    seal(app, peer, blob(&hex)?, body, false).await
+    seal(app, peer, blob(&hex)?, req, false).await
 }
 
 // Keep only the metadata needed for the final transaction. A physical leaf
@@ -199,71 +192,73 @@ fn inspect(cas: &Cas, id: BlobId, data: &[u8], directory: bool) -> Result<Checke
 
 async fn seal(
     app: Arc<App>,
-    peer: Device,
+    peer: Principal,
     id: BlobId,
-    body: Body,
+    req: Request,
     directory: bool,
 ) -> Result<Status, Status> {
-    let data = read(
-        body,
-        if directory {
-            TREE_LIMIT
-        } else {
-            CHUNK_MANIFEST_LIMIT
-        },
-    )
-    .await?;
-    let cas = app.cas.clone();
-    let (data, checked) = tokio::task::spawn_blocking(move || {
-        inspect(&cas, id, &data, directory).map(|checked| (data, checked))
-    })
-    .await
-    .map_err(|_| Status::INTERNAL_SERVER_ERROR)??;
-
-    app.query(move |db| {
-        let tx = db.transaction_with_behavior(Immediate)?;
-        if !permitted(&tx, peer)? {
-            return Ok(Err(Status::FORBIDDEN));
-        }
-        sc_storage::begin_upload(&tx, id, now_ms() / 1000)?;
-        tx.commit()?;
-        Ok(Ok(()))
-    })
-    .await
-    .map_err(failure)??;
-    let cas = app.cas.clone();
-    tokio::task::spawn_blocking(move || cas.put(id, data.as_ref()))
+    let max = if directory {
+        TREE_LIMIT
+    } else {
+        CHUNK_MANIFEST_LIMIT
+    };
+    let length = quota::length(req.headers(), max)?;
+    let ticket = quota::reserve(&app, peer, Some(id), length, max, None).await?;
+    let checked = async {
+        let data = read(req.into_body(), ticket.limit)
+            .await
+            .map_err(|status| {
+                if status == Status::PAYLOAD_TOO_LARGE {
+                    ticket.overflow
+                } else {
+                    status
+                }
+            })?;
+        let cas = app.cas.clone();
+        tokio::task::spawn_blocking(move || {
+            inspect(&cas, id, &data, directory).map(|checked| (data, checked))
+        })
         .await
         .map_err(|_| Status::INTERNAL_SERVER_ERROR)?
-        .map_err(|e| failure(e.into()))?;
-
-    app.query(move |db| finish(db, peer, id, directory, checked))
-        .await
-        .map_err(failure)
+    }
+    .await;
+    let (data, checked) = match checked {
+        Ok(pair) => pair,
+        Err(status) => {
+            ticket.release(&app).await?;
+            return Err(status);
+        }
+    };
+    quota::publish(
+        &app,
+        peer,
+        id,
+        ticket,
+        move |cas| cas.put(id, data.as_ref()).map_err(|e| failure(e.into())),
+        move |tx, bytes| finish(tx, peer, id, directory, checked, bytes),
+    )
+    .await
 }
 
 // This phase only touches SQLite. A stale preflight cannot revive a child
 // marked for deletion or publish a reference from another space.
 fn finish(
-    db: &mut Connection,
-    peer: Device,
+    tx: &rusqlite::Transaction<'_>,
+    peer: Principal,
     id: BlobId,
     directory: bool,
     mut checked: Checked,
+    bytes: u64,
 ) -> anyhow::Result<Status> {
-    let tx = db.transaction_with_behavior(Immediate)?;
-    if !permitted(&tx, peer)? {
-        return Ok(Status::FORBIDDEN);
-    }
     for &child in &checked.edges {
-        if !db::sealed(&tx, peer.space, child)? {
+        if !db::sealed(tx, peer.space, child)? {
             return Ok(Status::CONFLICT);
         }
     }
     for content in checked.references {
         let child = content.id();
         let directory = matches!(content, TreeContent::Subtree(_));
-        let Some(sub) = summary(&tx, peer.space, child, directory)? else {
+        let Some(sub) = summary(tx, peer.space, child, directory)? else {
             return Ok(Status::CONFLICT);
         };
         if checked.size.add_entry(sub).is_err() {
@@ -271,8 +266,8 @@ fn finish(
         }
         checked.edges.insert(child);
     }
-    sc_storage::seal_manifest_in(&tx, id, &checked.edges.into_iter().collect::<Vec<_>>())?;
-    db::grant(&tx, peer.space, id)?;
+    sc_storage::seal_manifest_in(tx, id, &checked.edges.into_iter().collect::<Vec<_>>())?;
+    db::grant(tx, peer.space, id, bytes)?;
     let size = checked.size;
     tx.execute(
         "INSERT OR IGNORE INTO tree_nodes(space_id,blob_id,directory,logical_bytes,entries,depth)
@@ -286,13 +281,12 @@ fn finish(
             size.depth as i64
         ],
     )?;
-    tx.commit()?;
     Ok(Status::NO_CONTENT)
 }
 
 pub async fn plan(
     State(app): State<Arc<App>>,
-    Extension(peer): Extension<Device>,
+    Extension(peer): Extension<Principal>,
     Path(hex): Path<String>,
     body: Body,
 ) -> Result<Response, Status> {
@@ -301,13 +295,18 @@ pub async fn plan(
         TreeRequest::decode(&read(body, KNOWN_LIMIT).await?).map_err(|_| Status::BAD_REQUEST)?;
     app.query(move |db| {
         let tx = db.transaction_with_behavior(Immediate)?;
-        if !permitted(&tx, peer)? {
+        if !db::writable(&tx, peer)? {
             return Ok(Err(Status::FORBIDDEN));
         }
         if summary(&tx, peer.space, id, true)?.is_none() {
             return Ok(Err(Status::NOT_FOUND));
         }
-        sc_storage::begin_upload(&tx, id, now_ms() / 1000)?;
+        let now = now_ms() / 1000;
+        sc_storage::begin_upload(&tx, id, now)?;
+        tx.execute(
+            "UPDATE blob_spaces SET expires_at=max(expires_at,?) WHERE space_id=? AND blob_id=?",
+            params![now + UPLOAD_TTL_SECS, peer.space.0, id.0],
+        )?;
         tx.commit()?;
         Ok(Ok(()))
     })
@@ -391,7 +390,9 @@ mod tests {
         let cas = Cas::new(tmp.path())?;
         let mut db = sc_storage::open(tmp.path().join("server.db"))?;
         db::initialize(&mut db, false)?;
-        let peer = Device {
+        let peer = Principal {
+            account_id: 1,
+            permissions: crate::Permissions::Manager,
             key_epoch: None,
             id: DeviceId([1; 16]),
             space: SpaceId(db.query_row("SELECT space_id FROM spaces", [], |r| r.get(0))?),
@@ -402,7 +403,10 @@ mod tests {
         )?;
         let child = cas.import(&b"data"[..])?;
         sc_storage::begin_upload(&db, child, 0)?;
-        db::seal_leaf(&mut db, peer.space, child)?;
+        let tx = db.transaction()?;
+        sc_storage::seal_in(&tx, child, &[])?;
+        db::grant(&tx, peer.space, child, 4)?;
+        tx.commit()?;
         let data = sc_protocol::encode_tree(&TreeManifest {
             entries: vec![TreeEntry::new(
                 vec!["file".into()],
@@ -418,7 +422,14 @@ mod tests {
         cas.put(root, data.as_slice())?;
         assert_eq!(sc_storage::mark(&mut db, UPLOAD_TTL_SECS)?, 1);
         assert_eq!(
-            finish(&mut db, peer, root, true, checked)?,
+            finish(
+                &db.transaction()?,
+                peer,
+                root,
+                true,
+                checked,
+                data.len() as u64
+            )?,
             Status::CONFLICT
         );
         assert!(!db::sealed(&db, peer.space, root)?);

@@ -1,6 +1,19 @@
--- One space per installation. Its random ID is also the pairing SID.
+-- Account 1 owns pre-upgrade spaces and the CLI's original pairing SID.
+CREATE TABLE IF NOT EXISTS accounts (
+    account_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL UNIQUE,
+    password_hash TEXT,
+    role TEXT NOT NULL DEFAULT 'user' CHECK(role IN ('admin','user')),
+    disabled INTEGER NOT NULL DEFAULT 0 CHECK(disabled IN (0,1)),
+    quota_bytes INTEGER CHECK(quota_bytes>=0)
+);
+INSERT INTO accounts(account_id,username,role) SELECT 1,'admin','admin'
+    WHERE NOT EXISTS(SELECT 1 FROM accounts);
+
+
 CREATE TABLE IF NOT EXISTS spaces (
     space_id BLOB PRIMARY KEY CHECK(length(space_id)=16),
+    account_id INTEGER NOT NULL DEFAULT 1 REFERENCES accounts,
     space_mode INTEGER NOT NULL DEFAULT 0 CHECK(space_mode IN (0,1)),
     space_epoch INTEGER NOT NULL DEFAULT 1,
     event_seq INTEGER NOT NULL DEFAULT 0,
@@ -95,6 +108,7 @@ CREATE TABLE IF NOT EXISTS snapshots (
 CREATE TABLE IF NOT EXISTS blob_spaces (
     blob_id BLOB NOT NULL REFERENCES blobs ON DELETE CASCADE,
     space_id BLOB NOT NULL REFERENCES spaces,
+    expires_at INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(blob_id, space_id)
 ) WITHOUT ROWID;
 
@@ -147,7 +161,62 @@ CREATE TABLE IF NOT EXISTS space_policies (
     protect_pinned INTEGER NOT NULL DEFAULT 1,
     policy_rev INTEGER NOT NULL DEFAULT 1
 ) WITHOUT ROWID;
-CREATE TRIGGER IF NOT EXISTS new_space_policy AFTER INSERT ON spaces WHEN NEW.space_mode=0
+
+CREATE TABLE IF NOT EXISTS default_policy (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    enabled INTEGER NOT NULL,
+    max_items INTEGER NOT NULL,
+    retention_days INTEGER NOT NULL,
+    trash_days INTEGER NOT NULL,
+    protect_starred INTEGER NOT NULL,
+    protect_pinned INTEGER NOT NULL,
+    policy_rev INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO default_policy VALUES(1,1,5000,90,7,1,1,1);
+DROP TRIGGER IF EXISTS new_space_policy;
+CREATE TRIGGER new_space_policy AFTER INSERT ON spaces
 BEGIN
-    INSERT INTO space_policies(space_id,enabled) VALUES(NEW.space_id,1);
+    INSERT INTO space_policies SELECT NEW.space_id,enabled,max_items,retention_days,trash_days,
+        protect_starred,protect_pinned,1 FROM default_policy;
+END;
+
+-- sc-storage owns blobs (including positional INSERTs). Virtual chunked
+-- parents have no CAS file. Their children carry the stored bytes.
+CREATE TABLE IF NOT EXISTS blob_sizes (
+    blob_id BLOB PRIMARY KEY REFERENCES blobs ON DELETE CASCADE,
+    bytes INTEGER NOT NULL CHECK(bytes>=0)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS grants_by_space ON blob_spaces(space_id,blob_id);
+
+-- A resumable manifest owns one hold per distinct missing chunk. Other
+-- requests have a short, independent lifetime, even after a lost connection.
+CREATE TABLE IF NOT EXISTS reservations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id BLOB NOT NULL REFERENCES devices ON DELETE CASCADE,
+    upload_id BLOB REFERENCES uploads ON DELETE CASCADE,
+    blob_id BLOB,
+    bytes INTEGER NOT NULL CHECK(bytes>=0),
+    expires_at INTEGER,
+    UNIQUE(upload_id,blob_id)
+);
+CREATE INDEX IF NOT EXISTS uploads_by_expiry ON uploads(expires_at);
+CREATE INDEX IF NOT EXISTS holds_by_expiry ON reservations(expires_at) WHERE expires_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS holds_by_device ON reservations(device_id);
+CREATE INDEX IF NOT EXISTS holds_by_blob ON reservations(blob_id) WHERE upload_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS push_tokens (
+    device_id BLOB PRIMARY KEY REFERENCES devices ON DELETE CASCADE,
+    token TEXT NOT NULL,
+    fid TEXT
+) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS revoke_access AFTER UPDATE OF revoked_at ON devices
+WHEN NEW.revoked_at IS NOT NULL
+BEGIN
+    DELETE FROM push_tokens WHERE device_id=NEW.device_id;
+    DELETE FROM uploads WHERE device_id=NEW.device_id;
+    DELETE FROM reservations WHERE device_id=NEW.device_id;
+    DELETE FROM snapshot_leases WHERE lease_id IN
+        (SELECT lease_id FROM snapshots WHERE device_id=NEW.device_id);
+    UPDATE pairing_codes SET revoked_at_ms=NEW.revoked_at WHERE issued_by=NEW.device_id
+        AND consumed_at_ms IS NULL AND revoked_at_ms IS NULL;
 END;

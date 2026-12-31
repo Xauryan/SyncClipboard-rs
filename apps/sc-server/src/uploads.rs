@@ -1,7 +1,7 @@
 use crate::{
-    App, Device,
+    App, Principal,
     http::{failure, store},
-    now_ms,
+    now_ms, quota,
 };
 use axum::{
     Extension,
@@ -27,16 +27,39 @@ struct Session {
 
 impl Session {
     // Pin even the chunks skipped by the uploader until this session expires.
-    fn plan(&self, db: &Connection, peer: Device, expires: i64) -> anyhow::Result<UploadPlan> {
+    fn plan(
+        &self,
+        db: &Connection,
+        device: sc_model::DeviceId,
+        space: sc_model::SpaceId,
+        expires: i64,
+    ) -> anyhow::Result<UploadPlan> {
         let mut pin = db.prepare(
             "UPDATE blobs SET lease_expires_at=max(lease_expires_at,?)
             WHERE blob_id=?2 AND state=1 AND EXISTS (
                 SELECT 1 FROM blob_spaces WHERE blob_id=?2 AND space_id=?3)",
         )?;
+        let mut hold = db.prepare(
+            "INSERT OR IGNORE INTO reservations(device_id,upload_id,blob_id,bytes) VALUES(?,?,?,?)",
+        )?;
+        let mut grant = db.prepare(
+            "UPDATE blob_spaces SET expires_at=max(expires_at,?) WHERE space_id=? AND blob_id=?",
+        )?;
         let mut missing_chunks = Vec::new();
         for (index, chunk) in self.manifest.chunks().iter().enumerate() {
-            if pin.execute(params![expires, chunk.0, peer.space.0])? == 0 {
+            if pin.execute(params![expires, chunk.0, space.0])? == 0 {
+                hold.execute(params![
+                    device.0,
+                    self.id,
+                    chunk.0,
+                    self.manifest.chunk_len(index).map(|n| n as i64)
+                ])?;
                 missing_chunks.push(index);
+            } else {
+                // Keep a zero-byte pin until completion so purging a shared
+                // parent cannot remove a part already skipped by this client.
+                hold.execute(params![device.0, self.id, chunk.0, 0])?;
+                grant.execute(params![expires, space.0, chunk.0])?;
             }
         }
         Ok(UploadPlan {
@@ -44,6 +67,28 @@ impl Session {
             missing_chunks,
         })
     }
+}
+
+pub(super) fn recover(tx: &rusqlite::Transaction<'_>) -> anyhow::Result<()> {
+    let mut active = tx.prepare(
+        "SELECT upload_id,blob_id,manifest,expires_at,device_id,space_id
+         FROM uploads JOIN devices USING(device_id) WHERE NOT completed",
+    )?;
+    let mut rows = active.query([])?;
+    while let Some(row) = rows.next()? {
+        let session = Session {
+            id: row.get(0)?,
+            blob: BlobId(row.get(1)?),
+            manifest: decode_chunks(row.get_ref(2)?.as_blob()?)?,
+        };
+        session.plan(
+            tx,
+            sc_model::DeviceId(row.get(4)?),
+            sc_model::SpaceId(row.get(5)?),
+            row.get(3)?,
+        )?;
+    }
+    Ok(())
 }
 
 fn response(plan: UploadPlan) -> Result<Response, Status> {
@@ -56,7 +101,7 @@ fn response(plan: UploadPlan) -> Result<Response, Status> {
 
 pub async fn create(
     State(app): State<Arc<App>>,
-    Extension(peer): Extension<Device>,
+    Extension(peer): Extension<Principal>,
     body: Body,
 ) -> Result<Response, Status> {
     let bytes = timeout(Duration::from_secs(8), to_bytes(body, CHUNK_MANIFEST_LIMIT))
@@ -64,17 +109,22 @@ pub async fn create(
         .map_err(|_| Status::REQUEST_TIMEOUT)?
         .map_err(|_| Status::PAYLOAD_TOO_LARGE)?;
     let req = UploadRequest::decode(&bytes).map_err(|_| Status::BAD_REQUEST)?;
+    let quota = app.quota.clone();
     let plan = app
         .query(move |db| {
             let tx = db.transaction_with_behavior(Immediate)?;
             if !crate::db::writable(&tx, peer)? {
-                return Ok(None);
+                return Ok(Err(Status::CONFLICT));
             }
-            let expires = now_ms() / 1000 + UPLOAD_TTL_SECS;
+            let now = now_ms() / 1000;
+            quota::expire(&tx, now)?;
+            let expires = now + UPLOAD_TTL_SECS;
+            tx.execute(
+                "DELETE FROM uploads WHERE device_id=? AND blob_id=?",
+                params![peer.id.0, req.blob_id.0],
+            )?;
             let id = tx.query_row(
                 "INSERT INTO uploads(device_id,blob_id,manifest,expires_at) VALUES (?,?,?,?)
-                 ON CONFLICT(device_id,blob_id) DO UPDATE SET upload_id=randomblob(16),
-                 manifest=excluded.manifest,expires_at=excluded.expires_at,completed=0
                  RETURNING upload_id",
                 params![
                     peer.id.0,
@@ -89,41 +139,29 @@ pub async fn create(
                 blob: req.blob_id,
                 manifest: req.manifest,
             };
-            let plan = session.plan(&tx, peer, expires)?;
+            let plan = session.plan(&tx, peer.id, peer.space, expires)?;
+            if quota.available(&tx, peer.account_id)?.is_none() {
+                return Ok(Err(Status::INSUFFICIENT_STORAGE));
+            }
             tx.commit()?;
-            Ok(Some(plan))
+            Ok(Ok(plan))
         })
         .await
-        .map_err(failure)?
-        .ok_or(Status::CONFLICT)?;
+        .map_err(failure)??;
     response(plan)
 }
 
 /// A PUT renews only the session. Refresh older chunks once per GC pass
 /// instead of updating the entire manifest for every received chunk.
 pub(super) fn protect_active(tx: &rusqlite::Transaction<'_>, now: i64) -> anyhow::Result<()> {
-    tx.execute("DELETE FROM uploads WHERE expires_at<=?", [now])?;
-    let mut active = tx.prepare("SELECT manifest,expires_at,space_id FROM uploads JOIN devices USING(device_id) WHERE completed=0")?;
-    let mut rows = active.query([])?;
-    let mut pin = tx.prepare(
-        "UPDATE blobs SET lease_expires_at=?1
-         WHERE blob_id=?2 AND state=1 AND lease_expires_at<?1
-         AND EXISTS(SELECT 1 FROM blob_spaces WHERE blob_id=?2 AND space_id=?3)",
-    )?;
-    while let Some(row) = rows.next()? {
-        let manifest = decode_chunks(row.get_ref(0)?.as_blob()?)?;
-        let expires: i64 = row.get(1)?;
-        let space: [u8; 16] = row.get(2)?;
-        for chunk in manifest.chunks() {
-            pin.execute(params![expires, chunk.0, space])?;
-        }
-    }
+    quota::expire(tx, now)?;
+    recover(tx)?;
     Ok(())
 }
 
 fn renew(
     db: &Connection,
-    peer: Device,
+    peer: Principal,
     id: [u8; 16],
     now: i64,
 ) -> anyhow::Result<Option<(Session, i64)>> {
@@ -155,12 +193,15 @@ fn parse_id(hex: &str) -> Result<[u8; 16], Status> {
 
 async fn refresh(
     app: &Arc<App>,
-    peer: Device,
+    peer: Principal,
     hex: &str,
 ) -> Result<(UploadPlan, Option<Session>), Status> {
     let id = parse_id(hex)?;
     app.query(move |db| {
         let tx = db.transaction_with_behavior(Immediate)?;
+        if !crate::db::writable(&tx, peer)? {
+            return Ok(None);
+        }
         let now = now_ms() / 1000;
         // A completed receipt is immutable until expiry. A different device may
         // also have sealed the same object since this session was created.
@@ -178,7 +219,10 @@ async fn refresh(
         if let Some((blob, completed)) = ready {
             if !completed {
                 sc_storage::begin_upload(&tx, blob, now)?;
+                tx.execute("UPDATE blob_spaces SET expires_at=max(expires_at,?) WHERE space_id=? AND blob_id=?",
+                    params![now+UPLOAD_TTL_SECS,peer.space.0,blob.0])?;
                 tx.execute("UPDATE uploads SET completed=1 WHERE upload_id=?", [id])?;
+                tx.execute("DELETE FROM reservations WHERE upload_id=?", [id])?;
             }
             tx.commit()?;
             return Ok(Some((
@@ -192,7 +236,7 @@ async fn refresh(
         let Some((session, expires)) = renew(&tx, peer, id, now)? else {
             return Ok(None);
         };
-        let plan = session.plan(&tx, peer, expires)?;
+        let plan = session.plan(&tx, peer.id, peer.space, expires)?;
         tx.commit()?;
         Ok(Some((plan, Some(session))))
     })
@@ -203,7 +247,7 @@ async fn refresh(
 
 pub async fn status(
     State(app): State<Arc<App>>,
-    Extension(peer): Extension<Device>,
+    Extension(peer): Extension<Principal>,
     Path(hex): Path<String>,
 ) -> Result<Response, Status> {
     let (plan, _) = refresh(&app, peer, &hex).await?;
@@ -212,7 +256,7 @@ pub async fn status(
 
 pub async fn chunk(
     State(app): State<Arc<App>>,
-    Extension(peer): Extension<Device>,
+    Extension(peer): Extension<Principal>,
     Path((hex, index)): Path<(String, usize)>,
     req: Request,
 ) -> Result<Status, Status> {
@@ -232,14 +276,14 @@ pub async fn chunk(
         session.manifest.chunks()[index],
         req,
         len as usize,
-        Some(len),
+        Some(id),
     )
     .await
 }
 
 pub async fn complete(
     State(app): State<Arc<App>>,
-    Extension(peer): Extension<Device>,
+    Extension(peer): Extension<Principal>,
     Path(hex): Path<String>,
 ) -> Result<Status, Status> {
     let (plan, session) = refresh(&app, peer, &hex).await?;
@@ -308,7 +352,13 @@ pub async fn complete(
         }
         sc_storage::begin_upload(&tx, session.blob, now)?;
         sc_storage::seal_in(&tx, session.blob, session.manifest.chunks())?;
-        crate::db::grant(&tx, peer.space, session.blob)?;
+        for part in session.manifest.chunks() {
+            if !crate::db::sealed(&tx, peer.space, *part)? {
+                return Ok(Status::CONFLICT);
+            }
+        }
+        crate::db::grant(&tx, peer.space, session.blob, 0)?;
+        tx.execute("DELETE FROM reservations WHERE upload_id=?", [session.id])?;
         tx.execute(
             "INSERT OR IGNORE INTO chunk_manifests VALUES (?,?,?)",
             params![

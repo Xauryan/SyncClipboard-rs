@@ -1,36 +1,77 @@
-use crate::{App, Device, db, http::failure, snapshots};
+use crate::{App, Principal, db, http::failure, snapshots};
 use axum::{Extension, Json, extract::State, http::StatusCode as Status};
 use rusqlite::{Connection, TransactionBehavior::Immediate, params};
 use sc_model::{EventSeq, ItemId, SpaceId, SpacePolicy};
 use std::sync::Arc;
 
-pub(super) fn authorized(db: &Connection, peer: Device) -> anyhow::Result<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM devices JOIN spaces USING(space_id)
-        WHERE device_id=? AND space_id=? AND revoked_at IS NULL AND space_mode=0
-        AND device_id NOT IN (SELECT device_id FROM bridge_devices))",
-        params![peer.id.0, peer.space.0],
-        |r| r.get(0),
-    )?)
+pub(super) fn authorized(db: &Connection, peer: Principal) -> anyhow::Result<bool> {
+    Ok(matches!(
+        peer.permissions,
+        crate::Permissions::Manager | crate::Permissions::Member
+    ) && db::active(db, peer)?)
 }
 
-fn read(db: &Connection, sid: SpaceId) -> rusqlite::Result<SpacePolicy> {
-    db.query_row("SELECT enabled,max_items,retention_days,trash_days,protect_starred,protect_pinned,policy_rev
-        FROM space_policies WHERE space_id=?",[sid.0],|r|Ok(SpacePolicy{
-            enabled:r.get(0)?,max_items:r.get(1)?,retention_days:r.get(2)?,trash_days:r.get(3)?,
-            protect_starred:r.get(4)?,protect_pinned:r.get(5)?,policy_rev:r.get(6)?,
-        }))
+pub(super) fn read(db: &Connection, sid: Option<SpaceId>) -> rusqlite::Result<SpacePolicy> {
+    let query = if sid.is_some() {
+        "SELECT enabled,max_items,retention_days,trash_days,protect_starred,protect_pinned,policy_rev FROM space_policies WHERE space_id=?"
+    } else {
+        "SELECT enabled,max_items,retention_days,trash_days,protect_starred,protect_pinned,policy_rev FROM default_policy WHERE ? IS NULL"
+    };
+    db.query_row(query, [sid.map(|s| s.0)], |r| {
+        Ok(SpacePolicy {
+            enabled: r.get(0)?,
+            max_items: r.get(1)?,
+            retention_days: r.get(2)?,
+            trash_days: r.get(3)?,
+            protect_starred: r.get(4)?,
+            protect_pinned: r.get(5)?,
+            policy_rev: r.get(6)?,
+        })
+    })
+}
+
+pub(super) fn update(
+    tx: &rusqlite::Transaction<'_>,
+    sid: Option<SpaceId>,
+    p: SpacePolicy,
+) -> rusqlite::Result<Status> {
+    if p.max_items == 0 || p.retention_days == 0 {
+        return Ok(Status::BAD_REQUEST);
+    }
+    let query = if sid.is_some() {
+        "UPDATE space_policies SET enabled=?,max_items=?,retention_days=?,trash_days=?,protect_starred=?,protect_pinned=?,policy_rev=policy_rev+1 WHERE space_id=? AND policy_rev=?"
+    } else {
+        "UPDATE default_policy SET enabled=?,max_items=?,retention_days=?,trash_days=?,protect_starred=?,protect_pinned=?,policy_rev=policy_rev+1 WHERE ? IS NULL AND policy_rev=?"
+    };
+    let changed = tx.execute(
+        query,
+        params![
+            p.enabled,
+            p.max_items,
+            p.retention_days,
+            p.trash_days,
+            p.protect_starred,
+            p.protect_pinned,
+            sid.map(|s| s.0),
+            p.policy_rev
+        ],
+    )?;
+    Ok(if changed == 1 {
+        Status::NO_CONTENT
+    } else {
+        Status::CONFLICT
+    })
 }
 
 pub async fn get(
     State(app): State<Arc<App>>,
-    Extension(peer): Extension<Device>,
+    Extension(peer): Extension<Principal>,
 ) -> Result<Json<SpacePolicy>, Status> {
     app.query(move |db| {
         if !authorized(db, peer)? {
             return Ok(Err(Status::FORBIDDEN));
         }
-        Ok(Ok(Json(read(db, peer.space)?)))
+        Ok(Ok(Json(read(db, Some(peer.space))?)))
     })
     .await
     .map_err(failure)?
@@ -38,23 +79,24 @@ pub async fn get(
 
 pub async fn put(
     State(app): State<Arc<App>>,
-    Extension(peer): Extension<Device>,
+    Extension(peer): Extension<Principal>,
     Json(p): Json<SpacePolicy>,
 ) -> Result<Json<SpacePolicy>, Status> {
-    if p.max_items == 0 || p.retention_days == 0 {
-        return Err(Status::BAD_REQUEST);
-    }
-    app.query(move|db|{
-        let tx=db.transaction_with_behavior(Immediate)?;
-        if !authorized(&tx,peer)? {return Ok(Err(Status::FORBIDDEN));}
-        if tx.execute("UPDATE space_policies SET enabled=?,max_items=?,retention_days=?,trash_days=?,protect_starred=?,protect_pinned=?,policy_rev=policy_rev+1
-            WHERE space_id=? AND policy_rev=?",params![p.enabled,p.max_items,p.retention_days,p.trash_days,p.protect_starred,p.protect_pinned,peer.space.0,p.policy_rev])?==0{
-            return Ok(Err(Status::CONFLICT));
+    app.query(move |db| {
+        let tx = db.transaction_with_behavior(Immediate)?;
+        if !authorized(&tx, peer)? {
+            return Ok(Err(Status::FORBIDDEN));
         }
-        let result=read(&tx,peer.space)?;
+        let status = update(&tx, Some(peer.space), p)?;
+        if !status.is_success() {
+            return Ok(Err(status));
+        }
+        let result = read(&tx, Some(peer.space))?;
         tx.commit()?;
         Ok(Ok(Json(result)))
-    }).await.map_err(failure)?
+    })
+    .await
+    .map_err(failure)?
 }
 
 pub(super) fn maintain(db: &mut Connection, app: &App, now: i64) -> anyhow::Result<()> {
@@ -62,19 +104,13 @@ pub(super) fn maintain(db: &mut Connection, app: &App, now: i64) -> anyhow::Resu
     // number of spent hashes per tick.
     db.execute("DELETE FROM pairing_codes WHERE rowid IN (SELECT rowid FROM pairing_codes WHERE expires_at_ms<? LIMIT 100)",[now.saturating_sub(86_400_000)])?;
     let spaces = db
-        .prepare("SELECT space_id,event_seq,space_mode FROM spaces")?
-        .query_map([], |r| {
-            Ok((
-                SpaceId(r.get(0)?),
-                r.get::<_, i64>(1)?,
-                r.get::<_, bool>(2)?,
-            ))
-        })?
+        .prepare("SELECT space_id,event_seq FROM spaces")?
+        .query_map([], |r| Ok((SpaceId(r.get(0)?), r.get::<_, i64>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (sid, seq, encrypted) in spaces {
-        if !encrypted {
+    for (sid, seq) in spaces {
+        {
             let tx = db.transaction_with_behavior(Immediate)?;
-            let p = read(&tx, sid)?;
+            let p = read(&tx, Some(sid))?;
             if p.enabled {
                 let cutoff = |days: u32| now.saturating_sub(i64::from(days) * 86_400_000);
                 // Count all live records toward the cap, but only evict eligible

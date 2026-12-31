@@ -1,5 +1,5 @@
 use crate::{
-    App, Device, Server,
+    App, Principal, Server,
     http::{self, failure},
     now_ms,
 };
@@ -48,17 +48,14 @@ impl Code {
     }
 }
 
-fn allowed(db: &Connection, peer: Device) -> Result<bool> {
-    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM devices JOIN spaces USING(space_id)
-        LEFT JOIN space_admin USING(space_id)
-        WHERE device_id=? AND space_id=? AND revoked_at IS NULL AND (space_mode=0 OR owner=device_id)
-        AND device_id NOT IN (SELECT device_id FROM bridge_devices))",params![peer.id.0,peer.space.0],|r|r.get(0))?)
+pub(super) fn allowed(db: &Connection, peer: Principal) -> Result<bool> {
+    Ok(peer.permissions == crate::Permissions::Manager && crate::db::active(db, peer)?)
 }
 
 fn create(
     db: &mut Connection,
     sid: SpaceId,
-    issuer: Option<Device>,
+    issuer: Option<Principal>,
     bootstrap: bool,
     ttl: u32,
 ) -> Result<Result<Code, Status>> {
@@ -71,6 +68,18 @@ fn create(
     {
         return Ok(Err(Status::FORBIDDEN));
     }
+    let code = create_in(&tx, sid, issuer.map(|p| p.id), bootstrap, ttl)?;
+    tx.commit()?;
+    Ok(code)
+}
+
+pub(super) fn create_in(
+    tx: &rusqlite::Transaction<'_>,
+    sid: SpaceId,
+    issuer: Option<sc_model::DeviceId>,
+    bootstrap: bool,
+    ttl: u32,
+) -> Result<Result<Code, Status>> {
     let now = now_ms();
     let count: i64 = tx.query_row(
         "SELECT count(*) FROM pairing_codes WHERE space_id=? AND expires_at_ms>?
@@ -91,8 +100,7 @@ fn create(
     getrandom::fill(&mut code.id)?;
     getrandom::fill(&mut code.token)?;
     tx.execute("INSERT INTO pairing_codes(code_hash,space_id,expires_at_ms,invitation_id,purpose,issued_by,created_at_ms)
-        VALUES(?,?,?,?,?,?,?)",params![blake3::hash(&code.token).as_bytes(),sid.0,code.expires,code.id,if bootstrap{"bootstrap"}else{"join"},issuer.map(|p|p.id.0),now])?;
-    tx.commit()?;
+        VALUES(?,?,?,?,?,?,?)",params![blake3::hash(&code.token).as_bytes(),sid.0,code.expires,code.id,if bootstrap{"bootstrap"}else{"join"},issuer.map(|id|id.0),now])?;
     Ok(Ok(code))
 }
 impl Server {
@@ -113,6 +121,28 @@ impl Server {
     }
 }
 
+/// Local operator provisioning for extra spaces. A new vault starts without
+/// any administrator key until the first device consumes its invitation.
+pub fn create_space(root: &std::path::Path, username: &str, encrypted: bool) -> Result<SpaceId> {
+    ensure!(
+        root.join("server.db").is_file(),
+        "initialize the server first"
+    );
+    sc_storage::private_dir(root)?;
+    let db = sc_storage::open(root.join("server.db"))?;
+    let id = db
+        .query_row(
+            "INSERT INTO spaces(space_id,account_id,space_mode)
+         SELECT randomblob(16),account_id,? FROM accounts WHERE username=? AND NOT disabled
+         RETURNING space_id",
+            params![encrypted, username],
+            |r| Ok(SpaceId(r.get(0)?)),
+        )
+        .optional()?
+        .ok_or_else(|| anyhow::anyhow!("unknown or disabled account"))?;
+    Ok(id)
+}
+
 pub fn offline_invite(root: &std::path::Path, ep: &str) -> Result<String> {
     ensure!(valid_endpoint(ep), "expected host:port");
     ensure!(
@@ -124,10 +154,10 @@ pub fn offline_invite(root: &std::path::Path, ep: &str) -> Result<String> {
     sc_storage::private_dir(root)?;
     let (_, pin) = crate::tls(root)?;
     let mut db = sc_storage::open(root.join("server.db"))?;
-    let (sid, encrypted) = db.query_row("SELECT space_id,space_mode FROM spaces", [], |r| {
-        Ok((SpaceId(r.get(0)?), r.get::<_, bool>(1)?))
-    })?;
-    if !db.column_exists(None, "pairing_codes", "invitation_id")? {
+    let (sid, encrypted) = crate::db::primary(&db)?;
+    if !db.column_exists(None, "spaces", "account_id")?
+        || !db.column_exists(None, "pairing_codes", "invitation_id")?
+    {
         crate::db::initialize(&mut db, encrypted)?;
     }
     let code =
@@ -147,7 +177,7 @@ pub fn offline_invite(root: &std::path::Path, ep: &str) -> Result<String> {
 
 pub async fn capabilities(
     State(app): State<Arc<App>>,
-    Extension(peer): Extension<Device>,
+    Extension(peer): Extension<Principal>,
 ) -> Result<Json<Capabilities>, Status> {
     let can_manage = app
         .query(move |db| allowed(db, peer))
@@ -157,16 +187,16 @@ pub async fn capabilities(
     Ok(Json(Capabilities {
         encrypted,
         can_manage,
-        can_purge: !encrypted,
-        policy: !encrypted,
+        can_purge: true,
+        policy: true,
         invitation_version: 2,
-        fcm: None,
+        fcm: app.push.config.clone(),
     }))
 }
 
 pub async fn issue(
     State(app): State<Arc<App>>,
-    Extension(peer): Extension<Device>,
+    Extension(peer): Extension<Principal>,
     Json(req): Json<IssueInvitation>,
 ) -> Result<Response, Status> {
     if !valid_endpoint(&req.endpoint)
@@ -204,14 +234,14 @@ pub async fn issue(
         .into_response())
 }
 
-fn parse(raw: &str) -> Result<[u8; 16], Status> {
+pub(super) fn parse(raw: &str) -> Result<[u8; 16], Status> {
     let mut id = [0; 16];
     hex::decode_to_slice(raw, &mut id).map_err(|_| Status::BAD_REQUEST)?;
     Ok(id)
 }
 pub async fn status(
     State(app): State<Arc<App>>,
-    Extension(peer): Extension<Device>,
+    Extension(peer): Extension<Principal>,
     Path(raw): Path<String>,
 ) -> Result<Json<InvitationStatus>, Status> {
     let id = parse(&raw)?;
@@ -227,7 +257,7 @@ pub async fn status(
 
 pub async fn cancel(
     State(app): State<Arc<App>>,
-    Extension(peer): Extension<Device>,
+    Extension(peer): Extension<Principal>,
     Path(raw): Path<String>,
 ) -> Result<Status, Status> {
     let id = parse(&raw)?;
@@ -241,7 +271,7 @@ pub async fn cancel(
 }
 pub async fn devices(
     State(app): State<Arc<App>>,
-    Extension(peer): Extension<Device>,
+    Extension(peer): Extension<Principal>,
 ) -> Result<Json<Vec<DeviceInfo>>, Status> {
     app.query(move|db|{
         if !allowed(db,peer)?{return Ok(Err(Status::FORBIDDEN));}
@@ -258,7 +288,7 @@ pub async fn devices(
 
 pub async fn remove(
     State(app): State<Arc<App>>,
-    Extension(peer): Extension<Device>,
+    Extension(peer): Extension<Principal>,
     Path(raw): Path<String>,
     body: Body,
 ) -> Result<Status, Status> {
@@ -291,7 +321,7 @@ pub async fn remove(
         .await
         .map_err(failure)?;
     if result == Status::NO_CONTENT {
-        let _ = app.revoked.send(id);
+        let _ = app.revoked.send(crate::Revocation::Device(id));
     }
     Ok(result)
 }

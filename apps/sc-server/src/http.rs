@@ -1,5 +1,5 @@
-use crate::{App, Device, bridge, download::download, now_ms, uploads, ws};
-use crate::{management, snapshots};
+use crate::{App, Principal, bridge, download::download, now_ms, uploads, ws};
+use crate::{Permissions, management, quota, snapshots};
 use axum::{
     Extension, Router,
     body::{Body, to_bytes},
@@ -37,6 +37,12 @@ pub fn routes(app: Arc<App>) -> Router {
             get(management::status).delete(management::cancel),
         )
         .route("/v1/devices", get(management::devices))
+        .route(
+            "/v1/devices/push-token",
+            put(crate::push::register)
+                .delete(crate::push::unregister)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
         .route(
             "/v1/devices/{id}",
             axum::routing::delete(management::remove),
@@ -125,37 +131,50 @@ async fn authorize(
         || path.starts_with("/v1/trees/")
         || path.starts_with("/v1/blobs/")
         || path.starts_with("/v1/uploads");
-    let (device, scoped, mode, approved) = app
+    let device = app
         .query(move |db| {
-            let row = db
+            Ok(db
                 .query_row(
-                    "SELECT d.device_id,d.space_id,b.device_id IS NOT NULL,s.space_mode,s.key_epoch,coalesce(k.approved,0)
-             FROM devices d JOIN spaces s USING(space_id)
+                    "SELECT d.device_id,d.space_id,s.account_id,s.space_mode,s.key_epoch,
+                b.device_id IS NOT NULL,k.approved,a.owner IS d.device_id
+             FROM devices d JOIN spaces s USING(space_id) JOIN accounts USING(account_id)
              LEFT JOIN bridge_devices b USING(device_id) LEFT JOIN device_keys k USING(device_id)
-             WHERE token_hash=? AND revoked_at IS NULL",
+             LEFT JOIN space_admin a USING(space_id)
+             WHERE token_hash=? AND revoked_at IS NULL AND NOT disabled",
                     [hash],
                     |r| {
-                        let device = Device {
-                            key_epoch: if r.get::<_,bool>(3)? { Some(r.get(4)?) } else { None },
+                        let encrypted = r.get::<_, bool>(3)?;
+                        let permissions = if r.get(5)? {
+                            Permissions::Bridge
+                        } else if !encrypted || r.get(7)? {
+                            Permissions::Manager
+                        } else if r.get::<_, Option<bool>>(6)? == Some(true) {
+                            Permissions::Member
+                        } else {
+                            Permissions::Pending
+                        };
+                        Ok(Principal {
+                            account_id: r.get(2)?,
+                            permissions,
+                            key_epoch: if encrypted { Some(r.get(4)?) } else { None },
                             id: DeviceId(r.get(0)?),
                             space: sc_model::SpaceId(r.get(1)?),
-                        };
-                        Ok((device, r.get::<_, bool>(2)?, r.get::<_, i64>(3)?, r.get::<_,bool>(5)?))
+                        })
                     },
                 )
-                .optional()?;
-            Ok(row)
+                .optional()?)
         })
         .await
         .map_err(failure)?
         .ok_or(Status::UNAUTHORIZED)?;
     let cipher = path.starts_with("/v1/cipher/");
     let management = path.starts_with("/v1/epochs");
-    if scoped != bridge
+    let encrypted = device.key_epoch.is_some();
+    if (device.permissions == Permissions::Bridge) != bridge
         || ((plain_data || path == "/v1/devices/bridge-token" || path.ends_with("/revoke"))
-            && mode != 0)
-        || ((cipher || management) && (!app.encrypted || mode == 0 || device.space != app.space))
-        || (mode != 0 && !management && !approved)
+            && encrypted)
+        || ((cipher || management) && !encrypted)
+        || (!management && device.permissions == Permissions::Pending)
         || (cipher && request.headers().contains_key("x-local-peer-hint"))
     {
         return Err(Status::FORBIDDEN);
@@ -182,11 +201,23 @@ async fn authorize(
 pub(super) struct PairingLimit(HashMap<IpAddr, VecDeque<Instant>>);
 
 impl PairingLimit {
-    fn attempt(&mut self, ip: IpAddr, now: Instant) -> Result<(), Status> {
-        let key = match ip.to_canonical() {
+    fn bucket(ip: IpAddr) -> IpAddr {
+        match ip.to_canonical() {
             IpAddr::V6(v6) => IpAddr::V6((v6.to_bits() & (u128::MAX << 64)).into()),
             v4 => v4,
-        };
+        }
+    }
+
+    pub(super) fn succeeded(&mut self, ip: IpAddr, started: Instant) {
+        if let Some(attempts) = self.0.get_mut(&Self::bucket(ip))
+            && let Some(i) = attempts.iter().position(|t| *t == started)
+        {
+            attempts.remove(i);
+        }
+    }
+
+    pub(super) fn attempt(&mut self, ip: IpAddr, now: Instant) -> Result<(), Status> {
+        let key = Self::bucket(ip);
         self.0.retain(|_, attempts| {
             while attempts
                 .front()
@@ -222,7 +253,7 @@ async fn pair(
         .map_err(|_| Status::REQUEST_TIMEOUT)?
         .map_err(|_| Status::PAYLOAD_TOO_LARGE)?;
     let req = PairRequest::decode(&data).map_err(|_| Status::BAD_REQUEST)?;
-    if req.identity.is_some() != app.encrypted || (req.recovery.is_some() && !app.encrypted) {
+    if req.recovery.is_some() && req.identity.is_none() {
         return Err(Status::FORBIDDEN);
     }
     let local = ip.to_canonical().is_loopback() || ip.to_canonical() == app.listen_ip;
@@ -233,7 +264,7 @@ async fn pair(
                 "UPDATE pairing_codes SET consumed_at_ms=?3 WHERE space_id=?1 AND code_hash=?2
                 AND expires_at_ms>?3 AND consumed_at_ms IS NULL AND revoked_at_ms IS NULL
                 AND (purpose='join' OR ?5)
-                AND EXISTS(SELECT 1 FROM spaces WHERE space_id=?1 AND space_mode=?4)
+                AND EXISTS(SELECT 1 FROM spaces JOIN accounts USING(account_id) WHERE space_id=?1 AND space_mode=?4 AND NOT disabled)
                 AND (issued_by IS NULL OR EXISTS(SELECT 1 FROM devices WHERE device_id=issued_by AND revoked_at IS NULL AND space_id=?1))",
                 params![req.space_id.0, blake3::hash(&req.code).as_bytes(), now_ms(),req.identity.is_some(),local],
             )? == 0
@@ -246,8 +277,8 @@ async fn pair(
             };
             if let Some(key) = req.identity {
                 let (has_owner,n) = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM space_admin),count(*) FROM devices WHERE revoked_at IS NULL",
-                    [], |r| Ok((r.get::<_,bool>(0)?,r.get::<_,u32>(1)?)),
+                    "SELECT EXISTS(SELECT 1 FROM space_admin WHERE space_id=?1),count(*) FROM devices WHERE space_id=?1 AND revoked_at IS NULL",
+                    [req.space_id.0], |r| Ok((r.get::<_,bool>(0)?,r.get::<_,u32>(1)?)),
                 )?;
                 reply.device_id = key.device_id();
                 if has_owner == req.recovery.is_some()
@@ -305,7 +336,7 @@ async fn pair(
 
 pub(super) async fn revoke(
     State(app): State<Arc<App>>,
-    Extension(peer): Extension<Device>,
+    Extension(peer): Extension<Principal>,
     Path(hex): Path<String>,
 ) -> Result<Status, Status> {
     let mut id = DeviceId([0; 16]);
@@ -313,26 +344,37 @@ pub(super) async fn revoke(
     let revoked = app.revoked.clone();
     app.query(move |db| {
         let tx = db.transaction_with_behavior(Immediate)?;
-        if !crate::policy::authorized(&tx,peer)? {return Ok(Status::FORBIDDEN);}
-        if tx.execute(
-            "UPDATE devices SET revoked_at=? WHERE space_id=? AND device_id=?
-             AND revoked_at IS NULL",
-            params![now_ms(), peer.space.0, id.0],
-        )? == 0
-        {
+        if !management::allowed(&tx, peer)? {
+            return Ok(Status::FORBIDDEN);
+        }
+        if !revoke_in(&tx, peer.space, id)? {
             return Ok(Status::NOT_FOUND);
         }
-        tx.execute(
-            "UPDATE spaces SET membership_rev=membership_rev+1 WHERE space_id=?",
-            [peer.space.0],
-        )?;
-        tx.execute("UPDATE pairing_codes SET revoked_at_ms=? WHERE issued_by=? AND consumed_at_ms IS NULL AND revoked_at_ms IS NULL",params![now_ms(),id.0])?;
         tx.commit()?;
-        let _ = revoked.send(id);
+        let _ = revoked.send(crate::Revocation::Device(id));
         Ok(Status::NO_CONTENT)
     })
     .await
     .map_err(failure)
+}
+
+pub(super) fn revoke_in(
+    tx: &rusqlite::Transaction<'_>,
+    space: sc_model::SpaceId,
+    id: DeviceId,
+) -> anyhow::Result<bool> {
+    if tx.execute(
+        "UPDATE devices SET revoked_at=? WHERE space_id=? AND device_id=? AND revoked_at IS NULL",
+        params![now_ms(), space.0, id.0],
+    )? == 0
+    {
+        return Ok(false);
+    }
+    tx.execute(
+        "UPDATE spaces SET membership_rev=membership_rev+1 WHERE space_id=?",
+        [space.0],
+    )?;
+    Ok(true)
 }
 
 pub(super) fn blob(s: &str) -> Result<BlobId, Status> {
@@ -345,7 +387,7 @@ pub(super) fn blob(s: &str) -> Result<BlobId, Status> {
 
 async fn upload(
     State(app): State<Arc<App>>,
-    Extension(device): Extension<Device>,
+    Extension(device): Extension<Principal>,
     Path(hex): Path<String>,
     request: Request,
 ) -> Result<Status, Status> {
@@ -367,43 +409,41 @@ async fn upload(
         {
             return Err(Status::PRECONDITION_FAILED);
         }
-        app.query(move |db| Ok(sc_storage::begin_upload(db, id, now_ms() / 1000)?))
-            .await
-            .map_err(failure)?;
-        let cas = app.cas.clone();
-        tokio::task::spawn_blocking(move || cas.link_or_copy_blob(&peer, id, true))
-            .await
-            .map_err(|_| Status::INTERNAL_SERVER_ERROR)?
-            .map_err(|_| Status::PRECONDITION_FAILED)?;
-        app.query(move |db| crate::db::seal_leaf(db, device.space, id))
-            .await
-            .map_err(failure)?;
-        return Ok(Status::NO_CONTENT);
+        let size = peer
+            .path(id)
+            .symlink_metadata()
+            .map_err(|_| Status::PRECONDITION_FAILED)?
+            .len();
+        if size > BLOB_LIMIT as u64 {
+            return Err(Status::PRECONDITION_FAILED);
+        }
+        let ticket = quota::reserve(&app, device, Some(id), Some(size), BLOB_LIMIT, None).await?;
+        return quota::write(&app, device, id, ticket, move |cas| {
+            cas.link_or_copy_blob(&peer, id, true)
+                .map(|_| ())
+                .map_err(|_| Status::PRECONDITION_FAILED)
+        })
+        .await;
     }
     store(&app, device, id, request, BLOB_LIMIT, None).await
 }
 
 pub(super) async fn store(
     app: &Arc<App>,
-    device: Device,
+    device: Principal,
     id: BlobId,
     request: Request,
     limit: usize,
-    exact: Option<u64>,
+    upload: Option<[u8; 16]>,
 ) -> Result<Status, Status> {
-    if request
-        .headers()
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|n| n.parse::<u64>().ok())
-        .is_some_and(|n| n > limit as u64)
-    {
-        return Err(Status::PAYLOAD_TOO_LARGE);
+    let declared = quota::length(request.headers(), limit)?;
+    if upload.is_some() && declared.is_some_and(|n| n != limit as u64) {
+        return Err(Status::UNPROCESSABLE_ENTITY);
     }
-    app.query(move |db| Ok(sc_storage::begin_upload(db, id, now_ms() / 1000)?))
-        .await
-        .map_err(failure)?;
-    let stream = Limited::new(request.into_body(), limit)
+    let exact = upload.map(|_| limit as u64).or(declared);
+    let ticket = quota::reserve(app, device, Some(id), exact, limit, upload).await?;
+    let overflow = ticket.overflow;
+    let stream = Limited::new(request.into_body(), ticket.limit)
         .into_data_stream()
         .map_err(|e| {
             if e.is::<LengthLimitError>() {
@@ -414,41 +454,27 @@ pub(super) async fn store(
         });
     // The blocking CAS writer can outlive this handler. Bound its reads directly.
     let deadline = Instant::now() + Duration::from_secs(30);
-    let timed = try_unfold(stream, move |mut stream| async move {
+    let timed = try_unfold((stream, 0_u64), move |(mut stream, count)| async move {
         let next = timeout_at(deadline, stream.try_next()).await??;
-        Ok::<_, io::Error>(next.map(|chunk| (chunk, stream)))
+        if next.is_none() && exact.is_some_and(|n| n != count) {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok::<_, io::Error>(next.map(|chunk| {
+            let total = count + chunk.len() as u64;
+            (chunk, (stream, total))
+        }))
     });
     let reader = SyncIoBridge::new(StreamReader::new(Box::pin(timed)));
-    let cas = app.cas.clone();
-    tokio::task::spawn_blocking(move || {
-        cas.put(id, reader)?;
-        if let Some(len) = exact
-            && cas.path(id).metadata()?.len() != len
-        {
-            return Err(sc_storage::Error::Digest);
-        }
-        Ok(())
+    quota::write(app, device, id, ticket, move |cas| {
+        cas.put(id, reader).map_err(|e| match e {
+            sc_storage::Error::Io(e) if e.kind() == io::ErrorKind::FileTooLarge => overflow,
+            sc_storage::Error::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                Status::UNPROCESSABLE_ENTITY
+            }
+            e => failure(e.into()),
+        })
     })
     .await
-    .map_err(|_| Status::INTERNAL_SERVER_ERROR)?
-    .map_err(|e| failure(e.into()))?;
-    let published = app
-        .query(move |db| {
-            let tx = db.transaction_with_behavior(Immediate)?;
-            if !crate::db::writable(&tx, device)? {
-                return Ok(false);
-            }
-            sc_storage::seal_in(&tx, id, &[])?;
-            crate::db::grant(&tx, device.space, id)?;
-            tx.commit()?;
-            Ok(true)
-        })
-        .await
-        .map_err(failure)?;
-    if !published {
-        return Err(Status::CONFLICT);
-    }
-    Ok(Status::NO_CONTENT)
 }
 
 #[cfg(test)]
@@ -524,9 +550,21 @@ mod tests {
             async move { rx.recv().await.map(|chunk| (Ok::<_, io::Error>(chunk), rx)) }
         }));
         let space = server.app.space;
+        server
+            .app
+            .query(move |db| {
+                db.execute(
+                    "INSERT INTO devices VALUES(?,?,'test',zeroblob(32),NULL)",
+                    params![[1u8; 16], space.0],
+                )?;
+                Ok(())
+            })
+            .await?;
         let request = tokio::spawn(upload(
             State(server.app.clone()),
-            Extension(Device {
+            Extension(Principal {
+                account_id: 1,
+                permissions: crate::Permissions::Manager,
                 key_epoch: None,
                 id: DeviceId([1; 16]),
                 space,

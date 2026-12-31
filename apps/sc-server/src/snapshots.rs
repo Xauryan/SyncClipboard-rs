@@ -1,4 +1,4 @@
-use crate::{App, Device, db, http::failure, now_ms};
+use crate::{App, Principal, db, http::failure, now_ms};
 use axum::{
     Extension,
     extract::{Path, Query, State},
@@ -24,7 +24,7 @@ fn cbor(data: sc_protocol::Result<Vec<u8>>) -> Result<Response, Status> {
 
 pub async fn create(
     State(app): State<Arc<App>>,
-    Extension(peer): Extension<Device>,
+    Extension(peer): Extension<Principal>,
 ) -> Result<Response, Status> {
     let snapshot = app
         .query(move |db| {
@@ -78,7 +78,7 @@ pub async fn create(
     cbor(snapshot.encode())
 }
 
-fn owned(db: &Connection, peer: Device, id: [u8; 16]) -> anyhow::Result<Option<SnapshotLease>> {
+fn owned(db: &Connection, peer: Principal, id: [u8; 16]) -> anyhow::Result<Option<SnapshotLease>> {
     let now = now_ms() / 1000;
     let valid: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM snapshots JOIN spaces USING(space_id,space_epoch)
@@ -119,7 +119,7 @@ struct Row {
 /// network I/O, or record_rev filter here. The last page also freezes Head.
 fn scan(
     db: &Connection,
-    peer: Device,
+    peer: Principal,
     after: &[u8],
     limit: usize,
 ) -> anyhow::Result<(Vec<Row>, SnapshotPage)> {
@@ -170,7 +170,7 @@ fn scan(
 
 pub async fn page(
     State(app): State<Arc<App>>,
-    Extension(peer): Extension<Device>,
+    Extension(peer): Extension<Principal>,
     Path(raw): Path<String>,
     Query(query): Query<Paging>,
 ) -> Result<Response, Status> {
@@ -230,7 +230,7 @@ pub async fn page(
 
 pub async fn release(
     State(app): State<Arc<App>>,
-    Extension(peer): Extension<Device>,
+    Extension(peer): Extension<Principal>,
     Path(raw): Path<String>,
 ) -> Result<Status, Status> {
     let id = parse(&raw)?;
@@ -277,7 +277,9 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let mut db = sc_storage::open(dir.path().join("server.db"))?;
         db::initialize(&mut db, false)?;
-        let peer = Device {
+        let peer = Principal {
+            account_id: 1,
+            permissions: crate::Permissions::Manager,
             key_epoch: None,
             id: DeviceId([1; 16]),
             space: SpaceId(db.query_row("SELECT space_id FROM spaces", [], |r| r.get(0))?),

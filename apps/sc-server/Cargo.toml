@@ -11,7 +11,12 @@ workspace = true
 test-barriers = []
 
 [dependencies]
+argon2 = { version = "0.5", default-features = false, features = ["std"] }
+base64 = "0.22"
+fs2 = "0.4"
+webpki-roots = "1"
 serde.workspace = true
+tempfile.workspace = true
 anyhow.workspace = true
 serde_json = "1"
 blake3.workspace = true
@@ -19,7 +24,7 @@ futures-util.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 http-body-util.workspace = true
-hyper.workspace = true
+hyper = { workspace = true, features = ["client"] }
 ring.workspace = true
 rustls.workspace = true
 rusqlite.workspace = true
@@ -37,5 +42,6 @@ tokio = { workspace = true, features = ["net", "rt", "fs", "sync", "time", "macr
 socket2.workspace = true
 
 [dev-dependencies]
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
+tower = { version = "0.5", features = ["util"] }
 tokio = { workspace = true, features = ["test-util"] }
-tempfile.workspace = true

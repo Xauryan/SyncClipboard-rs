@@ -208,7 +208,7 @@ export async function request(path, {method = 'GET', csrf, body} = {}, send = fe
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   const response = await send('/api/web' + path, {
     method, headers, body: JSON.stringify(body), credentials: 'same-origin',
-    mode: 'same-origin', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer'
+    mode: 'same-origin', redirect: 'error', cache: 'no-store', referrerPolicy: 'same-origin'
   });
   if (!response.ok) throw Object.assign(new Error('HTTP ' + response.status), {status: response.status});
   const text = await response.text();
@@ -445,6 +445,7 @@ function errorMessage(error, op, t) {
   if (error.status === 401) return op === 'login' ? t('用户名或密码有误。','Incorrect username or password.') :
     t('请重新登录。','Please sign in again.');
   if (error.status === 403) return t('权限不足或会话已过期，请刷新后重试。','Access denied or session expired. Refresh and try again.');
+  if (error.status === 409 && op === 'revoke') return t('请在加密空间的管理员设备上吊销并轮换密钥。','Revoke and rotate keys on the encrypted space’s admin device.');
   if (error.status === 409) return t('数据发生冲突，请刷新后检查。','Conflict. Refresh and check the current values.');
   if (error.status === 429) return t('请求过于频繁，请稍后再试。','Too many requests. Please try again later.');
   if (error.status) return t('请求失败','Request failed') + ' (HTTP ' + error.status + ')';
@@ -608,7 +609,15 @@ function start() {
   });
   window.addEventListener('pageshow', event => { if (event.persisted) perform('refresh'); });
   draw();
-  perform('refresh');
+  const token = new URLSearchParams(location.hash.slice(1)).get('login');
+  if (token) {
+    history.replaceState(null, '', location.pathname);
+    request('/session').then(({csrf}) => request('/login', {method: 'POST', csrf, body: {token}}))
+      .then(() => perform('refresh'), async error => {
+        await perform('refresh');
+        notify(errorMessage(error, 'login', t), true);
+      });
+  } else perform('refresh');
 }
 
 if (typeof document !== 'undefined') start();

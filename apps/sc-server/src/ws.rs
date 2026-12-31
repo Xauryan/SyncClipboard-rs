@@ -1,4 +1,4 @@
-use crate::{App, Device, db};
+use crate::{App, Principal, db};
 use anyhow::{Result, ensure};
 use axum::{
     Extension,
@@ -18,7 +18,7 @@ use tokio::time::{Duration, timeout};
 
 pub async fn connect(
     State(app): State<Arc<App>>,
-    Extension(peer): Extension<Device>,
+    Extension(peer): Extension<Principal>,
     ws: WebSocketUpgrade,
 ) -> Response {
     let mut revocations = app.revoked.subscribe();
@@ -26,21 +26,14 @@ pub async fn connect(
         .max_frame_size(CONTROL_LIMIT)
         .on_upgrade(move |socket| async move {
             // Subscribe before the second check to cover revocation during the HTTP upgrade.
-            let active = app
-                .query(move |db| {
-                    Ok(db.query_row(
-                        "SELECT revoked_at IS NULL FROM devices WHERE device_id=?",
-                        [peer.id.0],
-                        |r| r.get::<_, bool>(0),
-                    )?)
-                })
-                .await;
+            let active = app.query(move |db| db::active(db, peer)).await;
             if !matches!(active, Ok(true)) {
                 return;
             }
+            let _online = app.push.connected(peer.id);
             let revoked = async {
                 while let Ok(id) = revocations.recv().await {
-                    if id == peer.id {
+                    if id.affects(peer) {
                         break;
                     }
                 }
@@ -54,7 +47,7 @@ pub async fn connect(
         })
 }
 
-async fn session(mut socket: WebSocket, app: &Arc<App>, peer: Device) -> Result<()> {
+async fn session(mut socket: WebSocket, app: &Arc<App>, peer: Principal) -> Result<()> {
     static CONNECTIONS: AtomicU64 = AtomicU64::new(1);
     let connection = CONNECTIONS.fetch_add(1, Ordering::Relaxed);
     let mut changes = app.changes.subscribe();

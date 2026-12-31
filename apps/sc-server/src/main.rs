@@ -33,12 +33,37 @@ async fn main() -> Result<()> {
         );
         return Ok(());
     }
+    if args.peek().is_some_and(|s| s == "create-space") {
+        args.next();
+        let mut owner = None;
+        let mut encrypted = false;
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--home" => root = args.next().context("missing directory")?.into(),
+                "--account" => owner = Some(args.next().context("missing account")?),
+                "--encrypted" => encrypted = true,
+                _ => anyhow::bail!(
+                    "usage: sc-server create-space --account USER [--encrypted] [--home DIR]"
+                ),
+            }
+        }
+        let sid = sc_server::create_space(
+            std::path::Path::new(&root),
+            &owner.context("missing --account USER")?,
+            encrypted,
+        )?;
+        println!("{}", hex::encode(sid.0));
+        return Ok(());
+    }
     let mut peer = None;
     let mut supervised = false;
     let mut encrypted = false;
+    let mut web_once = false;
     for arg in args {
         if arg == "--encrypted" {
             encrypted = true;
+        } else if arg == "--webui-once" {
+            web_once = true;
         } else if arg == "--supervised" {
             supervised = true;
         } else if let Some(path) = arg.strip_prefix("--peer-cas-readonly-dir=") {
@@ -52,13 +77,32 @@ async fn main() -> Result<()> {
         supervised || !bind.ip().is_unspecified() || endpoint.is_some(),
         "set SC_ENDPOINT to a reachable host:port for wildcard listeners"
     );
+    let home = std::path::Path::new(&root);
     let server = if encrypted {
-        sc_server::run_encrypted(root, bind).await?
+        sc_server::run_encrypted(home, bind).await?
     } else {
-        sc_server::run_with_peer(root, bind, peer.as_deref()).await?
+        sc_server::run_with_peer(home, bind, peer.as_deref()).await?
     };
     let endpoint = endpoint.unwrap_or_else(|| server.address.to_string());
     eprintln!("Listening on https://{}", server.address);
+    if let Some(addr) = server.web_address {
+        eprintln!("WebUI listening on {addr}");
+    }
+    if web_once {
+        use std::io::Write;
+        let link = server.open_local_webui().await?;
+        let mut file = tempfile::Builder::new()
+            .prefix("webui-")
+            .suffix(".url")
+            .tempfile_in(home)?;
+        writeln!(file, "{link}")?;
+        eprintln!("One-time WebUI link in {}", file.path().display());
+        // Dropping the private file removes it on expiry or normal shutdown.
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            drop(file);
+        });
+    }
     if supervised {
         tokio::select! {result=server.supervise()=>result?,signal=tokio::signal::ctrl_c()=>signal?}
     } else {

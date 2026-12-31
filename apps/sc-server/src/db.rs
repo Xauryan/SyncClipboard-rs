@@ -1,4 +1,4 @@
-use crate::{App, Device, now_ms};
+use crate::{App, Principal, now_ms};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, params};
 use sc_model::*;
@@ -23,30 +23,44 @@ pub fn sealed(db: &Connection, space: SpaceId, id: BlobId) -> Result<bool> {
         .query_row(params![space.0, id.0], |r| r.get(0))?)
 }
 
-pub fn grant(tx: &rusqlite::Transaction<'_>, space: SpaceId, id: BlobId) -> Result<()> {
+pub fn grant(tx: &rusqlite::Transaction<'_>, space: SpaceId, id: BlobId, bytes: u64) -> Result<()> {
     tx.execute(
-        "INSERT OR IGNORE INTO blob_spaces(blob_id,space_id) VALUES (?,?)",
+        "INSERT INTO blob_sizes VALUES (?,?) ON CONFLICT(blob_id) DO UPDATE SET bytes=excluded.bytes",
+        params![id.0,i64::try_from(bytes)?],
+    )?;
+    tx.execute(
+        "INSERT INTO blob_spaces(blob_id,space_id,expires_at) VALUES (?,?,?)
+         ON CONFLICT(blob_id,space_id) DO UPDATE SET expires_at=max(expires_at,excluded.expires_at)",
+        params![id.0, space.0, now_ms()/1000 + sc_storage::UPLOAD_TTL_SECS],
+    )?;
+    tx.execute(
+        "UPDATE reservations SET bytes=0 WHERE upload_id IS NOT NULL AND blob_id=?
+        AND device_id IN (SELECT device_id FROM devices WHERE space_id=?)",
         params![id.0, space.0],
     )?;
     Ok(())
 }
 
-pub fn seal_leaf(db: &mut Connection, space: SpaceId, id: BlobId) -> Result<()> {
-    let tx = db.transaction_with_behavior(Immediate)?;
-    sc_storage::seal_in(&tx, id, &[])?;
-    grant(&tx, space, id)?;
-    tx.commit()?;
-    Ok(())
+pub(super) fn active(db: &Connection, peer: Principal) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM devices JOIN spaces USING(space_id) JOIN accounts USING(account_id)
+         WHERE device_id=? AND space_id=? AND account_id=? AND revoked_at IS NULL AND NOT disabled
+         AND space_mode=?)",
+        params![peer.id.0, peer.space.0, peer.account_id,peer.key_epoch.is_some()],
+        |r| r.get(0),
+    )?)
 }
 
-pub(super) fn writable(db: &Connection, peer: Device) -> Result<bool> {
+pub(super) fn writable(db: &Connection, peer: Principal) -> Result<bool> {
+    if !active(db, peer)? {
+        return Ok(false);
+    }
     let Some(epoch) = peer.key_epoch else {
         return Ok(true);
     };
     Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM devices JOIN spaces USING(space_id)
-       WHERE device_id=? AND space_id=? AND revoked_at IS NULL AND space_mode=1 AND key_epoch=?)",
-        params![peer.id.0, peer.space.0, epoch],
+        "SELECT key_epoch=? FROM spaces WHERE space_id=?",
+        params![epoch, peer.space.0],
         |r| r.get(0),
     )?)
 }
@@ -227,11 +241,12 @@ fn object_size(db: &Connection, app: &App, blob: BlobId) -> Result<u64> {
 pub fn process(
     db: &mut Connection,
     app: &App,
-    peer: Device,
+    peer: Principal,
     connection: u64,
     msg: Msg,
 ) -> Result<Msg> {
     let sid = peer.space;
+    ensure!(active(db, peer)?, "revoked");
     match msg {
         Msg::Hello {
             space_id,
@@ -284,24 +299,16 @@ pub fn process(
     }
 
     let tx = db.transaction_with_behavior(Immediate)?;
-    ensure!(
-        tx.query_row(
-            "SELECT revoked_at IS NULL FROM devices WHERE device_id=?",
-            [peer.id.0],
-            |r| r.get::<_, bool>(0)
-        )?,
-        "revoked"
-    );
     let mut space = space(&tx, sid)?;
-    if (space.state.mode == SpaceMode::Encrypted) != matches!(msg, Msg::AppendEncrypted { .. }) {
-        return Ok(error(403, "encrypted space"));
-    }
     let now = now_ms();
     if let Msg::PurgeItems { item_ids } = msg {
         if !crate::policy::authorized(&tx, peer)? {
             return Ok(error(403, "not authorized to purge"));
         }
         return purge(tx, app, sid, Some(peer.id), connection, &item_ids, now);
+    }
+    if (space.state.mode == SpaceMode::Encrypted) != matches!(msg, Msg::AppendEncrypted { .. }) {
+        return Ok(error(403, "encrypted space"));
     }
     let seq = EventSeq::try_from(
         space
@@ -567,6 +574,9 @@ pub fn process(
     tx.commit()?;
     // Still under the DB lock, so subscribers see the same order as the log.
     let _ = app.changes.send((sid, connection, seq, bytes.into()));
+    if op.is_some() {
+        app.push.appended(peer);
+    }
     Ok(reply)
 }
 
@@ -594,8 +604,18 @@ fn record(
         .transpose()
 }
 
+pub fn primary(db: &Connection) -> rusqlite::Result<(SpaceId, bool)> {
+    // Row order is stable across additions. Old databases have no account column yet.
+    db.query_row(
+        "SELECT space_id,space_mode FROM spaces ORDER BY rowid LIMIT 1",
+        [],
+        |r| Ok((SpaceId(r.get(0)?), r.get(1)?)),
+    )
+}
+
 pub fn initialize(db: &mut Connection, encrypted: bool) -> Result<()> {
     let tx = db.transaction_with_behavior(Immediate)?;
+    tx.execute("DROP TRIGGER IF EXISTS revoke_access", [])?;
     let legacy_tree = tx.query_row(
         "SELECT count(*)=1 FROM pragma_table_info('tree_nodes')
         WHERE name IN ('blob_id','space_id')",
@@ -630,27 +650,41 @@ pub fn initialize(db: &mut Connection, encrypted: bool) -> Result<()> {
             "INSERT INTO server_events SELECT * FROM old_events; DROP TABLE old_events;",
         )?;
     }
-    tx.execute("INSERT OR IGNORE INTO space_policies(space_id) SELECT space_id FROM spaces WHERE space_mode=0",[])?;
-    tx.execute("INSERT INTO spaces(space_id,space_mode) SELECT randomblob(16),? WHERE NOT EXISTS (SELECT 1 FROM spaces)",[encrypted])?;
-    let (consistent, count) = tx.query_row(
-        "SELECT min(space_mode=?),count(*) FROM spaces",
-        [encrypted],
-        |r| Ok((r.get::<_, bool>(0)?, r.get::<_, u32>(1)?)),
+    if !tx.column_exists(None, "spaces", "account_id")? {
+        // SQLite requires a NULL default when adding a foreign key to populated rows.
+        tx.execute_batch(
+            "ALTER TABLE spaces ADD COLUMN account_id INTEGER REFERENCES accounts;
+            UPDATE spaces SET account_id=1;
+            CREATE TRIGGER legacy_default_account AFTER INSERT ON spaces WHEN NEW.account_id IS NULL
+            BEGIN UPDATE spaces SET account_id=1 WHERE space_id=NEW.space_id; END;",
+        )?;
+    }
+    if !tx.column_exists(None, "uploads", "completed")? {
+        tx.execute("ALTER TABLE uploads ADD COLUMN completed INTEGER NOT NULL DEFAULT 0 CHECK(completed IN (0,1))", [])?;
+    }
+    if !tx.column_exists(None, "blob_spaces", "expires_at")? {
+        tx.execute_batch("ALTER TABLE blob_spaces ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0;
+            UPDATE blob_spaces SET expires_at=(SELECT lease_expires_at FROM blobs WHERE blobs.blob_id=blob_spaces.blob_id);")?;
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO space_policies(space_id) SELECT space_id FROM spaces",
+        [],
     )?;
+    tx.execute("INSERT INTO spaces(space_id,space_mode,account_id) SELECT randomblob(16),?,1 WHERE NOT EXISTS (SELECT 1 FROM spaces)",[encrypted])?;
     ensure!(
-        consistent && (!encrypted || count == 1),
-        "use a separate server directory for each space mode"
+        primary(&tx)?.1 == encrypted,
+        "use the original mode of the default space"
     );
     if legacy_blobs {
         // V1 had a single space, including unreferenced uploads. If several
         // spaces already exist, only grant the closure of each one's records.
         tx.execute_batch("WITH RECURSIVE owned(blob_id,space_id) AS (
-            SELECT blob_id,space_id FROM blobs,spaces WHERE state=1 AND space_mode=0
+            SELECT blob_id,space_id FROM blobs,spaces WHERE state=1
                 AND (SELECT count(*) FROM spaces)=1
             UNION SELECT r.blob_id,i.space_id FROM server_items i JOIN blob_roots r ON r.owner=i.item_id
-                JOIN spaces USING(space_id) WHERE space_mode=0
+                JOIN spaces USING(space_id)
             UNION SELECT e.child_id,o.space_id FROM owned o JOIN blob_edges e ON e.parent_id=o.blob_id
-        ) INSERT INTO blob_spaces SELECT blob_id,space_id FROM owned;")?;
+        ) INSERT INTO blob_spaces SELECT blob_id,space_id,lease_expires_at FROM owned JOIN blobs USING(blob_id);")?;
     }
     // Expand one legacy owner into every space that still references it.
     // CAST is required because SQLite concatenation yields TEXT for BLOBs.
@@ -699,7 +733,7 @@ pub(super) fn purge(
 ) -> Result<Msg> {
     ensure!(ids.len() <= sc_protocol::PURGE_LIMIT, "purge limit");
     let mut space = space(&tx, sid)?;
-    ensure!(space.state.mode == SpaceMode::Plain, "plain spaces only");
+    let previous = space.state.event_seq;
     let mut events = Vec::new();
     let mut floor = 0;
     for id in ids {
@@ -766,6 +800,7 @@ pub(super) fn purge(
         )?;
         tx.execute("UPDATE spaces SET event_seq=?,head_rev=?,head_item_id=?,head_ts_ms=?,head_seq=? WHERE space_id=?",
             params![seq.get(),space.state.head_rev.0 as i64,space.head.map(|id|id.0),space.key.0,space.key.1,sid.0])?;
+        crate::quota::release_purged(&tx, sid, previous)?;
         let frame = space.batch(events, false).encode()?;
         tx.commit()?;
         let _ = app.changes.send((sid, connection, seq, frame.into()));

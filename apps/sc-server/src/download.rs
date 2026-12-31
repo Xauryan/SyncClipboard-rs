@@ -1,5 +1,5 @@
 use crate::{
-    App, Device,
+    App, Principal,
     http::{blob, failure},
 };
 use axum::{
@@ -19,7 +19,7 @@ use tokio_util::io::ReaderStream;
 
 pub async fn download(
     State(app): State<Arc<App>>,
-    Extension(peer): Extension<Device>,
+    Extension(peer): Extension<Principal>,
     Path(hex): Path<String>,
     method: Method,
     headers: HeaderMap,
@@ -40,7 +40,7 @@ fn range(value: &str, len: u64) -> Option<(u64, u64)> {
 
 pub async fn send(
     app: &Arc<App>,
-    peer: Device,
+    peer: Principal,
     id: BlobId,
     headers: &HeaderMap,
     head: bool,
