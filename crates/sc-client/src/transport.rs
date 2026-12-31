@@ -300,7 +300,7 @@ impl Transport {
                 self.epoch.load(std::sync::atomic::Ordering::Acquire),
             );
         }
-        if matches!(path, "policy" | "invitations") {
+        if matches!(path, "policy" | "invitations" | "devices/push-token") {
             req = req.header(header::CONTENT_TYPE, "application/json");
         }
         if path == "uploads" {
@@ -380,6 +380,32 @@ impl Transport {
     }
     pub async fn remove_device(&self, id: &str) -> Result<()> {
         self.delete("devices", id).await
+    }
+    pub async fn register_push_token(&self, reg: &sc_model::PushRegistration) -> Result<()> {
+        let res = self
+            .request(
+                Method::PUT,
+                "devices/push-token",
+                body(serde_json::to_vec(reg)?),
+            )
+            .await?;
+        ensure!(
+            res.status() == StatusCode::NO_CONTENT,
+            "register push token: HTTP {}",
+            res.status()
+        );
+        Ok(())
+    }
+    pub async fn unregister_push_token(&self) -> Result<()> {
+        let res = self
+            .request(Method::DELETE, "devices/push-token", body(vec![]))
+            .await?;
+        ensure!(
+            res.status() == StatusCode::NO_CONTENT,
+            "unregister push token: HTTP {}",
+            res.status()
+        );
+        Ok(())
     }
 
     pub async fn revoke(&self, device: DeviceId) -> Result<()> {

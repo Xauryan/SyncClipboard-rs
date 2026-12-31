@@ -397,6 +397,21 @@ impl Daemon {
                     .await?;
                 return Ok(Response::Ok);
             }
+            Request::BatchPatch { .. }
+            | Request::DiscoverLan
+            | Request::OpenWebAdmin
+            | Request::VaultInfo
+            | Request::VaultCreate { .. }
+            | Request::VaultJoin { .. }
+            | Request::VaultUnlock { .. }
+            | Request::VaultApprove(_)
+            | Request::VaultRotate
+            | Request::VaultRecoveryCode
+            | Request::VaultRecover { .. }
+            | Request::VaultChangePassphrase { .. }
+            | Request::VaultSetKeystore { .. } => {
+                anyhow::bail!("control request pending Wave 2 implementation")
+            }
             Request::LockVault => {
                 ensure!(client.encrypted(), "no unlocked vault");
                 // Release all decrypted state, including pending native clipboard

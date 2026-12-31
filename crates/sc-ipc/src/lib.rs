@@ -1,7 +1,8 @@
 //! Same-version control messages. No network protocol or blob payloads.
 mod settings;
 pub use sc_model::{
-    Capabilities, DeviceInfo, Invitation, InvitationStatus, IssueInvitation, SpacePolicy,
+    Capabilities, DeviceInfo, FcmClientConfig, Invitation, InvitationStatus, IssueInvitation,
+    LanService, PushRegistration, SpacePolicy, VaultSummary,
 };
 use sc_model::{HistoryPage, HistoryQuery, ItemId, RecordPatch};
 use serde::{Deserialize, Serialize};
@@ -75,7 +76,47 @@ pub enum IpcRequest {
     PullAndApply,
     UploadCurrent,
     PurgeItems(Vec<ItemId>),
+    BatchPatch {
+        item_ids: Vec<ItemId>,
+        patch: RecordPatch,
+    },
+    DiscoverLan,
+    OpenWebAdmin,
     LockVault,
+    VaultInfo,
+    VaultCreate {
+        uri: Option<SecretText>,
+        listen_mode: ListenMode,
+        endpoint: Option<String>,
+        passphrase: Option<SecretText>,
+        remember_keystore: bool,
+    },
+    VaultJoin {
+        uri: SecretText,
+        admin_signing_hex: Option<String>,
+        passphrase: Option<SecretText>,
+        remember_keystore: bool,
+    },
+    VaultUnlock {
+        passphrase: Option<SecretText>,
+        remember_keystore: bool,
+    },
+    VaultApprove(String),
+    VaultRotate,
+    VaultRecoveryCode,
+    VaultRecover {
+        code: SecretText,
+        passphrase: Option<SecretText>,
+        remember_keystore: bool,
+    },
+    VaultChangePassphrase {
+        current: Option<SecretText>,
+        next: SecretText,
+    },
+    VaultSetKeystore {
+        enabled: bool,
+        passphrase: Option<SecretText>,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,6 +142,11 @@ pub enum IpcResponse {
     InvitationStatus(InvitationStatus),
     Devices(Vec<DeviceInfo>),
     Policy(SpacePolicy),
+    LanServices(Vec<LanService>),
+    Vault(VaultSummary),
+    RecoveryCode(SecretText),
+    WebAdminUrl(String),
+    BatchUpdated(u32),
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize, Clone)]
@@ -112,6 +158,9 @@ pub enum IpcEvent {
         head_rev: u64,
         online: bool,
         pending: i64,
+    },
+    RosterChanged {
+        pending: u32,
     },
 }
 

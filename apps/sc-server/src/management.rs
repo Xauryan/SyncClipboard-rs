@@ -160,6 +160,7 @@ pub async fn capabilities(
         can_purge: !encrypted,
         policy: !encrypted,
         invitation_version: 2,
+        fcm: None,
     }))
 }
 

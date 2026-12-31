@@ -2,9 +2,9 @@
 use qrcodegen_no_heap::{QrCode, QrCodeEcc, Version};
 use sc_ipc::serde::{Deserialize, Serialize};
 pub use sc_ipc::{
-    Capabilities, Config, DeviceInfo, Invitation, InvitationStatus, IpcRequest as ControlRequest,
-    IpcResponse as ControlResponse, IssueInvitation, ListenMode, RuntimeStatus, SessionState,
-    SpacePolicy,
+    Capabilities, Config, DeviceInfo, FcmClientConfig, Invitation, InvitationStatus,
+    IpcRequest as ControlRequest, IpcResponse as ControlResponse, IssueInvitation, LanService,
+    ListenMode, RuntimeStatus, SecretText, SessionState, SpacePolicy, VaultSummary,
 };
 use std::{io, path::Path};
 

@@ -191,6 +191,9 @@ impl Session {
                 .as_ref()
                 .filter(|_| !self.paused())
                 .and_then(|s| s.error.clone()),
+            encrypted: client.is_some_and(Client::encrypted),
+            pending_approvals: 0,
+            web_admin_url: None,
         }
     }
 
