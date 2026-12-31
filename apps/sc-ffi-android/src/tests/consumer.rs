@@ -1,0 +1,362 @@
+use super::*;
+use sc_core::vault::LocalVaultKey;
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
+
+fn request(value: Value) -> Result<Value> {
+    Ok(serde_json::from_str(&ui::control(&value.to_string())?)?)
+}
+fn invite(ep: &str) -> Result<String> {
+    let response = request(json!({"IssueInvitation": {"endpoint":ep}}))?;
+    Ok(response["Invitation"]["uri"]
+        .as_str()
+        .context("missing invite")?
+        .to_owned())
+}
+
+struct Hardware(u8);
+impl OsKeystore for Hardware {
+    fn store(&self, key: &[u8; 32]) -> Result<Vec<u8>> {
+        LocalVaultKey::from_bytes(Zeroizing::new([self.0; 32])).seal(b"test device", key)
+    }
+    fn load(&self, handle: &[u8]) -> Result<LocalVaultKey> {
+        let bytes =
+            LocalVaultKey::from_bytes(Zeroizing::new([self.0; 32])).open(b"test device", handle)?;
+        Ok(LocalVaultKey::from_bytes(Zeroizing::new(
+            bytes.as_slice().try_into()?,
+        )))
+    }
+}
+
+#[test]
+fn encrypted_pair_slots_media_approval_rotation_and_recovery() -> Result<()> {
+    let _serial = ENGINE_TEST.lock().expect("engine");
+    let tmp = tempfile::tempdir()?;
+    let rt = runtime()?;
+    let server = rt.block_on(sc_server::run_encrypted(
+        tmp.path().join("server"),
+        "127.0.0.1:0".parse()?,
+    ))?;
+    let ep = server.address.to_string();
+    let (owner, member) = (tmp.path().join("owner"), tmp.path().join("member"));
+    let admin = || init(owner.display().to_string(), String::new());
+    let joiner = || init(member.display().to_string(), String::new());
+    let os = Hardware(3);
+    admin()?;
+    let uri = rt.block_on(server.pairing_uri(&ep))?;
+    assert!(vault::pair(&uri, true, "", &[], Some(&os)).is_err());
+    vault::pair(&uri, true, "", b"first", Some(&os))?;
+    wait(|| active().is_ok_and(|e| e.client.status.borrow().online))?;
+    let summary = active()?.summary()?;
+    assert!(summary.sole_admin && summary.has_os_slot && summary.has_passphrase_slot);
+    let recovery = active()?.recovery_code()?;
+    assert!(recovery.starts_with("scvault1"));
+    let uri = invite(&ep)?;
+    assert!(sc_protocol::PairingUri::parse(&uri)?.admin.is_some());
+    let image = b"GIF89a\x02\x00\x02\x00private image body";
+    let mut file = tempfile::tempfile()?;
+    use std::io::Seek;
+    file.write_all(image)?;
+    file.rewind()?;
+    submit_fd(file, "image/gif".into(), "secret.gif".into())?;
+    wait(|| active().is_ok_and(|e| e.client.status.borrow().cursor.get() == 1))?;
+    let id = active()?.client.status.borrow().head.context("image")?;
+    assert_eq!(&**image_bytes(&hex::encode(id.0))?, image);
+    let share: Value = serde_json::from_str(&media::image_share("")?)?;
+    assert_eq!(share["mime"], "image/gif");
+    let reject = tmp.path().join("plain.gif");
+    assert!(export_blob_to_path(String::new(), reject.display().to_string()).is_err());
+    assert!(!reject.exists());
+    let bytes = b"private file contents".repeat(17000);
+    let mut file = tempfile::tempfile()?;
+    file.write_all(&bytes)?;
+    file.rewind()?;
+    submit_fd(file, "application/octet-stream".into(), "doc.bin".into())?;
+    wait(|| active().is_ok_and(|e| e.client.status.borrow().cursor.get() == 2))?;
+    let profile = std::fs::read(owner.join("vault"))?;
+    assert!(active()?.change_pass(b"wrong", b"new").is_err());
+    active()?.change_pass(b"first", b"second")?;
+    assert_eq!(std::fs::read(owner.join("vault"))?, profile);
+    assert!(!owner.join("device").exists() && !owner.join("client.db").exists());
+    vault::lock()?;
+    assert!(start_with(Some(&os)).is_err());
+    assert!(sync::once(1000, Some(&os)).is_err());
+    assert!(vault::unlock(b"first", &os).is_err());
+    vault::unlock(b"second", &Hardware(5))?;
+    assert!(active()?.hardware(false, b"bad", &os).is_err());
+    active()?.hardware(false, b"second", &os)?;
+    stop()?;
+    assert!(start_with(Some(&os)).is_err());
+    vault::unlock(b"second", &os)?;
+    active()?.hardware(true, b"second", &os)?;
+    stop()?;
+    assert!(start_with(Some(&Hardware(5))).is_err());
+    sync::once(5000, Some(&os))?;
+    assert!(active().is_err());
+
+    joiner()?;
+    assert!(vault::pair(&uri, false, &"a".repeat(64), &[], Some(&os)).is_err());
+    vault::pair(&uri, false, "", &[], Some(&os))?;
+    let member_id = hex::encode(active()?.client.transport.credentials.device.0);
+    assert!(!active()?.summary()?.has_passphrase_slot);
+    assert!(active()?.hardware(false, b"", &os).is_err());
+    assert!(active()?.recovery_code().is_err());
+    assert!(
+        active()?
+            .vault_edit(vault::Edit::Recover(b"invalid"))
+            .is_err()
+    );
+    active()?.vault_edit(vault::Edit::Recover(recovery.as_bytes()))?;
+    active()?.change_pass(&[], b"member")?;
+    stop()?;
+    admin()?;
+    start_with(Some(&os))?;
+    let pending = request(json!("VaultInfo"))?;
+    assert_eq!(
+        pending["Vault"]["pending_devices"][0]["device_id"],
+        member_id
+    );
+    request(json!({"VaultApprove":member_id}))?;
+    assert!(active()?.roster()?.pending_devices.is_empty());
+    request(json!("VaultRotate"))?;
+    wait(|| active().is_ok_and(|e| e.client.key_epoch() == Some(2)))?;
+    stop()?;
+
+    joiner()?;
+    start_with(Some(&os))?;
+    wait(|| active().is_ok_and(|e| e.client.status.borrow().cursor.get() == 2))?;
+    let query = request(json!({"Query":{"filter":{"kind":"Image"},"limit":10,"text":""}}))?;
+    assert_eq!(query["Page"]["rows"][0]["item_id"], json!(id));
+    assert_eq!(&**image_bytes(&hex::encode(id.0))?, image);
+    let dest = tmp.path().join("share.bin");
+    export_blob_to_path(String::new(), dest.display().to_string())?;
+    assert_eq!(std::fs::read(dest)?, bytes);
+    stop()?;
+    fn check(path: &Path, needle: &[u8]) -> Result<()> {
+        for file in std::fs::read_dir(path)? {
+            let path = file?.path();
+            if path.is_dir() {
+                check(&path, needle)?;
+            } else {
+                assert!(
+                    !std::fs::read(path)?
+                        .windows(needle.len())
+                        .any(|v| v == needle)
+                );
+            }
+        }
+        Ok(())
+    }
+    for root in [&owner, &member] {
+        check(root, image)?;
+        check(root, b"private file contents")?;
+    }
+    admin()?;
+    start_with(Some(&os))?;
+    request(json!({"RevokeDevice":member_id}))?;
+    wait(|| active().is_ok_and(|e| e.client.key_epoch() == Some(3)))?;
+    stop()?;
+    rt.block_on(server.shutdown())
+}
+
+#[test]
+fn controls_batch_pause_and_one_shot() -> Result<()> {
+    let _serial = ENGINE_TEST.lock().expect("engine");
+    let tmp = tempfile::tempdir()?;
+    let rt = runtime()?;
+    let server = rt.block_on(sc_server::run_server(
+        tmp.path().join("server"),
+        "127.0.0.1:0".parse()?,
+    ))?;
+    let ep = server.address.to_string();
+    let root = tmp.path().join("profile");
+    let uri = rt.block_on(server.pairing_uri(&ep))?;
+    let original = sc_protocol::PairingUri::parse(&uri)?;
+    let changed: Value = serde_json::from_str(&ui::invitation(&uri, "192.0.2.1:8765")?)?;
+    let selected = sc_protocol::PairingUri::parse(changed["uri"].as_str().context("no URI")?)?;
+    assert_eq!(selected.pin, original.pin);
+    assert_eq!(selected.token, original.token);
+    assert!(ui::invitation("syncclip://pair?v=1", "192.0.2.1:8765").is_err());
+    init(root.display().to_string(), uri)?;
+    start()?;
+    sync::once(5000, None)?;
+    assert!(active()?.client.status.borrow().online);
+    assert_eq!(
+        request(json!("Capabilities"))?["Capabilities"]["can_manage"],
+        true
+    );
+    let policy = request(json!("GetPolicy"))?["Policy"].clone();
+    request(json!({"SetPolicy":policy}))?;
+    assert!(request(json!({"SetPolicy":policy})).is_err());
+    let other = rt.block_on(sc_client::pair(&invite(&ep)?, "other"))?;
+    assert_eq!(
+        request(json!("Devices"))?["Devices"]
+            .as_array()
+            .context("devices")?
+            .len(),
+        2
+    );
+    request(json!({"Pause":i64::MAX}))?;
+    assert!(submit_text("paused".into()).is_err());
+    command(Command::Network(true))?;
+    stop()?;
+    assert!(sync::once(5000, None).is_err());
+    start()?;
+    assert_eq!(active()?.pause_until(), i64::MAX);
+    request(json!("Resume"))?;
+    sync::once(5000, None)?;
+    for (i, text) in ["https://example.com", "a second item"].iter().enumerate() {
+        submit_text(text.to_string())?;
+        wait(|| active().is_ok_and(|e| e.client.status.borrow().cursor.get() > i as i64))?;
+    }
+    assert_eq!(request(json!("PullAndApply"))?["Text"], "a second item");
+    let query = |filter| request(json!({"Query":{"filter":filter,"limit":100,"text":""}}));
+    let rows = |filter| -> Result<Vec<Value>> {
+        Ok(query(filter)?["Page"]["rows"]
+            .as_array()
+            .context("rows")?
+            .clone())
+    };
+    assert_eq!(rows(json!({"link_only":true}))?.len(), 1);
+    let page =
+        |after: Value| request(json!({"Query":{"filter":{},"text":"","limit":1,"after":after}}));
+    let first = page(Value::Null)?;
+    let second = page(first["Page"]["next"].clone())?;
+    let ids = [
+        first["Page"]["rows"][0]["item_id"].clone(),
+        second["Page"]["rows"][0]["item_id"].clone(),
+    ];
+    assert_ne!(ids[0], ids[1]);
+    assert_eq!(
+        request(json!({"BatchPatch":{"item_ids":ids,"patch":{"starred":true}}}))?["BatchUpdated"],
+        2
+    );
+    let starred = rows(json!({"starred":true}))?;
+    let revs: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            starred
+                .iter()
+                .find(|row| row["item_id"] == *id)
+                .expect("starred")["record_rev"]
+                .clone()
+        })
+        .collect();
+    // A revision conflict on the second page reports exactly one committed
+    // row. Retrying with the old selection must never overwrite a newer row.
+    let partial = request(
+        json!({"BatchPatch":{"item_ids":ids,"record_revs":[revs[0],1_000_000],"patch":{"pinned":true}}}),
+    )?;
+    assert_eq!(partial["BatchUpdated"], 1);
+    assert!(
+        request(json!({"BatchPatch":{"item_ids":ids,"record_revs":revs,"patch":{"deleted":true}}}))
+            .is_err()
+    );
+    sync::once(5000, None)?;
+    request(json!({"BatchPatch":{"item_ids":ids,"patch":{"deleted":true}}}))?;
+    assert_eq!(rows(json!({"deleted":true}))?.len(), 2);
+    request(json!({"PurgeItems":ids}))?;
+    assert!(rows(json!({"deleted":true}))?.is_empty());
+    command(Command::Network(false))?;
+    submit_text("durable".into())?;
+    stop()?;
+    sync::once(5000, None)?;
+    assert!(active().is_err());
+    let transport = sc_client::Transport::new(other)?;
+    assert!(!rt.block_on(transport.devices())?.is_empty());
+    start()?;
+    sync::once(5000, None)?;
+    assert_eq!(pull_text()?, "durable");
+    stop()?;
+    rt.block_on(server.shutdown())?;
+    let start = Instant::now();
+    assert!(sync::once(100, None).is_err());
+    assert!(start.elapsed() < Duration::from_secs(2) && active().is_err());
+    Ok(())
+}
+
+// Use a real pairing pin and the same TLS identity on a dedicated HTTP
+// listener. No Firebase credentials or external network are involved.
+#[test]
+fn push_registration_and_removal_over_pinned_tls() -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio_rustls::{
+        TlsAcceptor,
+        rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer},
+    };
+    let _serial = ENGINE_TEST.lock().expect("engine");
+    let tmp = tempfile::tempdir()?;
+    let rt = runtime()?;
+    let host = tmp.path().join("server");
+    let server = rt.block_on(sc_server::run_server(&host, "127.0.0.1:0".parse()?))?;
+    let uri = rt.block_on(server.pairing_uri(&server.address.to_string()))?;
+    let mut creds = rt.block_on(sc_client::pair(&uri, "push-test"))?;
+    let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+    creds.set_endpoint(&listener.local_addr()?.to_string())?;
+    let home = tmp.path().join("profile");
+    creds.save(&home)?;
+    atomic_write(&home, "pause", i64::MAX.to_string().as_bytes())?;
+    let key = PrivatePkcs8KeyDer::from(std::fs::read(host.join("key.der"))?);
+    #[expect(deprecated, reason = "match sc-server ring TLS provider")]
+    let tls = TlsAcceptor::from(Arc::new(
+        ServerConfig::builder_with_provider(
+            tokio_rustls::rustls::crypto::ring::default_provider().into(),
+        )
+        .with_protocol_versions(&[&tokio_rustls::rustls::version::TLS13])?
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![std::fs::read(host.join("cert.der"))?.into()],
+            key.into(),
+        )?,
+    ));
+    let fixture = rt.spawn(async move {
+        for method in ["PUT", "DELETE"] {
+            let mut io = BufReader::new(tls.accept(listener.accept().await?.0).await?);
+            let mut line = String::new();
+            io.read_line(&mut line).await?;
+            assert_eq!(
+                line,
+                format!("{method} /v1/devices/push-token HTTP/1.1\r\n")
+            );
+            let mut size = 0;
+            let mut authenticated = false;
+            loop {
+                line.clear();
+                ensure!(io.read_line(&mut line).await? != 0, "missing HTTP headers");
+                if line == "\r\n" {
+                    break;
+                }
+                let header = line.to_ascii_lowercase();
+                if let Some(len) = header.strip_prefix("content-length:") {
+                    size = len.trim().parse()?;
+                }
+                authenticated |= header.starts_with("authorization: bearer ");
+            }
+            assert!(authenticated);
+            let mut bytes = vec![0; size];
+            io.read_exact(&mut bytes).await?;
+            if method == "PUT" {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&bytes)?,
+                    json!({"token":"test-token","fid":"test-fid"})
+                );
+            } else {
+                assert!(bytes.is_empty())
+            }
+            io.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await?;
+            io.shutdown().await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    });
+    init(home.display().to_string(), String::new())?;
+    start()?;
+    sync::push(Some(sc_model::PushRegistration {
+        token: "test-token".into(),
+        fid: Some("test-fid".into()),
+    }))?;
+    sync::push(None)?;
+    rt.block_on(fixture)??;
+    stop()?;
+    rt.block_on(server.shutdown())
+}

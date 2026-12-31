@@ -2,9 +2,12 @@
 use super::*;
 use jni::{
     JNIEnv,
-    objects::{JClass, JString},
-    sys::{jboolean, jint, jstring},
+    objects::{JByteArray, JClass, JString, JValue},
+    sys::{jboolean, jbyteArray, jint, jstring},
 };
+use sc_core::vault::LocalVaultKey;
+use std::cell::RefCell;
+use zeroize::Zeroizing;
 
 fn string(env: &mut JNIEnv<'_>, s: JString<'_>) -> Result<String> {
     Ok(env.get_string(&s)?.into())
@@ -19,7 +22,7 @@ macro_rules! status{
     }
 }
 status!(Java_dev_syncclip_Native_init(env,home:JString<'_>,invitation:JString<'_>) init(string(&mut env,home)?,string(&mut env,invitation)?));
-status!(Java_dev_syncclip_Native_start(env) start());
+status!(Java_dev_syncclip_Native_start(env) start_with(Some(&AndroidStore(RefCell::new(&mut env)))));
 status!(Java_dev_syncclip_Native_stop(env) stop());
 status!(Java_dev_syncclip_Native_awaitPending(env) await_pending());
 status!(Java_dev_syncclip_Native_onNetworkChanged(env,on:jboolean) command(Command::Network(on!=0)));
@@ -50,4 +53,138 @@ pub extern "system" fn Java_dev_syncclip_Native_waitText(
     _: JClass<'_>,
 ) -> jstring {
     guarded(|| Ok(env.new_string(wait_text()?)?.into_raw()))
+}
+
+fn secret(env: &JNIEnv<'_>, bytes: JByteArray<'_>) -> Result<Zeroizing<Vec<u8>>> {
+    let result = Zeroizing::new(env.convert_byte_array(&bytes)?);
+    env.set_byte_array_region(bytes, 0, &vec![0; result.len()])?;
+    Ok(result)
+}
+
+// Java callbacks run synchronously on the originating JNI thread. Neither a
+// Java reference nor an environment is retained by the Rust client.
+struct AndroidStore<'a, 'local>(RefCell<&'a mut JNIEnv<'local>>);
+impl AndroidStore<'_, '_> {
+    fn invoke(&self, name: &str, input: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        let mut env = self.0.borrow_mut();
+        let arg = env.byte_array_from_slice(input)?;
+        let value = env
+            .call_static_method(
+                "dev/syncclip/Native",
+                name,
+                "([B)[B",
+                &[JValue::Object(&arg)],
+            )?
+            .l()?;
+        ensure!(!value.is_null(), "hardware unavailable");
+        secret(&env, value.into())
+    }
+}
+impl OsKeystore for AndroidStore<'_, '_> {
+    fn store(&self, key: &[u8; 32]) -> Result<Vec<u8>> {
+        Ok(self.invoke("wrapKey", key)?.to_vec())
+    }
+    fn load(&self, handle: &[u8]) -> Result<LocalVaultKey> {
+        let bytes = self.invoke("unwrapKey", handle)?;
+        Ok(LocalVaultKey::from_bytes(Zeroizing::new(
+            bytes.as_slice().try_into()?,
+        )))
+    }
+}
+
+status!(Java_dev_syncclip_Native_syncOnce(env,ms:jint) sync::once(ms, Some(&AndroidStore(RefCell::new(&mut env)))));
+status!(Java_dev_syncclip_Native_lockVault(env) vault::lock());
+status!(Java_dev_syncclip_Native_unlockVault(env,pass:JByteArray<'_>) vault::unlock(&secret(&env,pass)?, &AndroidStore(RefCell::new(&mut env))));
+status!(Java_dev_syncclip_Native_pairVault(env,uri:JString<'_>,create:jboolean,admin:JString<'_>,pass:JByteArray<'_>,remember:jboolean) {
+    let pass = secret(&env, pass)?;
+    let uri = string(&mut env,uri)?;
+    let admin = string(&mut env,admin)?;
+    let os = AndroidStore(RefCell::new(&mut env));
+    vault::pair(&uri,create!=0,&admin,&pass,(remember!=0).then_some(&os))
+});
+status!(Java_dev_syncclip_Native_changePassphrase(env,current:JByteArray<'_>,next:JByteArray<'_>) {
+    let old = secret(&env,current)?;
+    let new = secret(&env,next)?;
+    active()?.change_pass(&old, &new)
+});
+status!(Java_dev_syncclip_Native_setKeystore(env,enabled:jboolean,pass:JByteArray<'_>) {
+    let pass = secret(&env,pass)?;
+    active()?.hardware(enabled!=0,&pass,&AndroidStore(RefCell::new(&mut env)))
+});
+status!(Java_dev_syncclip_Native_recoverVault(env,code:JByteArray<'_>) {
+    let code = secret(&env,code)?;
+    active()?.vault_edit(vault::Edit::Recover(&code))
+});
+status!(Java_dev_syncclip_Native_registerPushToken(env,token:JString<'_>,fid:JString<'_>) {
+    let token = string(&mut env,token)?;
+    let fid = string(&mut env,fid)?;
+    ensure!(!token.is_empty(), "empty token");
+    sync::push(Some(sc_model::PushRegistration {token, fid:(!fid.is_empty()).then_some(fid)}))
+});
+status!(Java_dev_syncclip_Native_unregisterPushToken(env) sync::push(None));
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_syncclip_Native_recoveryCode(
+    env: JNIEnv<'_>,
+    _: JClass<'_>,
+) -> jbyteArray {
+    guarded(|| {
+        Ok(env
+            .byte_array_from_slice(active()?.recovery_code()?.as_bytes())?
+            .into_raw())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_syncclip_Native_imageBytes(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    id: JString<'_>,
+) -> jbyteArray {
+    guarded(|| {
+        let data = image_bytes(&string(&mut env, id)?)?;
+        Ok(env.byte_array_from_slice(&data)?.into_raw())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_syncclip_Native_status(env: JNIEnv<'_>, _: JClass<'_>) -> jstring {
+    guarded(|| Ok(env.new_string(ui::status()?)?.into_raw()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_syncclip_Native_parseInvitation(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    uri: JString<'_>,
+    ep: JString<'_>,
+) -> jstring {
+    guarded(|| {
+        let result = ui::invitation(&string(&mut env, uri)?, &string(&mut env, ep)?)?;
+        Ok(env.new_string(result)?.into_raw())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_syncclip_Native_control(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    json: JString<'_>,
+) -> jstring {
+    guarded(|| {
+        let result = ui::control(&string(&mut env, json)?)?;
+        Ok(env.new_string(result)?.into_raw())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_syncclip_Native_imageShare(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    id: JString<'_>,
+) -> jstring {
+    guarded(|| {
+        let info = media::image_share(&string(&mut env, id)?)?;
+        Ok(env.new_string(info)?.into_raw())
+    })
 }

@@ -2333,6 +2333,8 @@ name = "sc-ffi-android"
 version = "1.0.0"
 dependencies = [
  "anyhow",
+ "argon2",
+ "getrandom 0.4.4",
  "hex",
  "jni",
  "rustix",
@@ -2347,6 +2349,8 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-rustls",
+ "zeroize",
 ]
 
 [[package]]

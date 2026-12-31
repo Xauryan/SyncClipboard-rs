@@ -12,6 +12,9 @@ crate-type = ["cdylib", "rlib"]
 
 [target.'cfg(unix)'.dependencies]
 anyhow.workspace = true
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "zeroize"] }
+zeroize = "1"
+getrandom.workspace = true
 jni = "0.21.1"
 sc-client.workspace = true
 sc-core.workspace = true
@@ -27,4 +30,5 @@ tokio = { workspace = true, features = ["rt-multi-thread", "time", "sync"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 sc-server.workspace = true
+tokio-rustls.workspace = true
 rustix = { workspace = true, features = ["pipe"] }

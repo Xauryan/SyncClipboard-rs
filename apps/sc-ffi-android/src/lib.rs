@@ -3,10 +3,15 @@
 #![cfg(unix)]
 mod abi;
 mod java;
+mod media;
+mod sync;
 mod ui;
+mod vault;
 
 use anyhow::{Context, Result, ensure};
-use sc_client::{Client, Command, Credentials, Transport};
+use media::{export_blob_to_path, image_bytes};
+use sc_client::{Client, Command, Credentials};
+use sc_core::vault::envelope::OsKeystore;
 use sc_model::{BlobId, Mime, Payload};
 use sc_ui_core::{Session, UiAction};
 use std::{
@@ -33,6 +38,8 @@ static ENGINE: Mutex<Engine> = Mutex::new(Engine {
 
 struct Running {
     client: Client,
+    unlocked: Option<vault::Unlocked>,
+    gate: Arc<tokio::sync::Mutex<sync::Gate>>,
     home: PathBuf,
     ui: Mutex<Option<Arc<Session>>>,
     writes: tokio::sync::Mutex<watch::Receiver<Option<sc_core::Write>>>,
@@ -56,7 +63,10 @@ fn init(home: String, invitation: String) -> Result<()> {
     ensure!(home.is_absolute(), "expected private app directory");
     sc_storage::private_dir(&home)?;
     if !invitation.is_empty() {
-        ensure!(!home.join("device").exists(), "already paired");
+        ensure!(
+            !home.join("device").try_exists()? && !home.join("vault").try_exists()?,
+            "already paired"
+        );
         runtime()?
             .block_on(sc_client::pair(&invitation, "Android"))?
             .save(&home)?;
@@ -67,27 +77,94 @@ fn init(home: String, invitation: String) -> Result<()> {
     Ok(())
 }
 
-fn start() -> Result<()> {
-    let mut state = ENGINE.lock().map_err(|_| anyhow::anyhow!("engine lock"))?;
-    if state.running.is_some() {
+fn home() -> Result<PathBuf> {
+    ENGINE
+        .lock()
+        .expect("engine")
+        .home
+        .clone()
+        .context("init required")
+}
+
+fn atomic_write(home: &Path, name: &str, data: &[u8]) -> Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(home)?;
+    file.write_all(data)?;
+    file.as_file().sync_all()?;
+    file.persist(home.join(name))?;
+    File::open(home)?.sync_all()?;
+    Ok(())
+}
+
+impl Running {
+    fn load(os: Option<&dyn OsKeystore>) -> Result<Self> {
+        let home = home()?;
+        let unlocked = if home.join("vault").try_exists()? {
+            ensure!(!home.join("locked").try_exists()?, "manually locked");
+            Some(vault::Unlocked::load(&home, &[], os)?)
+        } else {
+            None
+        };
+        Self::open(home, unlocked, runtime()?)
+    }
+
+    fn open(
+        home: PathBuf,
+        mut unlocked: Option<vault::Unlocked>,
+        runtime: Runtime,
+    ) -> Result<Self> {
+        let gate = sync::Gate::load(&home)?;
+        let network = !gate.paused();
+        let client = {
+            let _guard = runtime.enter();
+            if let Some(store) = &mut unlocked {
+                let session = store.session(&home)?;
+                store.admin = session.vault.device.recovery_public().is_some();
+                Client::start_vault(&home, session, Default::default(), network)?
+            } else {
+                Client::start_plain(
+                    &home,
+                    Credentials::load(&home)?,
+                    Default::default(),
+                    false,
+                    network,
+                )?
+            }
+        };
+        let until = gate.until;
+        let engine = Self {
+            writes: tokio::sync::Mutex::new(client.writes.clone()),
+            client,
+            home,
+            unlocked,
+            gate: Arc::new(tokio::sync::Mutex::new(gate)),
+            ui: Mutex::default(),
+            stopped: watch::channel(false).0,
+            runtime,
+        };
+        engine.schedule_resume(until);
+        Ok(engine)
+    }
+}
+
+fn launch(running: Running) -> Result<()> {
+    let mut state = ENGINE.lock().expect("engine");
+    ensure!(
+        state.running.is_none() && state.home.as_ref() == Some(&running.home),
+        "profile changed"
+    );
+    state.running = Some(Arc::new(running));
+    Ok(())
+}
+
+fn start_with(os: Option<&dyn OsKeystore>) -> Result<()> {
+    if active().is_ok() {
         return Ok(());
     }
-    let home = state.home.clone().context("init required")?;
-    let credentials = Credentials::load(&home)?;
-    let runtime = runtime()?;
-    let client = {
-        let _guard = runtime.enter();
-        Client::start(&home, credentials, Default::default())?
-    };
-    state.running = Some(Arc::new(Running {
-        writes: tokio::sync::Mutex::new(client.writes.clone()),
-        client,
-        home,
-        ui: Mutex::default(),
-        stopped: watch::channel(false).0,
-        runtime,
-    }));
-    Ok(())
+    launch(Running::load(os)?)
+}
+
+fn start() -> Result<()> {
+    start_with(None)
 }
 
 fn stop() -> Result<()> {
@@ -116,11 +193,28 @@ fn active() -> Result<Arc<Running>> {
 
 fn command(cmd: Command) -> Result<String> {
     let engine = active()?;
-    engine.runtime.block_on(engine.client.request(cmd))
+    engine.run(cmd)
 }
 
 fn submit_fd(file: File, mime: String, name: String) -> Result<()> {
-    command(Command::SubmitFile(file, mime, name))?;
+    let engine = active()?;
+    // The generic encrypted SubmitFile path always constructs Mime::File.
+    // Preserve encoded pictures without ever importing a plaintext snapshot.
+    if engine.client.encrypted()
+        && let Ok(kind) = mime.parse::<Mime>()
+        && kind.compressed_media()
+    {
+        use std::io::Read;
+        let mut bytes = vec![];
+        file.take(sc_model::IMAGE_LIMIT as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        engine.run(Command::Image(sc_core::Image {
+            mime: kind,
+            bytes: bytes.into(),
+        }))?;
+    } else {
+        engine.run(Command::SubmitFile(file, mime, name))?;
+    }
     Ok(())
 }
 
@@ -141,6 +235,7 @@ fn submit_text(text: String) -> Result<()> {
 /// is no local head yet, but keep cached data usable without a network.
 fn pull_text() -> Result<String> {
     let running = active()?;
+    ensure!(running.pause_until() == 0, "synchronization paused");
     let mut status = running.client.status.clone();
     if status.borrow().head.is_none() {
         running.runtime.block_on(async {
@@ -191,8 +286,9 @@ fn wait_text() -> Result<String> {
                 _=stop.wait_for(|v|*v)=>anyhow::bail!("stopped"),
                 result=writes.changed()=>{
                     result?;
-                    if let Some(write)=writes.borrow_and_update().as_ref() && write.image.is_none(){
-                        return Ok(write.text.clone());
+                    let text = writes.borrow_and_update().as_ref().filter(|w| w.image.is_none()).map(|w| w.text.clone());
+                    if let Some(text) = text && !engine.gate.lock().await.paused() {
+                        return Ok(text);
                     }
                 }
             }
@@ -226,69 +322,12 @@ fn ui_poll_patch(ms: u32) -> Result<String> {
         .expect("UI state")
         .clone()
         .context("no UI")?;
+    // A long poll must not keep an unlocked vault alive after lock().
+    drop(engine);
     let patch = ui
         .wait(Duration::from_millis(ms.min(30_000).into()))
         .context("no patch")?;
     Ok(serde_json::to_string(&patch)?)
-}
-
-// A local blob ID can be exported directly. A history ID (or empty for
-// Head) also permits fetching a missing file with its authoritative size.
-fn export_blob_to_path(item: String, path: String) -> Result<()> {
-    let engine = active()?;
-    let client = &engine.client;
-    let owner = if item.is_empty() {
-        client.status.borrow().head.context("no head")?
-    } else {
-        sc_model::ItemId(
-            hex::decode(&item)?
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("invalid item id"))?,
-        )
-    };
-    let cas = sc_storage::Cas::new(sc_core::SyncCoordinator::cas_dir(&engine.home))?;
-    let dest = Path::new(&path);
-    ensure!(!dest.try_exists()?, "destination already exists");
-    let parent = dest.parent().context("expected destination")?;
-    let mut out = tempfile::NamedTempFile::new_in(parent)?;
-    let local = BlobId(owner.0);
-    if !item.is_empty()
-        && let Ok(file) = cas.open(local)
-    {
-        copy_blob(&cas, local, file.metadata()?.len(), &mut out)?;
-    } else {
-        let item = engine.runtime.block_on(client.describe(owner))?;
-        let rep = item
-            .representations
-            .iter()
-            .find(|r| r.mime != Mime::Html && r.mime != Mime::Tree)
-            .context("no exportable representation")?;
-        match &rep.payload {
-            Payload::Inline(data) => out.write_all(data)?,
-            Payload::BlobRef { id, size } => {
-                ensure!(*size <= sc_protocol::MAX_FILE_SIZE, "file too large");
-                if cas.path(*id).is_file() {
-                    copy_blob(&cas, *id, *size, &mut out)?;
-                } else {
-                    let transport = Transport::new(Credentials::load(&engine.home)?)?;
-                    engine
-                        .runtime
-                        .block_on(transport.export(out.reopen()?, *id, *size))?;
-                }
-            }
-        }
-    }
-    out.as_file().sync_all()?;
-    out.persist_noclobber(dest)?;
-    Ok(())
-}
-
-fn copy_blob(cas: &sc_storage::Cas, id: BlobId, size: u64, out: &mut impl Write) -> Result<()> {
-    ensure!(
-        std::io::copy(&mut cas.open(id)?, out)? == size,
-        "wrong blob length"
-    );
-    Ok(())
 }
 
 fn guarded<T: Default>(f: impl FnOnce() -> Result<T>) -> T {
@@ -300,6 +339,8 @@ fn guarded<T: Default>(f: impl FnOnce() -> Result<T>) -> T {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+
+    mod consumer;
     use super::*;
     use abi::*;
     use std::{
