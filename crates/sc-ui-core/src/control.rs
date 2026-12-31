@@ -67,7 +67,7 @@ pub async fn control(root: &Path, req: ControlRequest) -> io::Result<ControlRepl
 /// The process survives the ephemeral history window. A permission or protocol
 /// error must never start a second daemon.
 pub fn ensure_daemon() -> io::Result<()> {
-    use sc_ipc::asynchronous::{self as ipc, tokio};
+    use sc_ipc::asynchronous::tokio;
     use std::{
         process::{Command, Stdio},
         time::Duration,
@@ -76,23 +76,21 @@ pub fn ensure_daemon() -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let probe = || {
-        runtime
-            .block_on(async {
-                match tokio::time::timeout(
-                    Duration::from_secs(1),
-                    ipc::request(&root, ControlRequest::Ping),
-                )
-                .await??
-                {
-                    ControlResponse::Ok => Ok(true),
-                    _ => Err(io::Error::other("scd Ping failed")),
-                }
-            })
-            .or_else(|e| match e.kind() {
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => Ok(false),
-                _ => Err(e),
-            })
+    let probe = || match runtime.block_on(control(&root, ControlRequest::Ping)) {
+        Ok(ControlReply {
+            response: ControlResponse::Ok,
+            ..
+        }) => Ok(true),
+        Ok(_) => Err(io::Error::other("scd Ping failed")),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
     };
     if probe()? {
         return Ok(());

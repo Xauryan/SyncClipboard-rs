@@ -213,3 +213,6 @@ impl SelectionSet {
         self.0.clear();
     }
 }
+
+#[cfg(any(windows, target_os = "linux"))]
+pub mod desktop;

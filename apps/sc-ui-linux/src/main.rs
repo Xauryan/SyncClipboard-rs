@@ -13,8 +13,9 @@ fn main() -> gtk::glib::ExitCode {
     }
     let app = gtk::Application::builder()
         .application_id("org.syncclip.History")
+        .flags(gtk::gio::ApplicationFlags::HANDLES_COMMAND_LINE)
         .build();
-    app.connect_activate(panel::show);
+    panel::connect(&app);
     app.run()
 }
 

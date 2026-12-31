@@ -424,7 +424,8 @@ impl State {
 }
 
 async fn request(root: &Backend, req: Request) -> io::Result<Response> {
-    timeout(Duration::from_secs(35), async {
+    let seconds = if matches!(req, Request::Ping) { 1 } else { 35 };
+    timeout(Duration::from_secs(seconds), async {
         match root {
             Backend::Desktop(path) => {
                 let request = match req {
@@ -502,9 +503,16 @@ async fn run(
     jobs.start(&root, Job::Opened, Request::UiOpened);
     let (send, mut events) = mpsc::channel(8);
     let watch_root = root.clone();
+    let notifications = out.clone();
     tokio::spawn(async move {
         while !send.is_closed() {
-            let _ = subscribe(&watch_root, &send).await;
+            if let Err(e) = subscribe(&watch_root, &send).await
+                && notifications
+                    .send(failure(format!("事件订阅断开，正在重连 · {e}")))
+                    .is_err()
+            {
+                break;
+            }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     });

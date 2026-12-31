@@ -7,7 +7,6 @@ use windows::Win32::Graphics::{
     Imaging::*,
 };
 
-pub const TOP: u32 = 50;
 pub struct Renderer {
     factory: ID2D1Factory,
     write: IDWriteFactory,
@@ -17,6 +16,10 @@ pub struct Renderer {
     bitmaps: HashMap<ItemId, ID2D1Bitmap>,
     pub paths: HashMap<ItemId, PathBuf>,
     pub size: D2D_SIZE_U,
+    pub top: u32,
+    pub scale: f32,
+    pub grid: bool,
+    pub columns: usize,
     pub heights: HeightIndex,
     pub scroll: u64,
     palette: Palette,
@@ -116,6 +119,10 @@ impl Renderer {
                 bitmaps: HashMap::new(),
                 paths: HashMap::new(),
                 size: Default::default(),
+                top: 0,
+                scale: 1.0,
+                grid: false,
+                columns: 1,
                 heights: HeightIndex::default(),
                 scroll: 0,
                 palette: Palette::current(),
@@ -152,33 +159,82 @@ impl Renderer {
         self.clamp();
     }
 
+    pub fn zoom(&mut self, scale: f32) -> Result<()> {
+        if self.scale != scale {
+            // SAFETY: The text format remains on the window's UI apartment.
+            self.format = unsafe {
+                self.write.CreateTextFormat(
+                    w!("Segoe UI"),
+                    None,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    16.0 * scale,
+                    w!(""),
+                )?
+            };
+            self.scale = scale;
+        }
+        Ok(())
+    }
+
     pub fn measure(&mut self, rows: &Rows, first: usize) {
+        let s = self.scale;
+        if self.grid {
+            self.columns = ((self.size.width as f32 / (160.0 * s)) as usize).clamp(2, 10);
+            self.heights = HeightIndex::new(std::iter::repeat_n(
+                (174.0 * s) as u32,
+                rows.items.len().div_ceil(self.columns),
+            ));
+            self.clamp();
+            return;
+        }
+        self.columns = 1;
         if first == 0 {
             self.heights = HeightIndex::default();
         }
         for row in &rows.items[first..] {
             let height = if row.kind == HistoryKind::Image {
-                96
+                96.0 * s
             } else {
                 let text: Vec<_> = label(row).encode_utf16().collect();
-                let width = self.size.width.saturating_sub(44).max(1) as f32;
+                let width = (self.size.width as f32 - 70.0 * s).max(1.0);
                 let mut metrics = DWRITE_TEXT_METRICS::default();
                 // SAFETY: DirectWrite borrows the UTF-16 slice and writes one metrics struct.
                 unsafe {
                     let _ = self
                         .write
-                        .CreateTextLayout(&text, &self.format, width, 120.0)
+                        .CreateTextLayout(&text, &self.format, width, 120.0 * s)
                         .and_then(|layout| layout.GetMetrics(&mut metrics));
                 }
-                (metrics.height.ceil() as u32 + 24).clamp(48, 144)
+                (metrics.height + 24.0 * s).clamp(48.0 * s, 144.0 * s)
             };
-            self.heights.push(height);
+            self.heights.push(height.ceil() as u32);
         }
         self.clamp();
     }
 
     pub fn viewport(&self) -> u64 {
-        u64::from(self.size.height.saturating_sub(TOP))
+        u64::from(self.size.height.saturating_sub(self.top))
+    }
+    pub fn visible(&self, count: usize) -> std::ops::Range<usize> {
+        let first = self.heights.locate(self.scroll) * self.columns;
+        let end = (self.heights.locate(self.scroll + self.viewport()) + 1) * self.columns;
+        first.min(count)..end.min(count)
+    }
+    pub fn hit(&self, x: i32, y: i32) -> Option<(usize, bool)> {
+        if y < self.top as i32 || x < 0 || x >= self.size.width as i32 {
+            return None;
+        }
+        let line = self
+            .heights
+            .locate(self.scroll + (y - self.top as i32) as u64);
+        let w = self.size.width as f32 / self.columns as f32;
+        let column = (x as f32 / w) as usize;
+        Some((
+            line * self.columns + column,
+            x as f32 - column as f32 * w < 40.0 * self.scale,
+        ))
     }
     pub fn clamp(&mut self) {
         self.scroll = self
@@ -215,7 +271,9 @@ impl Renderer {
         hwnd: HWND,
         rows: &Rows,
         selected: usize,
-        session: &Session,
+        checked: &SelectionSet,
+        desktop: &Desktop,
+        qr_y: i32,
     ) -> Result<()> {
         // SAFETY: The owner calls paint between BeginPaint and EndPaint. Device
         // resources are apartment-local and discarded together on target loss.
@@ -240,29 +298,97 @@ impl Renderer {
             let highlight = target.CreateSolidColorBrush(&self.palette.selection, None)?;
             let active = target.CreateSolidColorBrush(&self.palette.selected_text, None)?;
             let width = self.size.width as f32;
-            let first = self.heights.locate(self.scroll);
-            let end =
-                (self.heights.locate(self.scroll + self.viewport()) + 1).min(rows.items.len());
+            let visible = self.visible(rows.items.len());
             self.bitmaps
-                .retain(|id, _| rows.items[first..end].iter().any(|r| r.item_id == *id));
+                .retain(|id, _| rows.items[visible.clone()].iter().any(|r| r.item_id == *id));
             target.BeginDraw();
             target.Clear(Some(&self.palette.background));
+            if desktop.screen.page != Page::History {
+                for e in &desktop.screen.elements {
+                    if let Element::Qr(qr) = e {
+                        let n = i32::from(qr.width);
+                        let step = ((self.size.width as i32 - 20) / (n + 8))
+                            .clamp(1, (4.0 * self.scale).ceil().max(3.0) as i32);
+                        let left = (self.size.width as i32 - (n + 8) * step) / 2;
+                        let extent = ((n + 8) * step) as f32;
+                        let white = D2D1_COLOR_F {
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: 1.0,
+                        };
+                        text.SetColor(&white);
+                        target.FillRectangle(
+                            &rect(
+                                left as f32,
+                                qr_y as f32,
+                                left as f32 + extent,
+                                qr_y as f32 + extent,
+                            ),
+                            &text,
+                        );
+                        text.SetColor(&D2D1_COLOR_F {
+                            a: 1.0,
+                            ..Default::default()
+                        });
+                        target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                        for (i, &m) in qr.modules.iter().enumerate() {
+                            if m != 0 {
+                                let x = (left + (i as i32 % n + 4) * step) as f32;
+                                let y = (qr_y + (i as i32 / n + 4) * step) as f32;
+                                target.FillRectangle(
+                                    &rect(x, y, x + step as f32, y + step as f32),
+                                    &text,
+                                );
+                            }
+                        }
+                        target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    }
+                }
+                return target.EndDraw(None, None);
+            }
+            let s = self.scale;
+            let card = width / self.columns as f32;
             target.PushAxisAlignedClip(
-                &rect(0.0, TOP as f32, width, self.size.height.max(TOP) as f32),
+                &rect(
+                    0.0,
+                    self.top as f32,
+                    width,
+                    self.size.height.max(self.top) as f32,
+                ),
                 D2D1_ANTIALIAS_MODE_ALIASED,
             );
-            for (index, row) in rows.items.iter().enumerate().take(end).skip(first) {
-                let edge =
-                    |n| TOP as f32 + (self.heights.prefix(n) as i64 - self.scroll as i64) as f32;
-                let (top, bottom) = (edge(index), edge(index + 1));
+            for index in visible {
+                let row = &rows.items[index];
+                let line = index / self.columns;
+                let edge = |n| {
+                    self.top as f32 + (self.heights.prefix(n) as i64 - self.scroll as i64) as f32
+                };
+                let (top, bottom) = (edge(line), edge(line + 1));
+                let x = card * (index % self.columns) as f32;
+                let right = x + card - 6.0 * s;
                 let brush = if index == selected {
-                    target.FillRectangle(&rect(8.0, top, width - 8.0, bottom - 2.0), &highlight);
+                    target.FillRectangle(&rect(x + 4.0 * s, top, right, bottom - 2.0), &highlight);
                     &active
                 } else {
                     &text
                 };
-                let mut left = 22.0;
+                let mut left = x + 42.0 * s;
+                let mut text_y = top + 10.0 * s;
                 let id = row.item_id;
+                let square = rect(x + 14.0 * s, top + 14.0 * s, x + 30.0 * s, top + 30.0 * s);
+                target.DrawRectangle(&square, brush, s, None);
+                if checked.contains(&id) {
+                    target.FillRectangle(
+                        &rect(
+                            square.left + 3.0 * s,
+                            square.top + 3.0 * s,
+                            square.right - 3.0 * s,
+                            square.bottom - 3.0 * s,
+                        ),
+                        brush,
+                    );
+                }
                 if !self.bitmaps.contains_key(&id)
                     && let Some(path) = self.paths.get(&id)
                 {
@@ -272,21 +398,30 @@ impl Renderer {
                         }
                         Err(_) => {
                             self.paths.remove(&id);
-                            let _ = session.send(Action::ThumbnailUnavailable {
-                                item_id: id,
-                                content_rev: row.record_rev,
-                            });
+                            if let Some(session) = &desktop.session
+                                && let Err(e) = session.send(Action::ThumbnailUnavailable {
+                                    item_id: id,
+                                    content_rev: row.record_rev,
+                                })
+                            {
+                                caption(hwnd, &e.to_string());
+                            }
                         }
                     }
                 }
                 if let Some(bitmap) = self.bitmaps.get(&id) {
                     let size = bitmap.GetSize();
-                    let scale = 72.0 / size.width.max(size.height).max(1.0);
+                    let limit = if self.grid {
+                        (card - 52.0 * s).clamp(1.0, 120.0 * s)
+                    } else {
+                        72.0 * s
+                    };
+                    let scale = limit / size.width.max(size.height).max(1.0);
                     let dest = rect(
                         left,
-                        top + 10.0,
+                        top + 10.0 * s,
                         left + size.width * scale,
-                        top + 10.0 + size.height * scale,
+                        top + 10.0 * s + size.height * scale,
                     );
                     target.DrawBitmap(
                         bitmap,
@@ -295,13 +430,18 @@ impl Renderer {
                         D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                         None,
                     );
-                    left += 86.0;
+                    if self.grid {
+                        left = x + 10.0 * s;
+                        text_y = top + 138.0 * s;
+                    } else {
+                        left += 86.0 * s;
+                    }
                 }
                 let content: Vec<_> = label(row).encode_utf16().collect();
                 target.DrawText(
                     &content,
                     &self.format,
-                    &rect(left, top + 10.0, width - 22.0, bottom - 8.0),
+                    &rect(left, text_y, right.max(left + 1.0), bottom - 6.0 * s),
                     brush,
                     D2D1_DRAW_TEXT_OPTIONS_CLIP,
                     DWRITE_MEASURING_MODE_NATURAL,
