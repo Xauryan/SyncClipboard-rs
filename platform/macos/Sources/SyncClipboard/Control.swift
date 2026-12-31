@@ -89,26 +89,39 @@ struct Runtime {
 enum Daemon {
     private static let queue = DispatchQueue(label: "org.syncclip.control", qos: .userInitiated)
 
-    static func call(_ request: Any) throws -> Reply {
-        let data = try JSONSerialization.data(withJSONObject: request, options: .fragmentsAllowed)
+    private static func exchange(_ data: Data) throws -> Data {
         let json = String(decoding: data, as: UTF8.self)
         guard let pointer = json.withCString({ sc_ui_control(nil, $0) }) else {
             throw Failure("无法连接后台服务")
         }
         defer { sc_ui_free(pointer) }
-        return try Reply(Data(bytes: pointer, count: strlen(pointer)))
+        return Data(bytes: pointer, count: strlen(pointer))
     }
 
-    static func request(_ request: Any, completion: @escaping (Result<Reply, Error>) -> Void) {
-        queue.async {
-            let result = Result { try call(request) }
-            DispatchQueue.main.async { completion(result) }
+    static func call(_ request: Any) throws -> Reply {
+        let data = try JSONSerialization.data(withJSONObject: request, options: .fragmentsAllowed)
+        return try Reply(exchange(data))
+    }
+
+    @MainActor
+    static func request(_ request: Any, completion: @escaping @MainActor (Result<Reply, Error>) -> Void) {
+        // Only immutable bytes cross the queue boundary. Keep the JSON objects
+        // and the completion on the main actor, and the blocking C call off it.
+        Task {
+            do {
+                let data = try JSONSerialization.data(withJSONObject: request, options: .fragmentsAllowed)
+                let reply: Data = try await withCheckedThrowingContinuation { continuation in
+                    queue.async { continuation.resume(with: Result { try exchange(data) }) }
+                }
+                completion(.success(try Reply(reply)))
+            } catch { completion(.failure(error)) }
         }
     }
 
     static func invitation(_ input: String, address: String) throws -> String {
         let uri = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !uri.isEmpty else { throw Failure("请先粘贴管理员发来的一次性邀请码") }
+        let address = address.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !address.isEmpty else { return uri }
         var fields = uri.components(separatedBy: "&")
         guard !address.contains("&"), let i = fields.firstIndex(where: { $0.hasPrefix("ep=") }) else {

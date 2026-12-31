@@ -1,10 +1,11 @@
 import AppKit
 import ServiceManagement
 
+@MainActor
 final class ActionButton: NSButton {
-    private var operation: (() -> Void)?
+    private var operation: (@MainActor () -> Void)?
 
-    convenience init(_ title: String, operation: @escaping () -> Void) {
+    convenience init(_ title: String, operation: @escaping @MainActor () -> Void) {
         self.init(frame: .zero)
         self.title = title
         self.action = #selector(performAction)
@@ -57,6 +58,7 @@ private final class Form: NSStackView {
     override var isFlipped: Bool { true }
 }
 
+@MainActor
 final class Manager: NSObject, NSWindowDelegate {
     private let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 580, height: 640),
         styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
@@ -75,10 +77,11 @@ final class Manager: NSObject, NSWindowDelegate {
     private var page: Page = .onboarding
     private var runtime: Runtime?
     private weak var pauseButton: NSButton?
-    private let route: (Page) -> Void
-    var isVisible: Bool { window.isVisible }
+    private let route: @MainActor (Page) -> Void
+    private var isVisible: Bool { window.isVisible }
+    var isBusy: Bool { busy }
 
-    init(route: @escaping (Page) -> Void) {
+    init(route: @escaping @MainActor (Page) -> Void) {
         self.route = route
         super.init()
         window.title = "SyncClipboard"
@@ -243,7 +246,7 @@ final class Manager: NSObject, NSWindowDelegate {
         append(control)
     }
 
-    private func button(_ title: String, _ action: @escaping (Manager) throws -> Void) {
+    private func button(_ title: String, _ action: @escaping @MainActor (Manager) throws -> Void) {
         append(ActionButton(title) { [weak self] in
             guard let self, !self.busy else { return }
             do { try action(self) } catch { self.message.stringValue = error.localizedDescription }
@@ -261,7 +264,7 @@ final class Manager: NSObject, NSWindowDelegate {
         return value
     }
 
-    private func request(_ command: Any, then: @escaping (Manager, Reply) throws -> Void) {
+    private func request(_ command: Any, then: @escaping @MainActor (Manager, Reply) throws -> Void) {
         guard !busy else { return }
         busy = true
         message.stringValue = "正在处理…"

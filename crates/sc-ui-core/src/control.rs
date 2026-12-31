@@ -1,5 +1,6 @@
 //! Wizard/settings requests can run before there is any history session.
 use qrcodegen_no_heap::{QrCode, QrCodeEcc, Version};
+use sc_ipc::asynchronous::tokio::runtime::{Builder, Runtime};
 use sc_ipc::serde::{Deserialize, Serialize};
 pub use sc_ipc::{
     Capabilities, Config, DeviceInfo, FcmClientConfig, Invitation, InvitationStatus,
@@ -67,16 +68,16 @@ pub async fn control(root: &Path, req: ControlRequest) -> io::Result<ControlRepl
 /// The process survives the ephemeral history window. A permission or protocol
 /// error must never start a second daemon.
 pub fn ensure_daemon() -> io::Result<()> {
-    use sc_ipc::asynchronous::tokio;
+    let runtime = Builder::new_current_thread().enable_all().build()?;
+    ensure_daemon_at(&sc_ipc::home()?, &runtime)
+}
+
+pub(crate) fn ensure_daemon_at(root: &Path, runtime: &Runtime) -> io::Result<()> {
     use std::{
         process::{Command, Stdio},
         time::Duration,
     };
-    let root = sc_ipc::home()?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let probe = || match runtime.block_on(control(&root, ControlRequest::Ping)) {
+    let probe = || match runtime.block_on(control(root, ControlRequest::Ping)) {
         Ok(ControlReply {
             response: ControlResponse::Ok,
             ..
@@ -107,16 +108,27 @@ pub fn ensure_daemon() -> io::Result<()> {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let mut child = command
+    command
         .arg("daemon")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    let reaper = launch_in_group(command)?;
+    #[cfg(not(unix))]
+    let mut child = command.spawn()?;
     for _ in 0..60 {
         if probe()? {
             return Ok(());
         }
+        #[cfg(unix)]
+        if reaper.is_finished() {
+            let status = reaper
+                .join()
+                .map_err(|_| io::Error::other("sc-reap failed"))??;
+            return Err(io::Error::other(format!("scd 已退出 ({status})")));
+        }
+        #[cfg(not(unix))]
         if let Some(status) = child.try_wait()? {
             return Err(io::Error::other(format!("scd 已退出 ({status})")));
         }
@@ -125,9 +137,40 @@ pub fn ensure_daemon() -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::TimedOut, "等待 scd 就绪超时"))
 }
 
+#[cfg(unix)]
+fn launch_in_group(
+    mut command: std::process::Command,
+) -> io::Result<std::thread::JoinHandle<io::Result<std::process::ExitStatus>>> {
+    use std::os::unix::process::CommandExt;
+    command.process_group(0);
+    // Spawn inside the waiter so even a thread creation failure cannot
+    // leave a child behind. Dropping the JoinHandle detaches the waiter.
+    std::thread::Builder::new()
+        .name("sc-reap".into())
+        .spawn(move || {
+            let mut child = command.spawn()?;
+            child.wait()
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn daemon_has_its_own_process_group_and_is_reaped() -> io::Result<()> {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args([
+            "-c",
+            r#"read pid comm state ppid pgid rest < /proc/self/stat && test "$pgid" = "$pid""#,
+        ]);
+        let reaper = launch_in_group(command)?;
+        assert_eq!(reaper.thread().name(), Some("sc-reap"));
+        assert!(reaper.join().expect("waiter panicked")?.success());
+        Ok(())
+    }
+
     #[test]
     fn qr_has_valid_size_finders_and_timing() -> io::Result<()> {
         let qr = QrMatrix::encode("HELLO WORLD")?;

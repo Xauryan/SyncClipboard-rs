@@ -700,8 +700,3 @@ pub(super) async fn desktop_control(
 ) -> io::Result<ControlReply> {
     ControlReply::new(request(&Backend::Desktop(root.to_owned()), req).await?)
 }
-impl Session {
-    pub async fn control(&self, req: Request) -> io::Result<ControlReply> {
-        ControlReply::new(request(&self.root, req).await?)
-    }
-}

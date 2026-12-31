@@ -1,8 +1,9 @@
 import AppKit
 import Darwin
 
+@MainActor
 final class History: NSObject, NSWindowDelegate, NSSearchFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {
-    private let route: (Page) -> Void
+    private let route: @MainActor (Page) -> Void
     private var panel: HistoryPanel?
     private var table: NSTableView?
     private var session: Session?
@@ -23,7 +24,7 @@ final class History: NSObject, NSWindowDelegate, NSSearchFieldDelegate, NSTableV
     private var anchor: NSButton?
     var isVisible: Bool { panel != nil }
 
-    init(route: @escaping (Page) -> Void) {
+    init(route: @escaping @MainActor (Page) -> Void) {
         self.route = route
         super.init()
         grid.setButtonType(.toggle)

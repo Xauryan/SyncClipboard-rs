@@ -115,7 +115,9 @@ impl Controls {
         // SAFETY: The parent and font are live for all children. Win32 copies
         // UTF-16 text synchronously. Restore and release the measurement DC.
         unsafe {
-            if label || matches!(click, Click::Check(_)) {
+            if label
+                || style & BS_MULTILINE != 0 && matches!(click, Click::Check(_) | Click::Command(_))
+            {
                 let dc = GetDC(Some(parent));
                 let old = SelectObject(dc, self.font.into());
                 let mut r = RECT {
@@ -276,7 +278,7 @@ impl Panel {
                     hwnd,
                     &format!("有 {pending} 台新设备等待审批 · 查看"),
                     Click::Command(Command::Go(Page::Vault)),
-                    0,
+                    BS_MULTILINE,
                     0,
                     1,
                 )?;

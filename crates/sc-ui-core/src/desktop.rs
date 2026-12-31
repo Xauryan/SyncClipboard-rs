@@ -2,10 +2,10 @@
 //! copies the values back before dispatch. One worker serializes mutations and
 //! polls, so network round trips never run inside a native event callback.
 use super::{ControlRequest as R, ControlResponse as Reply, *};
-use sc_ipc::asynchronous::tokio::runtime::Builder;
+use sc_ipc::asynchronous::tokio::{runtime::Builder, sync::mpsc};
 use std::{
     io,
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -212,11 +212,20 @@ impl Screen {
             .iter()
             .any(|e| matches!(e, Element::Check(f, _, true) if *f == field))
     }
-    fn number<T: std::str::FromStr>(&self, field: Field) -> io::Result<T> {
+    fn number(&self, field: Field) -> io::Result<u64> {
         self.text(field)
             .trim()
             .parse()
             .map_err(|_| io::Error::other("请填写有效的非负整数"))
+    }
+    fn zoom(&self) -> io::Result<u16> {
+        u16::try_from(self.number(Field::Zoom)?)
+            .ok()
+            .filter(|z| (50..=200).contains(z))
+            .ok_or_else(|| io::Error::other("缩放范围为 50%–200%"))
+    }
+    fn policy_limit(&self, field: Field) -> io::Result<u32> {
+        u32::try_from(self.number(field)?).map_err(|_| io::Error::other("保留策略数值过大"))
     }
     fn password(&mut self, remember: bool) {
         self.input(Field::Password, "本机口令", "");
@@ -550,12 +559,8 @@ impl Screen {
                 }
             }
             Command::Zoom => {
-                let zoom = self.number(Field::Zoom)?;
-                if !(50..=200).contains(&zoom) {
-                    return Err(io::Error::other("缩放范围为 50%–200%"));
-                }
                 target = None;
-                R::SetZoom(zoom)
+                R::SetZoom(self.zoom()?)
             }
             Save => {
                 let mut c = self.config.clone();
@@ -565,7 +570,7 @@ impl Screen {
                 c.dir_sync_enabled = self.checked(Dirs);
                 c.auto_paste_enabled = self.checked(AutoPaste);
                 c.lan_mdns_enabled = self.checked(Mdns);
-                c.ui_zoom_percent = self.number(Field::Zoom)?;
+                c.ui_zoom_percent = self.zoom()?;
                 c.validate()?;
                 R::SetConfig(c)
             }
@@ -577,9 +582,9 @@ impl Screen {
             Revoke(i) => R::RevokeDevice(self.devices[i].device_id.clone()),
             Policy => R::SetPolicy(SpacePolicy {
                 enabled: self.checked(Retain),
-                max_items: self.number(MaxItems)?,
-                retention_days: self.number(RetentionDays)?,
-                trash_days: self.number(TrashDays)?,
+                max_items: self.policy_limit(MaxItems)?,
+                retention_days: self.policy_limit(RetentionDays)?,
+                trash_days: self.policy_limit(TrashDays)?,
                 protect_starred: self.checked(ProtectStar),
                 protect_pinned: self.checked(ProtectPin),
                 policy_rev: self
@@ -683,9 +688,6 @@ impl Screen {
                 self.elements.push(Element::Code(code));
                 self.button("隐藏恢复码", Command::Go(Page::Vault));
             }
-            Reply::Ok if self.page == Page::Settings => {
-                self.config.ui_zoom_percent = self.number(Field::Zoom)?
-            }
             Reply::Ok => return Ok("已提交敏感复制请求"),
             _ => return Err(io::Error::other("scd 返回了意外的响应")),
         }
@@ -698,6 +700,7 @@ struct Work {
     target: Option<Page>,
 }
 enum Update {
+    Zoom(u16),
     Screen(Box<Screen>),
     Reply(ControlReply),
 }
@@ -734,6 +737,18 @@ impl Work {
                 {
                     return Ok(Update::Reply(reply));
                 }
+            }
+            // Pause changes only runtime state. Replacing the whole settings
+            // screen would discard unsaved preferences on the same page.
+            if matches!(request, R::Pause(_) | R::Resume) {
+                send(request)?;
+                return Ok(Update::Reply(send(R::Runtime)?));
+            }
+            if let R::SetZoom(zoom) = request {
+                let Reply::Ok = send(R::SetZoom(zoom))?.response else {
+                    return Err(io::Error::other("scd 未确认缩放设置"));
+                };
+                return Ok(Update::Zoom(zoom));
             }
             let reply = send(request)?;
             if self.target.is_none() {
@@ -775,7 +790,7 @@ pub struct Desktop {
     pub screen: Box<Screen>,
     pub message: String,
     pub session: Option<Session>,
-    tx: mpsc::Sender<Work>,
+    tx: mpsc::UnboundedSender<Work>,
     result: Arc<Mutex<Option<io::Result<Update>>>>,
     worker: std::thread::JoinHandle<()>,
     home: std::path::PathBuf,
@@ -786,13 +801,17 @@ pub struct Desktop {
 
 impl Desktop {
     pub fn new(page: Page) -> io::Result<Self> {
-        ensure_daemon()?;
-        Self::connect(sc_ipc::home()?, page)
+        Self::connect_with(sc_ipc::home()?, page, true)
     }
 
+    /// Attach to an explicit endpoint without launching the user's service.
     pub fn connect(home: std::path::PathBuf, page: Page) -> io::Result<Self> {
+        Self::connect_with(home, page, false)
+    }
+
+    fn connect_with(home: std::path::PathBuf, page: Page, launch: bool) -> io::Result<Self> {
         let runtime = Builder::new_current_thread().enable_all().build()?;
-        let (tx, requests) = mpsc::channel::<Work>();
+        let (tx, mut requests) = mpsc::unbounded_channel::<Work>();
         // There is never more than one request in flight. Share a single
         // result slot with the UI timer instead of a second unbounded queue.
         let result = Arc::new(Mutex::new(None));
@@ -801,8 +820,18 @@ impl Desktop {
         let worker = std::thread::Builder::new()
             .name("sc-control".into())
             .spawn(move || {
-                for job in requests {
-                    let result = job.execute(&mut |req| runtime.block_on(control(&root, req)));
+                let mut startup_error = if launch {
+                    ensure_daemon_at(&root, &runtime).err()
+                } else {
+                    None
+                };
+                while let Some(job) = requests.blocking_recv() {
+                    let result = match startup_error.take() {
+                        Some(e) => Err(io::Error::other(format!(
+                            "无法启动 SyncClipboard 后台服务 · {e}"
+                        ))),
+                        None => job.execute(&mut |req| runtime.block_on(control(&root, req))),
+                    };
                     *slot.lock().expect("control result") = Some(result);
                 }
             })?;
@@ -875,7 +904,11 @@ impl Desktop {
             self.message = "后台控制线程已停止".into();
             return false;
         }
-        if self.flight == Flight::Idle && Instant::now() >= self.poll_at {
+        // Leave an initial connection error visible until the user retries.
+        if self.flight == Flight::Idle
+            && (self.session.is_some() || self.screen.page != Page::History)
+            && Instant::now() >= self.poll_at
+        {
             self.poll_at = Instant::now() + Duration::from_secs(2);
             let request = if let Some(i) = &self.screen.invitation {
                 R::InvitationStatus(i.invitation_id.clone())
@@ -892,6 +925,9 @@ impl Desktop {
         }
         let result = self.result.lock().expect("control result").take();
         if let Some(result) = result {
+            if self.flight == Flight::User {
+                self.message.clear();
+            }
             self.flight = Flight::Idle;
             self.poll_at = Instant::now() + Duration::from_secs(2);
             let changed = match result.and_then(|u| self.update(u)) {
@@ -914,6 +950,10 @@ impl Desktop {
 
     fn update(&mut self, update: Update) -> io::Result<bool> {
         match update {
+            Update::Zoom(zoom) => {
+                self.screen.config.ui_zoom_percent = zoom;
+                self.message = "操作完成".into();
+            }
             Update::Screen(screen) => {
                 if self.screen.runtime.state != screen.runtime.state {
                     self.session = None;
@@ -1125,6 +1165,50 @@ mod tests {
         screen.build(None)?;
         assert_eq!(screen.text(Field::Endpoint), "");
         assert!(screen.work(Command::Create).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn numeric_fields_reject_truncation_and_zoom_uses_the_acknowledged_value() -> io::Result<()> {
+        let mut screen = Screen::default();
+        screen.input(Field::Zoom, "", " 150 ");
+        screen.input(Field::MaxBytes, "", u64::MAX.to_string());
+        screen.input(Field::MaxItems, "", "4294967296");
+        assert_eq!(screen.number(Field::MaxBytes)?, u64::MAX);
+        assert!(screen.policy_limit(Field::MaxItems).is_err());
+        let job = screen.work(Command::Zoom)?;
+        let Element::Input(_, _, value) = &mut screen.elements[0] else {
+            panic!("zoom field")
+        };
+        *value = "65686".into(); // Would truncate to 150 as u16.
+        assert!(screen.work(Command::Zoom).is_err());
+        let update = job.execute(&mut |r| {
+            assert_eq!(r, R::SetZoom(150));
+            ControlReply::new(Reply::Ok)
+        })?;
+        assert!(matches!(update, Update::Zoom(150)));
+        Ok(())
+    }
+
+    #[test]
+    fn pause_refresh_does_not_replace_the_settings_form() -> io::Result<()> {
+        let screen = Screen {
+            page: Page::Settings,
+            ..Default::default()
+        };
+        let update = screen.work(Command::Pause)?.execute(&mut |r| {
+            ControlReply::new(match r {
+                R::Pause(i64::MAX) => Reply::Ok,
+                R::Runtime => Reply::Runtime(RuntimeStatus {
+                    paused: true,
+                    ..Default::default()
+                }),
+                _ => panic!("unexpected form reload"),
+            })
+        })?;
+        assert!(
+            matches!(update, Update::Reply(ControlReply { response: Reply::Runtime(runtime), .. }) if runtime.paused)
+        );
         Ok(())
     }
 

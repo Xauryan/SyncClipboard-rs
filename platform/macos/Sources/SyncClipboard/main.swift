@@ -6,6 +6,7 @@ final class HistoryPanel: NSPanel {
     override var canBecomeKey: Bool { true }
 }
 
+@MainActor
 final class MenuApp: NSObject, NSApplicationDelegate {
     private var status: NSStatusItem!
     private var hotKey: EventHotKeyRef?
@@ -19,6 +20,7 @@ final class MenuApp: NSObject, NSApplicationDelegate {
     private var refreshing = false
     private var firstLaunch = true
     private var navigation = 0
+    private var navigating = false
     private var launchPage = Page.launch(CommandLine.arguments)
     private let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
 
@@ -122,6 +124,9 @@ final class MenuApp: NSObject, NSApplicationDelegate {
                 }
                 try daemon.run()
                 self.ownedDaemon = daemon
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(150)) { [weak self] in
+                    self?.refresh()
+                }
             } catch {
                 self.status.button?.toolTip = "无法启动后台服务 · " + error.localizedDescription
             }
@@ -156,23 +161,29 @@ final class MenuApp: NSObject, NSApplicationDelegate {
             firstLaunch = false
             if let page = launchPage { open(page) }
             else if !state.ready { open(.onboarding) }
-        } else if old != state.state && (manager?.isVisible == true || !state.ready) {
+        } else if !navigating && !state.ready && old != state.state {
             open(.history)
         }
     }
 
+    private var canRefresh: Bool { !terminating && !navigating && manager?.isBusy != true }
+
     @objc private func refresh() {
-        guard !terminating, !refreshing else { return }
+        guard canRefresh, !refreshing else { return }
+        let version = navigation
         refreshing = true
         Daemon.request("Runtime") { [weak self] reply in
-            guard let self, !self.terminating else { return }
+            guard let self else { return }
             self.refreshing = false
+            // A poll sent before creation must not redirect the new invitation page.
+            guard self.canRefresh, version == self.navigation else { return }
             do { self.update(try Runtime(reply.get())) }
             catch { self.status.button?.toolTip = error.localizedDescription }
         }
     }
 
     private func open(_ page: Page) {
+        navigating = true
         navigation += 1
         let version = navigation
         Daemon.request("Runtime") { [weak self] result in
@@ -188,12 +199,16 @@ final class MenuApp: NSObject, NSApplicationDelegate {
                 self.status.button?.toolTip = state.label
                 Daemon.request("GetConfig") { [weak self] reply in
                     guard let self, !self.terminating, version == self.navigation else { return }
+                    self.navigating = false
                     do {
                         let config: Fields = try reply.get().value("Config")
                         self.present(page, state: state, config: config)
                     } catch { self.report(error) }
                 }
-            } catch { self.report(error) }
+            } catch {
+                self.navigating = false
+                self.report(error)
+            }
         }
     }
 

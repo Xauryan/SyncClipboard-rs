@@ -319,9 +319,15 @@ impl View {
     }
 
     fn render(self: &Rc<Self>) {
-        let d = self.desktop.borrow();
-        let history = d.screen.page == Page::History;
-        let zoom = i32::from(d.screen.config.ui_zoom_percent);
+        // Replacing widgets can synchronously bind rows and send actions.
+        let (history, zoom, has_session) = {
+            let d = self.desktop.borrow();
+            (
+                d.screen.page == Page::History,
+                i32::from(d.screen.config.ui_zoom_percent),
+                d.session.is_some(),
+            )
+        };
         if self.zoom.replace(zoom) != zoom {
             self.css.load_from_data(&format!(
                 "window.syncclip {{ font-size: {}px; }}",
@@ -332,7 +338,7 @@ impl View {
         self.form.set_visible(!history);
         self.history.set_visible(history);
         self.form.set_child(None::<&gtk::Widget>);
-        if d.session.is_none() {
+        if !has_session {
             self.clear();
         }
         if history {
@@ -340,7 +346,7 @@ impl View {
             return;
         }
         let form = gtk::Box::new(Vertical, 10);
-        for (index, element) in d.screen.elements.iter().enumerate() {
+        for (index, element) in self.desktop.borrow().screen.elements.iter().enumerate() {
             let weak = Rc::downgrade(self);
             match element {
                 Element::Note(text) => form.append(&note(text)),
@@ -496,10 +502,11 @@ impl View {
                 _ => (),
             }
         }
-        let d = self.desktop.borrow();
-        self.form.set_sensitive(!d.busy());
-        let runtime = &d.screen.runtime;
-        let pending = runtime.pending_approvals;
+        let (busy, pending) = {
+            let d = self.desktop.borrow();
+            (d.busy(), d.screen.runtime.pending_approvals)
+        };
+        self.form.set_sensitive(!busy);
         if pending > 0 {
             let title = format!("有 {pending} 台新设备等待审批 · 查看");
             if self.banner.label().as_deref() != Some(&title) {
@@ -507,6 +514,8 @@ impl View {
             }
         }
         self.banner.set_visible(pending > 0);
+        let d = self.desktop.borrow();
+        let runtime = &d.screen.runtime;
         let status = if !d.message.is_empty() {
             &d.message
         } else if runtime.paused {

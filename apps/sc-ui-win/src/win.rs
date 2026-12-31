@@ -35,6 +35,7 @@ struct Panel {
     edit: HWND,
     desktop: Desktop,
     controls: Controls,
+    confirming: bool,
     checked: SelectionSet,
     rows: Rows,
     render: Renderer,
@@ -106,24 +107,22 @@ impl Panel {
         }
     }
 
+    fn prompt(&mut self, click: Click) -> Option<&'static str> {
+        match click {
+            Click::Command(cmd) => {
+                self.controls.collect(&mut self.desktop);
+                self.desktop.screen.confirmation(cmd)
+            }
+            Click::Batch(3) if !self.checked.is_empty() => Some(PURGE_WARNING),
+            _ => None,
+        }
+    }
+
     fn command(&mut self, click: Click) {
         match click {
             Click::Command(cmd) => {
-                if self.desktop.busy() && !matches!(cmd, Command::Go(_)) {
-                    caption(self.hwnd, "正在处理，请稍候…");
-                    return;
-                }
-                self.controls.collect(&mut self.desktop);
-                if self
-                    .desktop
-                    .screen
-                    .confirmation(cmd)
-                    .is_some_and(|message| !confirm(self.hwnd, message))
-                {
-                    return;
-                }
                 if self.desktop.run(cmd) {
-                    self.refresh_layout(true);
+                    self.refresh_layout(false);
                 }
                 self.status();
             }
@@ -163,9 +162,7 @@ impl Panel {
                         0 => self.send(Action::BatchStar(ids, true)),
                         1 => self.send(Action::BatchPin(ids, true)),
                         2 => self.send(Action::BatchDelete(ids, deleted)),
-                        3 if confirm(self.hwnd, PURGE_WARNING) => {
-                            self.send(Action::BatchPurge(ids))
-                        }
+                        3 => self.send(Action::BatchPurge(ids)),
                         _ => (),
                     }
                 }
@@ -373,8 +370,12 @@ impl Panel {
     }
 
     fn drain(&mut self) {
-        // SAFETY: Modal/nested callbacks are excluded by the window's RefCell.
+        // SAFETY: The panel owns this window for the duration of dispatch.
         if unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+            let page = self.desktop.screen.page;
+            if page != Page::History {
+                self.controls.collect(&mut self.desktop);
+            }
             let old = self.desktop.message.clone();
             let changed = self.desktop.tick();
             if changed {
@@ -384,7 +385,7 @@ impl Panel {
                     self.render.paths.clear();
                     self.render.discard();
                 }
-                self.refresh_layout(true);
+                self.refresh_layout(page != self.desktop.screen.page);
             }
             if changed || old != self.desktop.message {
                 self.status();
@@ -530,11 +531,6 @@ impl Panel {
                         text: read_edit(self.edit),
                     });
                 }
-                WM_COMMAND if w.0 >> 16 == BN_CLICKED as usize => {
-                    if let Some(click) = self.controls.click(l) {
-                        self.command(click);
-                    }
-                }
                 WM_PAINT => {
                     let mut ps = PAINTSTRUCT::default();
                     let _ = BeginPaint(self.hwnd, &mut ps);
@@ -618,12 +614,56 @@ impl Panel {
 }
 
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    // Native EDIT and accessibility calls can synchronously re-enter. Delegate
-    // nested messages without manufacturing another mutable panel reference.
-    if PANEL.with(|slot| {
-        slot.try_borrow_mut()
-            .is_ok_and(|mut p| p.as_mut().is_some_and(|p| p.message(msg, w, l)))
-    }) {
+    let mut prompt = None;
+    let handled = PANEL.with(|slot| {
+        let Ok(mut slot) = slot.try_borrow_mut() else {
+            // An EDIT or accessibility callback may re-enter. Never let
+            // DefWindowProc destroy the window while its owner is borrowed.
+            return matches!(msg, WM_CLOSE | REOPEN);
+        };
+        let Some(panel) = slot.as_mut() else {
+            return false;
+        };
+        // Keep the form, selection and command indices fixed under the dialog.
+        if panel.confirming
+            && matches!(
+                msg,
+                WM_TIMER | WM_CLOSE | REOPEN | WM_COMMAND | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK
+            )
+        {
+            return true;
+        }
+        if msg == WM_COMMAND
+            && w.0 >> 16 == BN_CLICKED as usize
+            && let Some(click) = panel.controls.click(l)
+        {
+            if panel.desktop.busy()
+                && matches!(click, Click::Command(cmd) if !matches!(cmd, Command::Go(_)))
+            {
+                caption(hwnd, "正在处理，请稍候…");
+            } else if let Some(text) = panel.prompt(click) {
+                panel.confirming = true;
+                prompt = Some((text, click));
+            } else {
+                panel.command(click);
+            }
+            return true;
+        }
+        panel.message(msg, w, l)
+    });
+    // MessageBoxW runs a nested message loop. Release the RefCell borrow first.
+    if let Some((text, click)) = prompt {
+        let approved = confirm(hwnd, text);
+        PANEL.with_borrow_mut(|slot| {
+            if let Some(panel) = slot {
+                panel.confirming = false;
+                if approved {
+                    panel.command(click);
+                }
+            }
+        });
+    }
+    if handled {
         return LRESULT(0);
     }
     // SAFETY: Unhandled messages retain their exact system-provided arguments.
@@ -685,6 +725,7 @@ fn create_panel(desktop: Desktop) -> Result<Panel> {
             edit,
             desktop,
             controls: Controls::default(),
+            confirming: false,
             checked: SelectionSet::default(),
             render: Renderer::new()?,
             rows: Rows::default(),
@@ -762,7 +803,7 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn focus_and_cancel_edit_on_hide() -> std::result::Result<(), Box<dyn std::error::Error>> {
+fn hidden_panel_lifecycle() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let desktop = Desktop::connect(
         std::env::temp_dir().join("sc-win-test-no-daemon"),
         Page::History,
@@ -785,8 +826,49 @@ fn focus_and_cancel_edit_on_hide() -> std::result::Result<(), Box<dyn std::error
             assert!(panel.editing.is_none());
             assert_eq!(read_edit(panel.edit), "原搜索词");
         }
-        DestroyWindow(panel.hwnd)?;
-        drop(panel);
+        let hwnd = panel.hwnd;
+        panel.desktop.screen.page = Page::Settings;
+        panel.desktop.screen.config.ui_zoom_percent = 200;
+        let title = "Long command caption ".repeat(8);
+        panel.desktop.screen.elements = vec![
+            Element::Input(sc_ui_core::desktop::Field::MaxBytes, "Limit", "123".into()),
+            Element::Button(title.clone(), Command::Save),
+        ];
+        MoveWindow(hwnd, 0, 0, 340, 280, false)?;
+        panel.layout(true)?;
+        let button = FindWindowExW(Some(hwnd), None, w!("BUTTON"), &HSTRING::from(title))?;
+        let mut rect = RECT::default();
+        GetWindowRect(button, &mut rect)?;
+        assert!((rect.bottom - rect.top) as f32 > 32.0 * panel.render.scale);
+        let search = panel.edit;
+        let field = || -> Result<HWND> {
+            let first = FindWindowExW(Some(hwnd), None, w!("EDIT"), None)?;
+            if first == search {
+                FindWindowExW(Some(hwnd), Some(first), w!("EDIT"), None)
+            } else {
+                Ok(first)
+            }
+        };
+        SetWindowTextW(field()?, w!("456"))?;
+        panel.controls.scroll(hwnd, 24);
+        assert!(panel.message(WM_SIZE, WPARAM(0), LPARAM(0)));
+        assert_eq!(read_edit(field()?), "456");
+        assert_eq!(panel.controls.offset, 24);
+
+        panel.confirming = true;
+        PANEL.set(Some(panel));
+        // Exercise both native re-entry during a mutable borrow and the
+        // unborrowed modal loop without requiring a human to dismiss a dialog.
+        for event in [WM_CLOSE, REOPEN] {
+            PANEL.with_borrow_mut(|_| {
+                SendMessageW(hwnd, event, None, None);
+            });
+            SendMessageW(hwnd, event, None, None);
+            assert!(IsWindow(Some(hwnd)).as_bool());
+            assert!(!IsWindowVisible(hwnd).as_bool());
+        }
+        PANEL.set(None);
+        DestroyWindow(hwnd)?;
         CoUninitialize();
     }
     Ok(())
