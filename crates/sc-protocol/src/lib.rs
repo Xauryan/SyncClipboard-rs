@@ -74,3 +74,7 @@ pub use snapshot::{Snapshot, SnapshotPage};
 
 mod tree;
 pub use tree::*;
+
+mod invitation;
+pub use invitation::{PairingUri, valid_endpoint};
+pub mod supervisor;

@@ -95,6 +95,9 @@ fn exchange_public(seed: &[u8; 32]) -> [u8; 32] {
 }
 
 impl DeviceKeys {
+    pub fn admin_key(&self) -> [u8; 32] {
+        self.admin
+    }
     pub fn owner() -> Result<Self> {
         let mut keys = Self::new([0; 32])?;
         keys.admin = keys.public().signing;

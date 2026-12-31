@@ -614,7 +614,17 @@ pub fn initialize(db: &mut Connection, encrypted: bool) -> Result<()> {
     if legacy_events {
         tx.execute("ALTER TABLE server_events RENAME TO old_events", [])?;
     }
+    let legacy_codes = tx.table_exists(None, "pairing_codes")?
+        && !tx.column_exists(None, "pairing_codes", "invitation_id")?;
+    if legacy_codes {
+        tx.execute("ALTER TABLE pairing_codes RENAME TO old_codes", [])?;
+    }
     tx.execute_batch(include_str!("schema.sql"))?;
+    if legacy_codes {
+        tx.execute_batch("INSERT INTO pairing_codes(code_hash,space_id,expires_at_ms,invitation_id,purpose,created_at_ms)
+            SELECT code_hash,space_id,expires_at_ms,randomblob(16),'join',expires_at_ms-300000 FROM old_codes;
+            DROP TABLE old_codes;")?;
+    }
     if legacy_events {
         tx.execute_batch(
             "INSERT INTO server_events SELECT * FROM old_events; DROP TABLE old_events;",

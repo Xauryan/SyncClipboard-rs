@@ -93,6 +93,9 @@ impl Drop for Credentials {
 impl zeroize::ZeroizeOnDrop for Credentials {}
 
 impl Credentials {
+    pub fn endpoint(&self) -> &str {
+        self.endpoint.as_str()
+    }
     pub fn set_endpoint(&mut self, ep: &str) -> Result<()> {
         self.endpoint = authority(ep)?;
         Ok(())
@@ -143,43 +146,53 @@ async fn register(
     identity: Option<sc_protocol::encrypted::Identity>,
     recovery: Option<[u8; 32]>,
 ) -> Result<Credentials> {
-    let mut fields = BTreeMap::new();
-    for field in uri
-        .strip_prefix("syncclip://pair?")
-        .context("invalid invitation")?
-        .split('&')
-    {
-        let (key, value) = field.split_once('=').context("invalid field")?;
-        ensure!(fields.insert(key, value).is_none(), "duplicate field");
-    }
-    let field = |k| fields.get(k).copied().context("incomplete invitation");
-    ensure!(field("v")? == "1", "unsupported version");
-    let endpoint = authority(field("ep")?)?;
-    let pin = parse(field("pin")?)?;
-    let space = SpaceId(parse(field("sid")?)?);
+    let invitation = sc_protocol::PairingUri::parse(uri)?;
+    ensure!(
+        invitation
+            .mode
+            .is_none_or(|m| (m == sc_model::SpaceMode::Encrypted) == identity.is_some()),
+        "pairing mode mismatch"
+    );
+    let pin = invitation.pin;
+    let space = invitation.space_id;
     let request = PairRequest {
         space_id: space,
-        code: parse(field("tok")?)?,
+        code: invitation.token,
         name: name.to_owned(),
         identity,
         recovery,
     };
-    let req = Request::post(format!("https://{endpoint}/v1/devices/pair"))
-        .header(header::CONTENT_TYPE, "application/cbor")
-        .body(body(request.encode()?))?;
-    let reply = timeout(Duration::from_secs(8), async {
-        let res = pool(pin)?.request(req).await?;
-        ensure!(
-            res.status() == StatusCode::OK,
-            "pair: HTTP {}",
-            res.status()
-        );
-        let data = Limited::new(res.into_body(), PAIR_LIMIT)
-            .collect()
+    let (endpoint, reply) = timeout(Duration::from_secs(8), async {
+        let https = pool(pin)?;
+        for ep in std::iter::once(&invitation.endpoint).chain(invitation.alt.iter()) {
+            let endpoint = authority(ep)?;
+            let req = Request::post(format!("https://{endpoint}/v1/devices/pair"))
+                .header(header::CONTENT_TYPE, "application/cbor")
+                .body(body(request.encode()?))?;
+            let res = match tokio::time::timeout(
+                Duration::from_secs(if invitation.alt.is_empty() { 8 } else { 2 }),
+                https.request(req),
+            )
             .await
-            .map_err(io::Error::other)?
-            .to_bytes();
-        Ok::<_, anyhow::Error>(PairResponse::decode(&data)?)
+            {
+                Ok(Ok(res)) => res,
+                _ if !invitation.alt.is_empty() => continue,
+                Ok(Err(e)) => return Err(e.into()),
+                Err(e) => return Err(e.into()),
+            };
+            ensure!(
+                res.status() == StatusCode::OK,
+                "pair: HTTP {}",
+                res.status()
+            );
+            let data = Limited::new(res.into_body(), PAIR_LIMIT)
+                .collect()
+                .await
+                .map_err(io::Error::other)?
+                .to_bytes();
+            return Ok::<_, anyhow::Error>((endpoint, PairResponse::decode(&data)?));
+        }
+        anyhow::bail!("no reachable pairing endpoint")
     })
     .await??;
     Ok(Credentials {
@@ -330,6 +343,43 @@ impl Transport {
     pub async fn set_policy(&self, policy: sc_model::SpacePolicy) -> Result<sc_model::SpacePolicy> {
         self.management(Method::PUT, "policy", serde_json::to_vec(&policy)?)
             .await
+    }
+
+    pub async fn capabilities(&self) -> Result<sc_model::Capabilities> {
+        self.management(Method::GET, "capabilities", vec![]).await
+    }
+    pub async fn invite(
+        &self,
+        request: &sc_model::IssueInvitation,
+    ) -> Result<sc_model::Invitation> {
+        self.management(Method::POST, "invitations", serde_json::to_vec(request)?)
+            .await
+    }
+    pub async fn invitation(&self, id: &str) -> Result<sc_model::InvitationStatus> {
+        parse::<16>(id)?;
+        self.management(Method::GET, &format!("invitations/{id}"), vec![])
+            .await
+    }
+    pub async fn devices(&self) -> Result<Vec<sc_model::DeviceInfo>> {
+        self.management(Method::GET, "devices", vec![]).await
+    }
+    async fn delete(&self, resource: &str, id: &str) -> Result<()> {
+        parse::<16>(id)?;
+        let res = self
+            .request(Method::DELETE, &format!("{resource}/{id}"), body(vec![]))
+            .await?;
+        ensure!(
+            res.status() == StatusCode::NO_CONTENT,
+            "delete: HTTP {}",
+            res.status()
+        );
+        Ok(())
+    }
+    pub async fn revoke_invitation(&self, id: &str) -> Result<()> {
+        self.delete("invitations", id).await
+    }
+    pub async fn remove_device(&self, id: &str) -> Result<()> {
+        self.delete("devices", id).await
     }
 
     pub async fn revoke(&self, device: DeviceId) -> Result<()> {

@@ -91,6 +91,17 @@ async fn encrypted_space_full_lifecycle() -> Result<()> {
     let victim = bob.transport.credentials.device;
     owner.admit(victim).await?;
     owner.admit(carol.transport.credentials.device).await?;
+    assert!(owner.transport.capabilities().await?.can_manage);
+    assert!(!bob.transport.capabilities().await?.can_manage);
+    assert!(bob.transport.devices().await.is_err());
+    let request = sc_model::IssueInvitation {
+        endpoint: ep.clone(),
+        ttl_secs: 300,
+        alt: vec![],
+    };
+    assert!(bob.transport.invite(&request).await.is_err());
+    let issued = owner.transport.invite(&request).await?;
+    assert_eq!(sc_protocol::PairingUri::parse(&issued.uri)?.admin, Some(pk));
     bob.sync(None).await?;
     carol.sync(None).await?;
     let api = owner.transport.clone();

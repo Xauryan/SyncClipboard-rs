@@ -4,6 +4,9 @@ mod db;
 mod download;
 mod epochs;
 mod http;
+mod management;
+mod supervision;
+pub use management::offline_invite;
 mod policy;
 mod snapshots;
 mod trees;
@@ -84,6 +87,7 @@ struct App {
     cas: sc_storage::Cas,
     peer: Option<sc_storage::Cas>,
     space: SpaceId,
+    spki_pin: [u8; 32],
     encrypted: bool,
     attempts: Mutex<http::PairingLimit>,
     changes: broadcast::Sender<(SpaceId, u64, EventSeq, Bytes)>,
@@ -143,32 +147,8 @@ impl Server {
 
     /// Use a LAN IP or DNS name here if the listener was bound to a wildcard.
     pub async fn pairing_uri(&self, endpoint: &str) -> Result<String> {
-        let authority: hyper::http::uri::Authority = endpoint.parse()?;
-        anyhow::ensure!(
-            authority.port_u16().is_some() && !endpoint.contains('@'),
-            "expected host:port"
-        );
-        let mut code = [0; 32];
-        getrandom::fill(&mut code)?;
-        let hash = *blake3::hash(&code).as_bytes();
-        let sid = self.app.space.0;
-        self.app
-            .query(move |db| {
-                let now = now_ms();
-                db.execute("DELETE FROM pairing_codes WHERE expires_at_ms<=?", [now])?;
-                db.execute(
-                    "INSERT INTO pairing_codes VALUES (?,?,?)",
-                    rusqlite::params![hash, sid, now + 300_000],
-                )?;
-                Ok(())
-            })
-            .await?;
-        Ok(format!(
-            "syncclip://pair?v=1&sid={}&pin={}&tok={}&ep={endpoint}",
-            hex::encode(sid),
-            hex::encode(self.spki_sha256),
-            hex::encode(code)
-        ))
+        let issued = self.local_code(endpoint, 300, false).await?;
+        issued.uri(self.app.space, self.spki_sha256, None, endpoint, &[])
     }
 
     pub async fn compact_events(&self, through: EventSeq) -> Result<usize> {
@@ -276,6 +256,7 @@ async fn start(
         db_path: root.join("server.db"),
         verifiers: Arc::new(tokio::sync::Semaphore::new(2)),
         space,
+        spki_pin: spki_sha256,
         encrypted,
         cas: sc_storage::Cas::new(if root.join("server-cas").is_dir() {
             root.join("server-cas")

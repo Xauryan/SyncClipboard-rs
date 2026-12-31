@@ -26,6 +26,9 @@ impl EncryptedSession {
         let mut salt = [0; 16];
         getrandom::fill(&mut salt)?;
         let local = store.unlock(&salt)?;
+        if let Some(admin) = sc_protocol::PairingUri::parse(uri)?.admin {
+            ensure!(keys.admin_key() == admin, "administrator key mismatch");
+        }
         let identity = keys.public();
         let creds = register(uri, "encrypted", Some(identity), keys.recovery_public()).await?;
         ensure!(

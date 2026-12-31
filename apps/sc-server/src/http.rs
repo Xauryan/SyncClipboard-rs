@@ -1,5 +1,5 @@
-use crate::snapshots;
 use crate::{App, Device, bridge, download::download, now_ms, uploads, ws};
+use crate::{management, snapshots};
 use axum::{
     Extension, Router,
     body::{Body, to_bytes},
@@ -29,6 +29,17 @@ pub fn routes(app: Arc<App>) -> Router {
         .route(
             "/v1/policy",
             get(crate::policy::get).put(crate::policy::put),
+        )
+        .route("/v1/capabilities", get(management::capabilities))
+        .route("/v1/invitations", post(management::issue))
+        .route(
+            "/v1/invitations/{id}",
+            get(management::status).delete(management::cancel),
+        )
+        .route("/v1/devices", get(management::devices))
+        .route(
+            "/v1/devices/{id}",
+            axum::routing::delete(management::remove),
         )
         .route("/v1/connect", get(ws::connect))
         .route(
@@ -141,7 +152,8 @@ async fn authorize(
     let cipher = path.starts_with("/v1/cipher/");
     let management = path.starts_with("/v1/epochs");
     if scoped != bridge
-        || ((plain_data || path.starts_with("/v1/devices/")) && mode != 0)
+        || ((plain_data || path == "/v1/devices/bridge-token" || path.ends_with("/revoke"))
+            && mode != 0)
         || ((cipher || management) && (!app.encrypted || mode == 0 || device.space != app.space))
         || (mode != 0 && !management && !approved)
         || (cipher && request.headers().contains_key("x-local-peer-hint"))
@@ -210,18 +222,18 @@ async fn pair(
         .map_err(|_| Status::REQUEST_TIMEOUT)?
         .map_err(|_| Status::PAYLOAD_TOO_LARGE)?;
     let req = PairRequest::decode(&data).map_err(|_| Status::BAD_REQUEST)?;
-    if req.identity.is_some() != app.encrypted
-        || (req.recovery.is_some() && !app.encrypted)
-        || req.space_id != app.space
-    {
+    if req.identity.is_some() != app.encrypted || (req.recovery.is_some() && !app.encrypted) {
         return Err(Status::FORBIDDEN);
     }
     let reply = app
         .query(move |db| {
             let tx = db.transaction_with_behavior(Immediate)?;
             if tx.execute(
-                "DELETE FROM pairing_codes WHERE space_id=? AND code_hash=? AND expires_at_ms>?",
-                params![req.space_id.0, blake3::hash(&req.code).as_bytes(), now_ms()],
+                "UPDATE pairing_codes SET consumed_at_ms=?3 WHERE space_id=?1 AND code_hash=?2
+                AND expires_at_ms>?3 AND consumed_at_ms IS NULL AND revoked_at_ms IS NULL
+                AND EXISTS(SELECT 1 FROM spaces WHERE space_id=?1 AND space_mode=?4)
+                AND (issued_by IS NULL OR EXISTS(SELECT 1 FROM devices WHERE device_id=issued_by AND revoked_at IS NULL AND space_id=?1))",
+                params![req.space_id.0, blake3::hash(&req.code).as_bytes(), now_ms(),req.identity.is_some()],
             )? == 0
             {
                 return Ok(None);
@@ -289,7 +301,7 @@ async fn pair(
         .into_response())
 }
 
-async fn revoke(
+pub(super) async fn revoke(
     State(app): State<Arc<App>>,
     Extension(peer): Extension<Device>,
     Path(hex): Path<String>,
@@ -299,6 +311,7 @@ async fn revoke(
     let revoked = app.revoked.clone();
     app.query(move |db| {
         let tx = db.transaction_with_behavior(Immediate)?;
+        if !crate::policy::authorized(&tx,peer)? {return Ok(Status::FORBIDDEN);}
         if tx.execute(
             "UPDATE devices SET revoked_at=? WHERE space_id=? AND device_id=?
              AND revoked_at IS NULL",
@@ -311,6 +324,7 @@ async fn revoke(
             "UPDATE spaces SET membership_rev=membership_rev+1 WHERE space_id=?",
             [peer.space.0],
         )?;
+        tx.execute("UPDATE pairing_codes SET revoked_at_ms=? WHERE issued_by=? AND consumed_at_ms IS NULL AND revoked_at_ms IS NULL",params![now_ms(),id.0])?;
         tx.commit()?;
         let _ = revoked.send(id);
         Ok(Status::NO_CONTENT)

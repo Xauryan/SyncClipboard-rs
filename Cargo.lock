@@ -2371,7 +2371,9 @@ dependencies = [
 name = "sc-protocol"
 version = "1.0.0"
 dependencies = [
+ "base64",
  "blake3",
+ "hex",
  "minicbor",
  "sc-model",
  "thiserror 2.0.28",

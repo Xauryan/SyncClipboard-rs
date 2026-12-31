@@ -8,6 +8,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+base64 = "0.22"
+hex.workspace = true
 blake3.workspace = true
 sc-model.workspace = true
 minicbor.workspace = true

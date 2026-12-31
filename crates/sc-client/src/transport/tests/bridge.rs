@@ -48,6 +48,17 @@ async fn shortcuts_share_live_head_but_never_device_scope_or_encrypted_spaces() 
     let auth = format!("Bearer {}", token["token"].as_str().context("token")?);
     let bridge = DeviceId(parse(token["device_id"].as_str().context("device")?)?);
     let current = "/bridge/v1/current";
+    for path in [
+        "/v1/devices",
+        "/v1/invitations/00000000000000000000000000000000",
+        "/v1/capabilities",
+        "/v1/policy",
+    ] {
+        assert_eq!(
+            call(&api, &auth, path, None).await?.status(),
+            StatusCode::FORBIDDEN
+        );
+    }
     let write = "/bridge/v1/clipboard";
     assert_eq!(
         call(&api, &api.bearer(), current, None).await?.status(),

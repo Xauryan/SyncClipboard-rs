@@ -660,3 +660,56 @@ async fn concurrent_downloads() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn invitations_are_one_use_revocable_and_scoped() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let server = run_server(root.path().join("server"), "127.0.0.1:0".parse()?).await?;
+    let ep = server.address.to_string();
+    let legacy = server.pairing_uri(&ep).await?;
+    assert!(legacy.starts_with("syncclip://pair?v=1&"));
+    let admin = Transport::new(pair(&legacy, "owner").await?)?;
+    assert!(admin.capabilities().await?.can_manage);
+    let issue = sc_model::IssueInvitation {
+        endpoint: ep,
+        ttl_secs: 300,
+        alt: vec![],
+    };
+    let code = admin.invite(&issue).await?;
+    assert!(code.uri.starts_with("syncclip://pair?v=2&"));
+    let status = admin.invitation(&code.invitation_id).await?;
+    assert_eq!(
+        status.issued_by,
+        Some(hex::encode(admin.credentials.device.0))
+    );
+    admin.revoke_invitation(&code.invitation_id).await?;
+    assert!(
+        admin
+            .invitation(&code.invitation_id)
+            .await?
+            .revoked_at_ms
+            .is_some()
+    );
+    assert!(pair(&code.uri, "revoked").await.is_err());
+    let code = admin.invite(&issue).await?;
+    let (a, b) = tokio::join!(pair(&code.uri, "alice"), pair(&code.uri, "bob"));
+    assert_ne!(a.is_ok(), b.is_ok());
+    let member = Transport::new(a.or(b)?)?;
+    assert!(
+        admin
+            .invitation(&code.invitation_id)
+            .await?
+            .consumed_at_ms
+            .is_some()
+    );
+    assert_eq!(admin.devices().await?.len(), 2);
+    admin
+        .remove_device(&hex::encode(member.credentials.device.0))
+        .await?;
+    assert!(member.capabilities().await.is_err());
+    for _ in 0..10 {
+        admin.invite(&issue).await?;
+    }
+    assert!(admin.invite(&issue).await.is_err());
+    Ok(())
+}

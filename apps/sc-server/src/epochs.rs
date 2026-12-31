@@ -110,7 +110,7 @@ pub async fn submit(
 
 // Validate the exact roster and chain tip under the same write lock as the
 // token revocation. A losing candidate never changes either table.
-fn apply(
+pub(super) fn apply(
     db: &mut Connection,
     peer: Device,
     t: &EpochTransition,

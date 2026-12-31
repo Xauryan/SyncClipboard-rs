@@ -23,8 +23,16 @@ CREATE TABLE IF NOT EXISTS devices (
 CREATE TABLE IF NOT EXISTS pairing_codes (
     code_hash BLOB PRIMARY KEY,
     space_id BLOB NOT NULL REFERENCES spaces,
-    expires_at_ms INTEGER NOT NULL
+    expires_at_ms INTEGER NOT NULL,
+    invitation_id BLOB NOT NULL UNIQUE CHECK(length(invitation_id)=16),
+    purpose TEXT NOT NULL CHECK(purpose IN ('bootstrap','join')),
+    issued_by BLOB REFERENCES devices,
+    created_at_ms INTEGER NOT NULL,
+    consumed_at_ms INTEGER,
+    revoked_at_ms INTEGER
 );
+CREATE INDEX IF NOT EXISTS active_invitations ON pairing_codes(space_id,expires_at_ms)
+    WHERE consumed_at_ms IS NULL AND revoked_at_ms IS NULL;
 CREATE TABLE IF NOT EXISTS server_items (
     space_id BLOB NOT NULL REFERENCES spaces,
     item_id BLOB NOT NULL,

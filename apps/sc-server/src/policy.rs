@@ -58,6 +58,9 @@ pub async fn put(
 }
 
 pub(super) fn maintain(db: &mut Connection, app: &App, now: i64) -> anyhow::Result<()> {
+    // Keep recently expired status for polling, then discard only a bounded
+    // number of spent hashes per tick.
+    db.execute("DELETE FROM pairing_codes WHERE rowid IN (SELECT rowid FROM pairing_codes WHERE expires_at_ms<? LIMIT 100)",[now.saturating_sub(86_400_000)])?;
     let spaces = db
         .prepare("SELECT space_id,event_seq,space_mode FROM spaces")?
         .query_map([], |r| {
