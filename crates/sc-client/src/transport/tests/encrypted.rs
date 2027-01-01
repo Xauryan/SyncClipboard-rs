@@ -46,6 +46,28 @@ const SECRET: &str = "绝密中文-海棠不眠-7c4ff9ef";
 const TITLE: &str = "机密文件名-596b38";
 const TAG: &str = "私密标签-61233f";
 
+fn read_audit_bytes(path: &Path) -> Result<Vec<u8>> {
+    #[cfg(windows)]
+    if path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with("-shm"))
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        // SQLite WAL on Windows places mandatory byte-range locks on the
+        // 8-byte lock table at offsets 120..128 of the -shm index file.
+        let mut file = fs::File::open(path)?;
+        let mut bytes = Vec::new();
+        (&file).take(120).read_to_end(&mut bytes)?;
+        if file.metadata()?.len() > 128 {
+            file.seek(SeekFrom::Start(128))?;
+            file.read_to_end(&mut bytes)?;
+        }
+        return Ok(bytes);
+    }
+    Ok(fs::read(path)?)
+}
+
 fn audit(path: &Path) -> Result<usize> {
     let mut count = 0;
     for entry in fs::read_dir(path)? {
@@ -54,7 +76,7 @@ fn audit(path: &Path) -> Result<usize> {
             count += audit(&p)?;
             continue;
         }
-        let bytes = fs::read(&p)?;
+        let bytes = read_audit_bytes(&p)?;
         for needle in [SECRET, TITLE, TAG] {
             assert!(
                 !bytes.windows(needle.len()).any(|w| w == needle.as_bytes()),
@@ -293,12 +315,14 @@ async fn encrypted_space_full_lifecycle() -> Result<()> {
     let fresh = format!("{SECRET}-第二代");
     alice.request(Command::Push(fresh.clone())).await?;
     wait(&mut alice, 4).await?;
-    let db = rusqlite::Connection::open(dir.join("server/server.db"))?;
-    let ciphertext = Envelope::decode(&db.query_row(
-        "SELECT item_cbor FROM server_items WHERE record_rev=4",
-        [],
-        |r| r.get::<_, Vec<u8>>(0),
-    )?)?;
+    let ciphertext = {
+        let db = rusqlite::Connection::open(dir.join("server/server.db"))?;
+        Envelope::decode(&db.query_row(
+            "SELECT item_cbor FROM server_items WHERE record_rev=4",
+            [],
+            |r| r.get::<_, Vec<u8>>(0),
+        )?)?
+    };
     assert_eq!(ciphertext.epoch, 2);
     assert!(bob.vault.decrypt(&ciphertext).is_err());
     let mut changed = ciphertext.clone();
