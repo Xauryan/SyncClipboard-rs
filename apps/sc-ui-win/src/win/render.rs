@@ -534,7 +534,10 @@ impl Renderer {
                     if let Some(bitmap) = self.bitmaps.get(&id) {
                         let size = bitmap.GetSize();
                         let limit = if self.grid {
-                            (right - left - 16. * s).clamp(1., 100. * s)
+                            // Limit to the available card width, even in a window
+                            // narrower than the scaled padding. Avoid the dynamic
+                            // f32::clamp panic path pulling in float formatting.
+                            (right - left - 16. * s).min(100. * s).max(1.)
                         } else {
                             52. * s
                         };
@@ -559,8 +562,14 @@ impl Renderer {
                         x += 62. * s;
                     }
                     let key = self.alt && keys.contains(&index);
-                    let (title, body, meta) =
-                        row_text(row, ((right - x) / (14.5 * s)).max(5.) as usize);
+                    // List titles use the remaining width after measuring the badge.
+                    // Keep the original first line until that width is known.
+                    let budget = if self.grid {
+                        ((right - x) / (14.5 * s)).max(5.) as usize
+                    } else {
+                        usize::MAX
+                    };
+                    let (title, body, meta) = row_text(row, budget);
                     let badge = if key {
                         (index - keys.start + 1).to_string()
                     } else {
@@ -619,10 +628,7 @@ impl Renderer {
                         let edge = badge_x - 6. * s;
                         let title = if row.kind == HistoryKind::File {
                             sc_ui_core::trim_middle(
-                                row.title
-                                    .as_deref()
-                                    .filter(|v| !v.is_empty())
-                                    .unwrap_or(&row.preview),
+                                &title,
                                 ((edge - x) / (14.5 * s)).max(1.) as usize,
                             )
                         } else {

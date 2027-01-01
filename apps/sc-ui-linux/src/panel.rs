@@ -26,6 +26,7 @@ struct View {
     banner: gtk::Button,
     history: gtk::Box,
     search: gtk::SearchEntry,
+    composing: Cell<bool>,
     form: gtk::ScrolledWindow,
     scroller: gtk::ScrolledWindow,
     css: gtk::CssProvider,
@@ -655,11 +656,17 @@ impl View {
             });
         });
         let v = self.clone();
-        self.search.connect_activate(move |_| v.activate(false));
-        let weak = self.window.downgrade();
+        self.search.connect_activate(move |_| {
+            if !v.composing.get() {
+                v.activate(false);
+            }
+        });
+        let weak = Rc::downgrade(self);
         self.search.connect_stop_search(move |_| {
-            if let Some(win) = weak.upgrade() {
-                win.close();
+            if let Some(v) = weak.upgrade()
+                && !v.composing.get()
+            {
+                v.window.close();
             }
         });
         let filters = gtk::Box::new(Horizontal, 4);
@@ -846,6 +853,7 @@ pub fn connect(app: &gtk::Application) {
             banner: gtk::Button::new(),
             history: gtk::Box::new(Vertical, 6),
             search: gtk::SearchEntry::new(),
+            composing: Cell::default(),
             count: note(""),
             css: gtk::CssProvider::new(),
             form: gtk::ScrolledWindow::builder().vexpand(true).build(),

@@ -9,14 +9,10 @@ final class HistoryPanel: NSPanel {
     var modifiers: (@MainActor (NSEvent.ModifierFlags) -> Void)?
 
     override func sendEvent(_ event: NSEvent) {
-        if event.type == .flagsChanged { flagsChanged(with: event); return }
+        // Observe modifier keys without swallowing the input method's Shift toggle.
+        if event.type == .flagsChanged { modifiers?(event.modifierFlags) }
         if event.type == .keyDown, handleKey?(event) == true { return }
         super.sendEvent(event)
-    }
-
-    override func flagsChanged(with event: NSEvent) {
-        modifiers?(event.modifierFlags)
-        super.flagsChanged(with: event)
     }
 
     override func resignKey() {

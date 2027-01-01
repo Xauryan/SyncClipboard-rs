@@ -172,7 +172,7 @@ final class Manager: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
     func update(_ state: Runtime) {
         runtime = state
-        if !busy { message.stringValue = state.label }
+        if !busy && !test.isRunning { message.stringValue = state.label }
         pauseButton?.title = state.paused ? "恢复同步" : "暂停同步"
         banner.title = "有 \(state.approvals) 台新设备等待审批 · 查看"
         banner.isHidden = state.approvals == 0
@@ -268,9 +268,9 @@ final class Manager: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             check("builtin", "在这台 Mac 提供同步服务", enabled("builtin_server"))
             service()
             button("测试连接") { manager in
-                let endpoint = manager.text("endpoint")
+                let endpoint = manager.inputs["endpoint"]?.stringValue ?? ""
                 try manager.test.run(endpoint) { [weak manager] result, ok in
-                    guard let manager, manager.text("endpoint") == endpoint else { return }
+                    guard let manager, manager.inputs["endpoint"]?.stringValue == endpoint else { return }
                     manager.inline.stringValue = result
                     manager.inline.textColor = ok ? .systemGreen : .systemRed
                     manager.inline.isHidden = false
@@ -536,7 +536,7 @@ final class Manager: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             manager.countdown = Task { @MainActor [weak manager, weak timer] in
                 while manager?.invitationID == id && !Task.isCancelled {
                     let remaining = max(0, Int(ceil(expires / 1000 - Date().timeIntervalSince1970)))
-                    timer?.stringValue = String(format: "还剩 %d:%02d 有效", remaining / 60, remaining % 60)
+                    timer?.stringValue = String(format: "还剩 %ld:%02ld 有效", remaining / 60, remaining % 60)
                     if remaining == 0 {
                         manager?.clear()
                         manager?.note("邀请已过期")
@@ -669,7 +669,7 @@ final class Manager: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         let whole = bytes / 1_048_576
         let fraction = ((bytes % 1_048_576) * 10_000_000 + 524_288) / 1_048_576
         guard fraction > 0 else { return String(whole) }
-        var value = String(whole) + String(format: ".%07d", Int(fraction))
+        var value = String(whole) + String(format: ".%07ld", Int(fraction))
         while value.last == "0" { value.removeLast() }
         return value
     }

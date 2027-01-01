@@ -45,13 +45,24 @@ impl View {
 
     pub fn keyboard(self: &Rc<Self>) {
         let keys = gtk::EventControllerKey::new();
-        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        // Preserve Shift+Enter and arrow navigation before GtkSearchEntry
+        // consumes them, but give an active IM composition every keystroke.
+        // If a backend offers no GtkText delegate, keep the default bubble phase.
+        if let Some(text) = self.search.delegate().and_downcast::<gtk::Text>() {
+            let weak = Rc::downgrade(self);
+            text.connect_preedit_changed(move |_, preedit| {
+                if let Some(view) = weak.upgrade() {
+                    view.composing.set(!preedit.is_empty());
+                }
+            });
+            keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        }
         let weak = Rc::downgrade(self);
         keys.connect_key_pressed(move |_, key, _, mods| {
             let Some(v) = weak.upgrade() else {
                 return Propagation::Proceed;
             };
-            if v.confirming.get() || !v.history.is_visible() {
+            if v.composing.get() || v.confirming.get() || !v.history.is_visible() {
                 return Propagation::Proceed;
             }
             let ctrl = mods.contains(ModifierType::CONTROL_MASK);

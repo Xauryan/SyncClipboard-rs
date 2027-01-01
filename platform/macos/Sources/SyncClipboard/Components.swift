@@ -218,8 +218,10 @@ final class HistoryCell: NSTableCellView {
     }
 
     private func updateAppearance() {
-        actions.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
-        key.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.2).cgColor
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            self.actions.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
+            self.key.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.2).cgColor
+        }
     }
 
     override func updateTrackingAreas() {

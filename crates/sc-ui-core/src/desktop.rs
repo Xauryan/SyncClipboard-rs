@@ -2,7 +2,7 @@
 //! copies the values back before dispatch. One worker serializes mutations and
 //! polls, so network round trips never run inside a native event callback.
 use super::{ControlRequest as R, ControlResponse as Reply, *};
-use sc_ipc::asynchronous::tokio::{runtime::Builder, sync::mpsc};
+use sc_ipc::asynchronous::tokio::{net::TcpStream, runtime::Builder, sync::mpsc, time::timeout};
 use std::{
     io,
     sync::{Arc, Mutex},
@@ -767,34 +767,46 @@ enum Job {
     Probe(String),
 }
 
-// Test only the transport of the address being edited. Never send invitation
-// data or persist the draft. Pairing still verifies identity in the daemon.
-fn probe(endpoint: &str) -> io::Result<Duration> {
-    use std::net::{TcpStream, ToSocketAddrs};
-    if !endpoint
-        .rsplit_once(':')
-        .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok_and(|n| n != 0))
-    {
-        return Err(io::Error::other(
+// Validate the unmodified draft before any resolver sees it. In particular,
+// a v1 invitation can end with a perfectly valid address and port.
+fn valid_probe_endpoint(endpoint: &str) -> bool {
+    let Some((host, port)) = endpoint.rsplit_once(':') else {
+        return false;
+    };
+    if !port.bytes().all(|b| b.is_ascii_digit()) || !port.parse::<u16>().is_ok_and(|n| n != 0) {
+        return false;
+    }
+    if let Some(ip) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return ip.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return host.parse::<std::net::Ipv4Addr>().is_ok();
+    }
+    host.len() <= 253
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+async fn probe(endpoint: &str) -> io::Result<Duration> {
+    if !valid_probe_endpoint(endpoint) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
             "请填写服务器地址和端口，如 192.168.1.10:8765",
         ));
     }
+    // DNS and all address attempts share one deadline on the control runtime.
     let start = Instant::now();
-    let addresses = endpoint
-        .to_socket_addrs()
-        .map_err(|_| io::Error::other("无法解析服务器地址，请检查拼写和网络"))?;
-    for address in addresses {
-        let remaining = Duration::from_secs(3).saturating_sub(start.elapsed());
-        if remaining.is_zero() {
-            return Err(io::Error::other("连接超时，请检查网络或防火墙"));
-        }
-        if TcpStream::connect_timeout(&address, remaining).is_ok() {
-            return Ok(start.elapsed());
-        }
-    }
-    Err(io::Error::other(
-        "无法连接，请检查地址和端口，确认服务已启动",
-    ))
+    timeout(Duration::from_secs(3), TcpStream::connect(endpoint))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "连接超时，请检查网络或防火墙"))?
+        .map_err(|_| io::Error::other("无法连接，请检查地址和端口，确认服务已启动"))?;
+    Ok(start.elapsed())
 }
 
 enum Update {
@@ -931,7 +943,7 @@ impl Desktop {
                         ))),
                         None => match job {
                             Job::Probe(endpoint) => {
-                                let result = probe(&endpoint);
+                                let result = runtime.block_on(probe(&endpoint));
                                 Ok(Update::Probe(endpoint, result))
                             }
                             Job::Control(work) => {
@@ -1018,7 +1030,7 @@ impl Desktop {
             self.notify(Notice::Info, "正在处理，请稍后重试");
         } else if matches!(cmd, Command::TestEndpoint) {
             self.toast = None;
-            let endpoint = compact(self.screen.text(Field::Endpoint));
+            let endpoint = self.screen.text(Field::Endpoint).to_owned();
             self.submit(Job::Probe(endpoint), Flight::User);
         } else if let Command::Address(i) = cmd {
             for e in &mut self.screen.elements {
@@ -1108,7 +1120,7 @@ impl Desktop {
         match update {
             Update::Probe(endpoint, result) => {
                 if self.screen.page != Page::Service
-                    || compact(self.screen.text(Field::Endpoint)) != endpoint
+                    || self.screen.text(Field::Endpoint) != endpoint
                 {
                     return Ok(false);
                 }
@@ -1304,8 +1316,90 @@ mod tests {
     #[test]
     fn probe_only_connects_to_the_entered_address() -> io::Result<()> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        probe(&listener.local_addr()?.to_string())?;
-        assert!(probe("invalid").is_err());
+        let runtime = Builder::new_current_thread().enable_all().build()?;
+        runtime.block_on(probe(&listener.local_addr()?.to_string()))?;
+        Ok(())
+    }
+
+    #[test]
+    fn probe_deadline_includes_dns_and_frees_the_control_runtime() -> io::Result<()> {
+        let runtime = Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()?;
+        // Hold the only resolver worker. A hostname must time out while queued,
+        // yet an IP-only connection must still work on the same runtime.
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let blocker = runtime.spawn_blocking(move || {
+            let _ = wait.recv_timeout(Duration::from_secs(8));
+        });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let host = format!("localhost:{}", address.port());
+        let error = runtime
+            .block_on(probe(&host))
+            .expect_err("resolver blocked");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        runtime.block_on(probe(&address.to_string()))?;
+        drop(release);
+        runtime.block_on(blocker)?;
+        Ok(())
+    }
+
+    #[test]
+    fn probe_rejects_invitations_and_invalid_hosts_before_resolution() -> io::Result<()> {
+        let runtime = Builder::new_current_thread().enable_all().build()?;
+        for invalid in [
+            "syncclip://pair?v=1&sid=a&pin=b&tok=secret&ep=127.0.0.1:8765",
+            "https://example.org:443",
+            "name?x:1",
+            "a&b:2",
+            "tok=secret:3",
+            "a/b:4",
+            "a:b:5",
+            "a%b:6",
+            "name@host:7",
+            "a_b:8",
+            "-host:9",
+            ".host:10",
+            "a..b:11",
+            "a.-b:12",
+            "a-.b:13",
+            "ho st:14",
+            "a\nb:15",
+            "中文:16",
+            "127.0.0.256:17",
+            "::1:80",
+            "[host]:80",
+            "[::1%1]:80",
+            "[::1:80",
+            "[[::1]]:80",
+            "invalid",
+            ":80",
+            "host:",
+            "host:0",
+            "host:+1",
+            "host:65536",
+            "host:80 ",
+        ] {
+            assert!(!valid_probe_endpoint(invalid));
+            assert_eq!(
+                runtime
+                    .block_on(probe(invalid))
+                    .expect_err("invalid address")
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        for valid in [
+            "localhost:1",
+            "PC-1.example.org:443",
+            "127.0.0.1:8765",
+            "[::1]:65535",
+            "[::ffff:192.0.2.1]:99",
+        ] {
+            assert!(valid_probe_endpoint(valid));
+        }
         Ok(())
     }
 

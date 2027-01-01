@@ -142,6 +142,7 @@ enum Daemon {
 @MainActor
 final class EndpointTest {
     private var connection: NWConnection?
+    var isRunning: Bool { connection != nil }
     private var generation = 0
     private var deadline: Task<Void, Never>?
     private var complete: (@MainActor (String, Bool) -> Void)?
@@ -156,16 +157,40 @@ final class EndpointTest {
         complete = nil
     }
 
+    // Only a validated DNS name or a numeric address may reach Network.framework.
+    // Never infer a host from an invitation that happens to end in a port.
+    private static func parseHost(_ host: Substring) -> NWEndpoint.Host? {
+        if host.first == "[", host.last == "]" {
+            let literal = host.dropFirst().dropLast()
+            guard literal.contains(":"),
+                  literal.allSatisfy({ $0.isASCII && ($0.isHexDigit || $0 == ":" || $0 == ".") }),
+                  let ip = IPv6Address(String(literal)) else { return nil }
+            return .ipv6(ip)
+        }
+        guard !host.isEmpty, host.utf8.count <= 253 else { return nil }
+        if host.allSatisfy({ $0.isASCII && ($0.isNumber || $0 == ".") }) {
+            guard let ip = IPv4Address(String(host)) else { return nil }
+            return .ipv4(ip)
+        }
+        for label in host.split(separator: ".", omittingEmptySubsequences: false) {
+            guard (1...63).contains(label.utf8.count), label.first != "-", label.last != "-",
+                  label.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }) else {
+                return nil
+            }
+        }
+        return .name(String(host), nil)
+    }
+
     func run(_ endpoint: String, completion: @escaping @MainActor (String, Bool) -> Void) throws {
         cancel()
-        guard let colon = endpoint.lastIndex(of: ":"), colon != endpoint.startIndex,
+        guard let colon = endpoint.lastIndex(of: ":"),
+              let host = Self.parseHost(endpoint[..<colon]),
+              endpoint[endpoint.index(after: colon)...].allSatisfy({ $0.isASCII && $0.isNumber }),
               let number = UInt16(endpoint[endpoint.index(after: colon)...]), number > 0,
               let port = NWEndpoint.Port(rawValue: number) else {
             throw Failure("请填写服务器地址和端口，如 192.168.1.10:8765")
         }
-        let host = String(endpoint[..<colon]).trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-        guard !host.isEmpty else { throw Failure("请填写服务器地址") }
-        let probe = NWConnection(host: NWEndpoint.Host(host), port: port, using: .tcp)
+        let probe = NWConnection(host: host, port: port, using: .tcp)
         connection = probe
         complete = completion
         start = .now
@@ -182,9 +207,10 @@ final class EndpointTest {
                 self.finish(success)
             }
         }
-        deadline = Task { @MainActor [weak self] in
+        deadline = Task { @MainActor [weak self, version] in
             do { try await Task.sleep(for: .seconds(3)) } catch { return }
-            self?.finish(false)
+            guard let self, self.generation == version else { return }
+            self.finish(false)
         }
         probe.start(queue: .main)
     }

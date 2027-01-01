@@ -640,7 +640,7 @@ impl Panel {
                         }
                     }
                 }
-                WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
+                WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
                     self.controls.collect(&mut self.desktop);
                     self.render.colors();
                     self.render.brushes.palette.window(self.hwnd);
@@ -873,8 +873,11 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                     }
                     let key = msg.wParam.0;
                     if key == VK_MENU.0 as usize {
-                        p.render.alt = msg.message == WM_SYSKEYDOWN;
-                        p.redraw();
+                        let next = msg.message == WM_SYSKEYDOWN;
+                        if p.render.alt != next {
+                            p.render.alt = next;
+                            p.redraw();
+                        }
                         return true;
                     }
                     if msg.message == WM_SYSKEYDOWN
