@@ -469,9 +469,15 @@ fn provider_checks_once_before_publication_and_hashes_plaintext_even_when_sealed
     ] {
         for vault in [None, Some((SpaceId([1; 16]), 1))] {
             assert!(
-                files::import_provider(&cas, source(bytes)?, kind, "test", vault, |_| panic!(
-                    "admitted invalid data"
-                ))
+                files::import_provider(
+                    &cas,
+                    source(bytes)?,
+                    kind,
+                    "test",
+                    vault,
+                    sc_core::CaptureOrigin::Share,
+                    |_| panic!("admitted invalid data")
+                )
                 .is_err()
             );
         }
@@ -495,6 +501,7 @@ fn provider_checks_once_before_publication_and_hashes_plaintext_even_when_sealed
             kind.as_str(),
             "test",
             Some((SpaceId([1; 16]), 1)),
+            sc_core::CaptureOrigin::Share,
             |h| {
                 checks += 1;
                 assert_eq!(h, digest.0);

@@ -193,9 +193,17 @@ pub fn save_file(
 
 /// Import a detached provider stream, including pipes without a known length.
 pub fn import_stream(cas: &Cas, file: File, mime: &str, name: &str) -> Result<ClipItem> {
-    Ok(import_provider(cas, file, mime, name, None, |_| true)?
-        .context("provider rejected")?
-        .0)
+    Ok(import_provider(
+        cas,
+        file,
+        mime,
+        name,
+        None,
+        crate::CaptureOrigin::Share,
+        |_| true,
+    )?
+    .context("provider rejected")?
+    .0)
 }
 
 /// Admission is decided at verified EOF, before CAS publication. A duplicate
@@ -206,10 +214,15 @@ pub fn import_provider(
     mime: &str,
     name: &str,
     vault: Option<(sc_model::SpaceId, u32)>,
+    origin: crate::CaptureOrigin,
     mut admit: impl FnMut([u8; 32]) -> bool,
 ) -> Result<Option<(ClipItem, Option<crate::vault::StreamKey>)>> {
     check_name(name)?;
     let mut input = ProviderStream::new(file, mime, true, &mut admit)?;
+    if origin == crate::CaptureOrigin::Screenshot {
+        ensure!(input.mime.compressed_media(), "expected screenshot image");
+        input.limit = 20 * 1024 * 1024;
+    }
     let result = match vault {
         Some((space, epoch)) => crate::vault::StreamKey::import(space, epoch, cas, &mut input)
             .map(|(key, id, _)| (id, Some(key))),
@@ -233,6 +246,7 @@ struct ProviderStream<'a> {
     mime: Mime,
     size: u64,
     reject_empty: bool,
+    limit: u64,
     header: zeroize::Zeroizing<Vec<u8>>,
     digest: blake3::Hasher,
     admit: &'a mut dyn FnMut([u8; 32]) -> bool,
@@ -266,6 +280,11 @@ impl<'a> ProviderStream<'a> {
             mime,
             size: 0,
             reject_empty,
+            limit: if mime.compressed_media() {
+                IMAGE_LIMIT as u64
+            } else {
+                MAX_FILE_SIZE
+            },
             header: Default::default(),
             digest: blake3::Hasher::new(),
             admit,
@@ -282,13 +301,7 @@ impl Read for ProviderStream<'_> {
         let n = self.file.read(buf)?;
         self.size += n as u64;
         let media = self.mime.compressed_media();
-        if self.size
-            > if media {
-                IMAGE_LIMIT as u64
-            } else {
-                MAX_FILE_SIZE
-            }
-        {
+        if self.size > self.limit {
             return Err(io::ErrorKind::FileTooLarge.into());
         }
         if n == 0 && self.reject_empty && self.size == 0 {

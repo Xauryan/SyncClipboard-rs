@@ -367,3 +367,114 @@ fn startup_removes_only_real_receive_directories_in_private_staging() -> Result<
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn provider_admission_transient_origins_and_lru_refetch() -> Result<()> {
+    use std::io::{Seek, Write};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let server = run_server(root.join("server"), "127.0.0.1:0".parse()?).await?;
+    let mut a = Client::start(&root.join("a"), device(&server).await?, Default::default())?;
+    let mut b = Client::start_plain(
+        &root.join("b"),
+        device(&server).await?,
+        Default::default(),
+        false,
+        false,
+    )?;
+    b.set_media_policy(MediaPolicy {
+        max_auto_download_bytes: 10,
+    })
+    .await?;
+    b.request(Command::Network(true)).await?;
+    wait(&mut a, |s| s.online).await?;
+    wait(&mut b, |s| s.online).await?;
+    let submit = |bytes: &[u8], origin| -> Result<Command> {
+        let mut f = tempfile::tempfile()?;
+        f.write_all(bytes)?;
+        f.rewind()?;
+        Ok(Command::SubmitProvider(
+            f,
+            "image/gif".into(),
+            "shot.gif".into(),
+            origin,
+        ))
+    };
+    for bytes in [b"".as_slice(), b"broken header", b"GIF89a\0\0\x01\0"] {
+        assert!(
+            a.request(submit(bytes, CaptureOrigin::Clipboard)?)
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(a.status.borrow().pending, 0);
+    assert!(a.query(Default::default()).await?.rows.is_empty());
+    let bytes = b"GIF89a\x02\0\x02\0private body";
+    // Force a rollback after successful admission. The following screenshot
+    // with the very same digest must still get its own reservation.
+    let db = rusqlite::Connection::open(root.join("a/client.db"))?;
+    db.execute_batch("CREATE TRIGGER reject_capture BEFORE INSERT ON pending_ops BEGIN SELECT raise(ABORT,'rejected'); END;")?;
+    assert!(
+        a.request(submit(bytes, CaptureOrigin::Clipboard)?)
+            .await
+            .is_err()
+    );
+    db.execute_batch("DROP TRIGGER reject_capture")?;
+    assert_eq!(a.status.borrow().pending, 0);
+    assert!(a.query(Default::default()).await?.rows.is_empty());
+    let blob = BlobId::digest(bytes);
+    a.request(submit(bytes, CaptureOrigin::Screenshot)?).await?;
+    a.request(submit(bytes, CaptureOrigin::Clipboard)?).await?;
+    wait(&mut b, |s| s.cursor.get() == 1).await?;
+    wait(&mut a, |s| s.cursor.get() == 1).await?;
+    let id = b.status.borrow().head.context("head")?;
+    b.request(Command::Wake).await?;
+    assert!(!b.cas.path(blob).exists());
+    assert_eq!(b.transport.get_count.load(Ordering::Acquire), 0);
+    assert!(a.writes.borrow().is_none() && b.writes.borrow().is_none());
+    assert_eq!(a.status.borrow().pending, 0);
+    let fetch = b.start_media_fetch(id).await?;
+    fetch.wait().await?;
+    assert_eq!(b.transport.get_count.load(Ordering::Acquire), 1);
+    assert_eq!(std::fs::read(b.cas.path(blob))?, bytes);
+    a.request(Command::SubmitOtp("017283".into())).await?;
+    wait(&mut a, |s| s.cursor.get() == 2).await?;
+    wait(&mut b, |s| s.cursor.get() == 2).await?;
+    assert!(a.writes.borrow().is_none());
+    assert_eq!(b.request(Command::Pull).await?, "017283");
+    let db = rusqlite::Connection::open(root.join("b/client.db"))?;
+    db.execute("UPDATE blobs SET lease_expires_at=0", [])?;
+    assert_eq!(b.trim_cache(0).await?.bytes, 0);
+    assert!(!b.cas.path(blob).exists());
+    assert_eq!(b.describe(id).await?.representations[0].mime, Mime::Gif);
+    b.start_media_fetch(id).await?.wait().await?;
+    assert_eq!(b.transport.get_count.load(Ordering::Acquire), 2);
+    assert_eq!(std::fs::read(b.cas.path(blob))?, bytes);
+    assert_eq!(
+        b.cache_stats().await?.cas_max_bytes,
+        sc_core::DESKTOP_CAS_MAX_BYTES
+    );
+    db.execute("UPDATE blobs SET lease_expires_at=0", [])?;
+    let revision = b.status.borrow().history_revision;
+    b.set_cas_max_bytes(0).await?;
+    wait(&mut b, |s| s.history_revision > revision).await?;
+    assert!(!b.cas.path(blob).exists());
+    a.request(Command::Network(false)).await?;
+    wait(&mut a, |s| !s.online).await?;
+    assert!(
+        a.request(Command::SubmitOtp("111111".into()))
+            .await
+            .is_err()
+    );
+    assert!(
+        a.request(submit(bytes, CaptureOrigin::Screenshot)?)
+            .await
+            .is_err()
+    );
+    assert_eq!(a.status.borrow().pending, 0);
+    a.clear_recent_images();
+    a.ignore_saved_image(blob.0);
+    a.request(submit(bytes, CaptureOrigin::Clipboard)?).await?;
+    assert_eq!(a.status.borrow().pending, 0);
+    Ok(())
+}

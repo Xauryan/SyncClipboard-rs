@@ -119,6 +119,27 @@ impl Credentials {
         Ok(())
     }
 
+    pub fn replace_endpoint(&self, root: &Path, ep: &str) -> Result<()> {
+        use std::io::Write;
+        let ep = authority(ep)?;
+        ensure!(!self.encrypted, "sealed profile required");
+        let mut file = tempfile::NamedTempFile::new_in(root)?;
+        writeln!(
+            file,
+            "{} {} {} {} {}",
+            ep,
+            hex::encode(self.space.0),
+            hex::encode(self.device.0),
+            hex::encode(self.pin),
+            hex::encode(self.token)
+        )?;
+        file.as_file().sync_all()?;
+        file.persist(root.join("device"))?;
+        #[cfg(unix)]
+        fs::File::open(root)?.sync_all()?;
+        Ok(())
+    }
+
     pub fn load(root: &Path) -> Result<Self> {
         sc_storage::private_dir(root)?;
         let data = fs::read_to_string(root.join("device"))?;
@@ -205,25 +226,16 @@ async fn register(
     })
 }
 
-// The final path includes both CAS root and content ID. Independent transports
-// can share a store, including across reconnects. Only the spawned owner holds
-// the sender, so even an aborted runtime cannot leave waiters hanging.
-type Download = watch::Receiver<Option<Result<u64, Arc<anyhow::Error>>>>;
-static DOWNLOADS: Mutex<BTreeMap<PathBuf, Download>> = Mutex::new(BTreeMap::new());
-
-struct Flight(PathBuf);
-
-impl Drop for Flight {
-    fn drop(&mut self) {
-        DOWNLOADS.lock().expect("downloads").remove(&self.0);
-    }
-}
+pub use transfer::Download;
 
 /// The HTTPS pool never carries a control socket, even for the same authority.
 #[derive(Clone)]
 pub struct Transport {
     pub credentials: Credentials,
     https: Pool,
+    redirect: Arc<std::sync::RwLock<Option<Authority>>>,
+    #[cfg(test)]
+    pub(crate) get_count: Arc<std::sync::atomic::AtomicU64>,
     recent_tree: std::sync::Arc<std::sync::Mutex<Option<BlobId>>>,
     local_peer: bool,
     pub(crate) epoch: std::sync::Arc<std::sync::atomic::AtomicU32>,
@@ -233,6 +245,9 @@ impl Transport {
     pub fn new(credentials: Credentials) -> Result<Self> {
         Ok(Self {
             https: pool(credentials.pin)?,
+            redirect: Default::default(),
+            #[cfg(test)]
+            get_count: Default::default(),
             recent_tree: Default::default(),
             local_peer: false,
             epoch: Default::default(),
@@ -264,8 +279,21 @@ impl Transport {
         format!("Bearer {}", hex::encode(self.credentials.token))
     }
 
+    pub(crate) fn redirect(&self, value: &str) -> Result<()> {
+        *self.redirect.write().expect("endpoint") = Some(authority(value)?);
+        Ok(())
+    }
+
+    pub fn endpoint(&self) -> Authority {
+        self.redirect
+            .read()
+            .expect("endpoint")
+            .clone()
+            .unwrap_or_else(|| self.credentials.endpoint.clone())
+    }
+
     pub async fn connect(&self) -> Result<Socket> {
-        let ep = &self.credentials.endpoint;
+        let ep = self.endpoint();
         let host = ep.host().trim_matches(['[', ']']);
         let tcp = TcpStream::connect((host, ep.port_u16().context("missing port")?)).await?;
         tcp.set_nodelay(true)?;
@@ -289,10 +317,7 @@ impl Transport {
         let prefix = if cipher { "cipher/" } else { "" };
         let mut req = Request::builder()
             .method(method)
-            .uri(format!(
-                "https://{}/v1/{prefix}{path}",
-                self.credentials.endpoint
-            ))
+            .uri(format!("https://{}/v1/{prefix}{path}", self.endpoint()))
             .header(header::AUTHORIZATION, self.bearer());
         if cipher {
             req = req.header(

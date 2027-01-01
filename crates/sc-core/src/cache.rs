@@ -17,7 +17,13 @@ impl SyncCoordinator {
     }
 
     pub fn trim_cache(&mut self, target_bytes: u64, now_ms: i64) -> Result<CacheStats> {
-        trim(&mut self.db, &self.cas, target_bytes, now_ms)?;
+        trim(
+            &mut self.db,
+            &self.cas,
+            self.vault.as_ref(),
+            target_bytes,
+            now_ms,
+        )?;
         self.cache_stats()
     }
 }
@@ -33,20 +39,22 @@ fn stats(db: &Connection, cas: &Cas, cas_max_bytes: u64) -> Result<CacheStats> {
 
 /// Client-only GC. All spaces sharing this database must agree before an
 /// object can be evicted. Sealed profiles have no plaintext type column.
-pub(super) fn trim(db: &mut Connection, cas: &Cas, target: u64, now_ms: i64) -> Result<()> {
+fn trim(
+    db: &mut Connection,
+    cas: &Cas,
+    vault: Option<&vault::Vault>,
+    target: u64,
+    now_ms: i64,
+) -> Result<()> {
     let now = now_ms / 1000;
     // Size immutable objects before taking the writer lock. Recheck
     // ownership, state and all leases inside the eviction transaction.
     let sizes: HashMap<_, _> = sc_storage::cached_blobs(db, cas)?.into_iter().collect();
     let mut bytes: u64 = sizes.values().sum();
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    tx.execute(
-        "DELETE FROM blob_roots WHERE owner NOT IN (
-        SELECT item_id FROM client_items UNION SELECT item_id FROM pending_ops)",
-        [],
-    )?;
+    super::release_orphans(&tx)?;
     if bytes > target {
-        let media = if tx.column_exists(None, "client_items", "kind")? {
+        let media = if vault.is_none() {
             " AND min(i.kind IN (1,2) AND i.is_tree=0)=1"
         } else {
             ""
@@ -64,9 +72,24 @@ pub(super) fn trim(db: &mut Connection, cas: &Cas, target: u64, now_ms: i64) -> 
             .query_map([], |r| Ok(BlobId(r.get(0)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let before = bytes;
-        for id in ids {
+        let mut owners = tx.prepare("SELECT owner FROM blob_roots WHERE blob_id=?")?;
+        'candidate: for id in ids {
             if bytes <= target {
                 break;
+            }
+            if let Some(vault) = vault {
+                // Keep the type private even in the quota index. Large text
+                // may have a stream too and is not an evictable media blob.
+                for owner in owners.query_map([id.0], |r| Ok(ItemId(r.get(0)?)))? {
+                    let (item, _) = vault.read(&tx, owner?)?;
+                    if !item
+                        .representations
+                        .iter()
+                        .any(|r| r.mime.compressed_media() || r.mime == Mime::File)
+                    {
+                        continue 'candidate;
+                    }
+                }
             }
             if let Some(len) = sizes.get(&id)
                 && sc_storage::detach_cached(&tx, id, now)?

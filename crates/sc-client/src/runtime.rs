@@ -1,3 +1,7 @@
+mod media;
+use media::RecentImageDeduper;
+pub use media::{MediaFetch, MediaPolicy, MediaSource, RemoteWrite};
+use sc_core::{CaptureOrigin, OnlineOnly};
 mod clipboard;
 use clipboard::Clipboard;
 mod snapshot;
@@ -85,6 +89,22 @@ pub enum Command {
     PushDir(PathBuf),
     PullDir(PathBuf),
     SubmitFile(std::fs::File, String, String),
+    SubmitProvider(std::fs::File, String, String, CaptureOrigin),
+    SubmitOtp(String),
+    MediaPolicy(MediaPolicy),
+    CacheLimit(u64),
+    Mobile {
+        policy: MediaPolicy,
+        e2ee_auto_write_images: bool,
+        network: bool,
+        screen: bool,
+        cas_max_bytes: u64,
+    },
+    BeginDownload(BlobId),
+    OpenMedia(ItemId, BlobId, oneshot::Sender<Result<MediaSource>>),
+    Downloaded(ItemId, BlobId),
+    ReadText(ItemId),
+    Cache(Option<u64>, oneshot::Sender<Result<sc_core::CacheStats>>),
     Snapshot(ClipItem),
     PullFile(PathBuf),
     Image(Image),
@@ -121,6 +141,7 @@ pub enum Command {
 type Reply = oneshot::Sender<Result<String>>;
 struct Request {
     command: Command,
+    origin: CaptureOrigin,
     prepared: Option<ClipItem>,
     stream: Option<StreamKey>,
     tree: Option<(Box<tree::Graph>, String)>,
@@ -141,6 +162,8 @@ pub struct Client {
     pub transport: Transport,
     pub status: watch::Receiver<Status>,
     pub writes: watch::Receiver<Option<Write>>,
+    pub remote_writes: watch::Receiver<Option<RemoteWrite>>,
+    recent: Arc<std::sync::Mutex<RecentImageDeduper>>,
 }
 
 impl Client {
@@ -234,6 +257,10 @@ impl Client {
         let cas = core.cas.clone();
         let (requests, rx) = mpsc::channel(32);
         let (writes, write_rx) = watch::channel(None);
+        let (remote_writes, remote_rx) = watch::channel(None);
+        let (quota, mut cache_changes) = watch::channel(core.cas_max_bytes);
+        let trim = Arc::new(tokio::sync::Notify::new());
+        let over_quota = trim.clone();
         let state = core.state()?;
         let (status, status_rx) = watch::channel(Status {
             online: false,
@@ -263,18 +290,29 @@ impl Client {
             .map(|v| v.path().to_owned())
             .unwrap_or_else(|| root.join("client.db"));
         let pool = cas.clone();
-        let mut closed = status_rx.clone();
         tokio::spawn(async move {
+            // Coalesce bursts. Check on launch and on quota/cache changes,
+            // then periodically as old upload leases become eligible.
+            cache_changes.mark_changed();
             loop {
                 tokio::select! {
-                    _=closed.wait_for(|_|false)=>break,
+                    result=cache_changes.changed()=> {
+                        if result.is_err() {break;}
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        if cache_changes.has_changed().is_err() {break;}
+                    }
                     _=tokio::time::sleep(Duration::from_secs(300))=>{}
                 }
                 let (path, cas) = (path.clone(), pool.clone());
-                let result =
-                    tokio::task::spawn_blocking(move || sc_core::collect(&path, &cas, now())).await;
-                if let Ok(Err(e)) = result {
-                    eprintln!("client gc: {e}");
+                let target = *cache_changes.borrow_and_update();
+                match tokio::task::spawn_blocking(move || {
+                    sc_core::collect_and_measure(&path, &cas, now(), target)
+                })
+                .await
+                {
+                    Ok(Ok(true)) => over_quota.notify_one(),
+                    Ok(Err(e)) => eprintln!("client gc: {e}"),
+                    _ => {}
                 }
             }
         });
@@ -286,6 +324,11 @@ impl Client {
                 transport: transport.clone(),
                 rx,
                 writes,
+                remote_writes,
+                media_policy: MediaPolicy::default(),
+                mobile: None,
+                quota,
+                trim,
                 status,
                 pulls: Vec::new(),
                 images: JoinSet::new(),
@@ -311,12 +354,15 @@ impl Client {
             transport,
             status: status_rx,
             writes: write_rx,
+            remote_writes: remote_rx,
+            recent: Default::default(),
         })
     }
 
     /// Cancel socket I/O and outstanding commands even if an IPC task still
     /// holds a client clone. The status channel closes when the actor drops.
     pub async fn stop(mut self) {
+        self.clear_recent_images();
         self.actor.abort();
         let _ = self.status.wait_for(|_| false).await;
     }
@@ -396,6 +442,19 @@ impl Client {
         let sequence = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
         let mut tree = None;
         let mut stream = None;
+        let mut reservation = None;
+        let origin = match &command {
+            Command::SubmitProvider(_, _, _, o) => *o,
+            Command::SubmitFile(..) => CaptureOrigin::Share,
+            Command::SubmitOtp(_) => CaptureOrigin::Otp,
+            Command::Push(_) | Command::PushFile(_) | Command::PushDir(_) => {
+                CaptureOrigin::ManualUpload
+            }
+            _ => CaptureOrigin::Clipboard,
+        };
+        if origin.online_only() {
+            ensure!(self.status.borrow().online, "online connection required");
+        }
         let vault = self
             .encrypted
             .as_ref()
@@ -423,24 +482,42 @@ impl Client {
             (command, None)
         };
         let command = match command {
-            Command::SubmitFile(file, _, name) if vault.is_some() => {
-                files::check_name(&name)?;
-                let (space, epoch) = vault.context("missing vault")?;
+            Command::SubmitFile(file, mime, name)
+            | Command::SubmitProvider(file, mime, name, _) => {
                 let cas = self.cas.clone();
-                let (key, id, size) = tokio::task::spawn_blocking(move || {
-                    StreamKey::import(space, epoch, &cas, file)
+                let recent = self.recent.clone();
+                let (imported, reserved) = tokio::task::spawn_blocking(move || -> Result<_> {
+                    let mut reserved = None;
+                    let imported =
+                        files::import_provider(&cas, file, &mime, &name, vault, origin, |hash| {
+                            reserved = RecentImageDeduper::reserve(&recent, hash, false);
+                            reserved.is_some()
+                        })?;
+                    Ok((imported, reserved))
                 })
                 .await??;
-                stream = Some(key);
-                Command::Snapshot(files::blob_item(Mime::File, id, size, Some(name)))
-            }
-            Command::SubmitFile(file, mime, name) => {
-                let cas = self.cas.clone();
-                let item = tokio::task::spawn_blocking(move || {
-                    files::import_stream(&cas, file, &mime, &name)
-                })
-                .await??;
+                let Some((item, key)) = imported else {
+                    return Ok(String::new());
+                };
+                reservation = reserved;
+                stream = key;
                 Command::Snapshot(item)
+            }
+            Command::SubmitOtp(code) => {
+                ensure!(
+                    !code.is_empty()
+                        && code.len() <= INLINE_LIMIT
+                        && self.policy.allows(&code, false),
+                    "invalid OTP"
+                );
+                Command::Snapshot(ClipItem {
+                    representations: vec![Representation {
+                        mime: Mime::Text,
+                        payload: Payload::Inline(code.into_bytes()),
+                    }],
+                    title: None,
+                    tags: vec![],
+                })
             }
             Command::PushDir(path) => {
                 let cas = self.cas.clone();
@@ -469,8 +546,20 @@ impl Client {
                     receipt: None,
                 }
             }
-            Command::Image(ref image) if !image.mime.compressed_media() => {
-                anyhow::bail!("expected encoded image")
+            Command::Image(image) => {
+                ensure!(image.mime.compressed_media(), "expected encoded image");
+                let recent = self.recent.clone();
+                let (image, reserved) = tokio::task::spawn_blocking(move || {
+                    let reserved =
+                        RecentImageDeduper::reserve(&recent, BlobId::digest(&image.bytes).0, false);
+                    (image, reserved)
+                })
+                .await?;
+                if reserved.is_none() {
+                    return Ok(String::new());
+                }
+                reservation = reserved;
+                Command::Image(image)
             }
             command => command,
         };
@@ -556,6 +645,7 @@ impl Client {
         let (reply, rx) = oneshot::channel();
         self.requests
             .send(Request {
+                origin,
                 command,
                 prepared,
                 stream,
@@ -566,7 +656,11 @@ impl Client {
             })
             .await
             .map_err(|_| anyhow::anyhow!("client stopped"))?;
-        rx.await?
+        let result = rx.await??;
+        if let Some(reserved) = reservation {
+            reserved.commit();
+        }
+        Ok(result)
     }
 }
 
@@ -585,6 +679,11 @@ struct Actor {
     transport: Transport,
     rx: mpsc::Receiver<Request>,
     writes: watch::Sender<Option<Write>>,
+    remote_writes: watch::Sender<Option<RemoteWrite>>,
+    media_policy: MediaPolicy,
+    mobile: Option<bool>,
+    quota: watch::Sender<u64>,
+    trim: Arc<tokio::sync::Notify>,
     status: watch::Sender<Status>,
     purge: Option<(EventSeq, Reply)>,
     once: Option<(Instant, Reply)>,
@@ -602,7 +701,8 @@ enum Transfer {
     RepairFailed(HeadRev, anyhow::Error),
     File(ItemId, BlobId, ClipItem, PathBuf, Reply),
     Tree(ItemId, BlobId, Box<tree::Graph>, PathBuf, Reply),
-    Downloaded(ItemId, BlobId, Vec<u8>),
+    Downloaded(ItemId, BlobId, Option<Vec<u8>>, u64),
+    TransientUploaded,
 }
 
 impl Drop for Actor {
@@ -610,6 +710,7 @@ impl Drop for Actor {
         // A receiver in an outstanding IPC task can outlive the unlocked actor.
         if self.core.vault.is_some() {
             self.writes.send_replace(None);
+            self.remote_writes.send_replace(None);
         }
     }
 }
@@ -638,12 +739,32 @@ impl Actor {
     async fn next_request(&mut self) -> Option<Request> {
         loop {
             tokio::select! {
-                request = self.rx.recv() => return request,
+                request = self.rx.recv() => {
+                    let request = request?;
+                    // Provider publication precedes the actor transaction. A
+                    // failed append (including a disconnect during import)
+                    // must leave even a random ciphertext ID visible to GC.
+                    if let Command::Snapshot(item) = &request.command
+                        && request.tree.is_none()
+                        && let [Representation { payload: Payload::BlobRef {id,..}, .. }] = item.representations.as_slice()
+                        && let Err(error) = self.core.begin_download(*id, now())
+                    {
+                        let _ = request.reply.send(Err(error));
+                        continue;
+                    }
+                    return Some(request);
+                },
+                _ = self.trim.notified() => {
+                    if let Err(e) = self.core.trim_cache(self.core.cas_max_bytes,now()).and_then(|_|self.update()) {
+                        eprintln!("client quota: {e}");
+                    }
+                }
                 Some(job) = self.images.join_next(), if !self.images.is_empty() => {
                     match job {
                         Ok(image) => {
                             let result = image.result.and_then(|source| {
                                 self.core.downloaded(image.owner, image.blob)?;
+                                self.quota.send_modify(|_| {});
                                 self.update()?;
                                 Ok(source)
                             });
@@ -693,6 +814,7 @@ impl Actor {
 
     async fn command(&mut self, req: Request) -> bool {
         let Request {
+            origin,
             command,
             prepared,
             stream,
@@ -701,6 +823,10 @@ impl Actor {
             sequence,
             reply,
         } = req;
+        if origin.online_only() {
+            let _ = reply.send(Err(anyhow::anyhow!("online connection required")));
+            return false;
+        }
         if let Command::SyncOnce(deadline) = command {
             if self.once.as_ref().is_some_and(|(_, old)| !old.is_closed())
                 || deadline <= Instant::now()
@@ -732,7 +858,14 @@ impl Actor {
         let wake = matches!(
             command,
             Command::Wake | Command::Screen(true) | Command::Network(true) | Command::Endpoint(_)
-        );
+        ) || (matches!(
+            command,
+            Command::Mobile {
+                network: true,
+                screen: true,
+                ..
+            }
+        ) && (!self.network || !self.screen));
         let push = matches!(command, Command::Push(_));
         if matches!(command, Command::Pull) && self.status.borrow().online {
             self.pulls.retain(|reply| !reply.is_closed());
@@ -793,11 +926,13 @@ impl Actor {
             if matches!(
                 command,
                 Command::Capture { .. } | Command::Rich { .. } | Command::Image(_)
-            ) {
+            ) || (origin == CaptureOrigin::Clipboard && matches!(command, Command::Snapshot(_)))
+            {
                 for reply in self.applies.drain(..) {
                     let _ = reply.send(Err(anyhow::anyhow!("local clipboard changed")));
                 }
             }
+            let bulk = prepared.is_some() || matches!(command, Command::Snapshot(_));
             let outcome = match command {
                 Command::Rich { text, html } => {
                     let item = ClipItem {
@@ -849,7 +984,58 @@ impl Actor {
                     }
                 }
                 Command::Receive(..) => anyhow::bail!("not connected"),
-                Command::CapturePath(_)
+                Command::CacheLimit(bytes) => {
+                    self.cache_limit(bytes);
+                    return Ok(String::new());
+                }
+                Command::MediaPolicy(policy) => {
+                    self.media_policy = policy;
+                    return Ok(String::new());
+                }
+                Command::Mobile {
+                    policy,
+                    e2ee_auto_write_images,
+                    cas_max_bytes,
+                    network,
+                    screen,
+                } => {
+                    self.network = network;
+                    self.screen = screen;
+                    if !network && let Some((_, reply)) = self.once.take() {
+                        let _ = reply.send(Err(anyhow::anyhow!("paused or offline")));
+                    }
+                    self.mobile = Some(e2ee_auto_write_images);
+                    self.media_policy = policy;
+                    self.cache_limit(cas_max_bytes);
+                    return Ok(String::new());
+                }
+                Command::Cache(target, send) => {
+                    let result = match target {
+                        Some(bytes) => self.core.trim_cache(bytes, now()),
+                        None => self.core.cache_stats(),
+                    };
+                    let _ = send.send(result);
+                    self.update()?;
+                    return Ok(String::new());
+                }
+                Command::ReadText(id) => return self.core.text(id)?.context("text unavailable"),
+                Command::OpenMedia(owner, blob, reply) => {
+                    let _ = reply.send(MediaSource::open(&self.core, owner, blob));
+                    return Ok(String::new());
+                }
+                Command::BeginDownload(id) => {
+                    self.core.begin_download(id, now())?;
+                    return Ok(String::new());
+                }
+                Command::Downloaded(owner, id) => {
+                    self.core.downloaded_media(owner, id)?;
+                    self.quota.send_modify(|_| {});
+                    self.update()?;
+                    return Ok(String::new());
+                }
+                Command::SubmitOtp(..)
+                | Command::SubmitProvider(..)
+                | Command::CapturePath(_)
                 | Command::Pull
                 | Command::PullFile(_)
                 | Command::PullDir(_)
@@ -941,7 +1127,7 @@ impl Actor {
                     return Ok(String::new());
                 }
                 Command::Endpoint(endpoint) => {
-                    self.transport.credentials.set_endpoint(&endpoint)?;
+                    self.transport.redirect(&endpoint)?;
                     return Ok(String::new());
                 }
                 Command::Network(on) => {
@@ -952,9 +1138,13 @@ impl Actor {
             };
             match outcome {
                 Capture::Queued(_) => {
+                    if bulk {
+                        self.quota.send_modify(|_| {});
+                    }
                     if !captured.superseded {
                         self.latest_capture = sequence;
                         self.writes.send_replace(write);
+                        self.remote_writes.send_replace(None);
                         self.status.send_modify(|s| s.notice = None);
                     }
                     self.update()?;
@@ -968,8 +1158,34 @@ impl Actor {
         wake
     }
 
+    fn cache_limit(&mut self, limit: u64) {
+        self.core.cas_max_bytes = limit;
+        self.quota
+            .send_if_modified(|target| std::mem::replace(target, limit) != limit);
+    }
+
+    fn metadata_only(&self, rep: &Representation) -> bool {
+        if !self.applies.is_empty() || !(rep.mime.compressed_media() || rep.mime == Mime::File) {
+            return false;
+        }
+        let cap = self.media_policy.max_auto_download_bytes;
+        cap == 0
+            || media::length(rep) > cap
+            || (self.core.vault.is_some()
+                && self
+                    .mobile
+                    .is_some_and(|images| !images || !rep.mime.compressed_media()))
+    }
+
     fn deliver(&mut self, id: ItemId, item: ClipItem, bytes: Option<Vec<u8>>) -> Result<()> {
         let rep = primary(&item)?;
+        if self.metadata_only(rep) {
+            self.core.consume_write(id)?;
+            for reply in self.pulls.drain(..) {
+                let _ = reply.send(Err(anyhow::anyhow!("media is metadata only")));
+            }
+            return Ok(());
+        }
         let mut text = None;
         let mut image = None;
         if let Some(bytes) = bytes {
@@ -977,7 +1193,7 @@ impl Actor {
                 text = String::from_utf8(bytes)
                     .ok()
                     .filter(|s| self.core.policy.allows(s, false));
-            } else if image_size(rep.mime, &bytes).is_some() {
+            } else if self.mobile.is_none() && image_size(rep.mime, &bytes).is_some() {
                 image = Some(Image {
                     mime: rep.mime,
                     bytes: bytes.into(),
@@ -994,8 +1210,22 @@ impl Actor {
         } else {
             None
         };
-        let available = image.is_some() || text.is_some() || file.is_some();
+        let mobile_media = self.mobile.is_some()
+            && (rep.mime.compressed_media() || rep.mime == Mime::File)
+            && (matches!(rep.payload, Payload::Inline(_))
+                || matches!(rep.payload, Payload::BlobRef {id, ..} if self.core.cas.path(id).is_file()));
+        let available = image.is_some() || text.is_some() || file.is_some() || mobile_media;
         if wanted && available {
+            if self.mobile.is_some() {
+                self.remote_writes.send_replace(Some(RemoteWrite {
+                    item_id: id,
+                    mime: rep.mime,
+                    size: media::length(rep),
+                    name: item.title.clone(),
+                    text: text.clone(),
+                    generation: self.clipboard.generation.load(Ordering::Acquire),
+                }));
+            }
             let mut write = self.core.write(text.unwrap_or_default());
             write.file = file;
             write.image = image;
@@ -1123,7 +1353,8 @@ impl Actor {
                     let Some(req)=request else { return Ok(SessionEnd::Stop) };
                     let moved=matches!(req.command,Command::Endpoint(_));
                     self.command(req).await;
-                    ensure!(!moved && (self.network || self.once.is_some()),"network changed");
+                    ensure!(!moved,"endpoint changed");
+                    if (!self.network || !self.screen) && self.once.is_none() { return Ok(SessionEnd::Idle); }
                 }
             }
         };
@@ -1145,6 +1376,7 @@ impl Actor {
             sync_target: EventSeq::ZERO,
             sync_in_flight: None,
             in_flight: None,
+            transient: None,
             mutation: None,
             downloading: false,
             failed_repair: None,
@@ -1177,6 +1409,7 @@ struct Session {
     // while that request is still in flight.
     sync_in_flight: Option<EventSeq>,
     in_flight: Option<OpId>,
+    transient: Option<(OnlineOnly, Reply)>,
     mutation: Option<(Reply, bool, bool)>,
     uploading: bool,
     uploaded: bool,
@@ -1225,7 +1458,9 @@ impl Session {
                 }
                 request = actor.next_request() => {
                     let Some(request) = request else { return Ok(SessionEnd::Stop) };
-                    if matches!(request.command,Command::RevokeEncrypted(_)|Command::Rotate|Command::Approve(_)) {
+                    if request.origin.online_only() {
+                        self.submit_online(actor,request).await?;
+                    } else if matches!(request.command,Command::RevokeEncrypted(_)|Command::Rotate|Command::Approve(_)) {
                         let result=async {
                             ensure!(self.welcomed && !self.syncing && self.in_flight.is_none() && !self.uploading,"sync in progress");
                             let vault=actor.core.vault.as_mut().context("encrypted profile required")?;
@@ -1263,7 +1498,10 @@ impl Session {
                         let moved=matches!(request.command,Command::Endpoint(_));
                         let wake=actor.command(request).await;
                         ensure!(!moved,"endpoint changed");
-                        ensure!(actor.network || actor.once.is_some(),"network offline");
+                        if (!actor.network || !actor.screen) && actor.once.is_none() {
+                            let _ = timeout(Duration::from_millis(250),self.socket.close(None)).await;
+                            return Ok(SessionEnd::Idle);
+                        }
                         if wake && (actor.screen || actor.once.is_some()) && self.welcomed{
                             self.failed_repair = None;
                             self.ping(2).await?;
@@ -1283,6 +1521,14 @@ impl Session {
                 Some(result) = self.transfers.join_next(), if !self.transfers.is_empty() => {
                     match result?? {
                         Transfer::FailedPull => {}
+                        Transfer::TransientUploaded => {
+                            let (sent,reply) = self.transient.as_ref().context("missing online submission")?;
+                            if reply.is_closed() {
+                                self.transient = None;
+                            } else {
+                                send(&mut self.socket,sent.message.clone()).await?;
+                            }
+                        }
                         Transfer::RepairFailed(revision, error) => {
                             self.downloading = false;
                             if actor.core.state()?.head_rev == revision {
@@ -1309,6 +1555,7 @@ impl Session {
                         Transfer::File(owner, blob, item, dir, reply) => {
                             if reply.is_closed() {continue;}
                             actor.core.downloaded(owner, blob)?;
+                            actor.quota.send_modify(|_| {});
                             actor.update()?;
                             let key=actor.core.stream_key(owner)?;
                             let cas = actor.core.cas.clone();
@@ -1317,15 +1564,24 @@ impl Session {
                                 let _ = reply.send(result);
                             });
                         }
-                        Transfer::Downloaded(id, blob, bytes) => {
+                        Transfer::Downloaded(id, blob, bytes, generation) => {
                             self.downloading = false;
                             if self.failed_repair.take().is_some() {
                                 actor.status.send_modify(|s| s.error = None);
                             }
-                            actor.core.downloaded(id, blob)?;
+                            actor.quota.send_modify(|_| {});
+                            if actor.mobile.is_some() && bytes.is_none() {
+                                actor.core.downloaded_media(id,blob)?;
+                            } else {
+                                actor.core.downloaded(id, blob)?;
+                            }
                             actor.update()?;
                             if !self.syncing && actor.core.head()? == Some(id) {
-                                actor.deliver(id, actor.core.item(id)?, Some(bytes))?;
+                                if generation == actor.clipboard.generation.load(Ordering::Acquire) || !actor.applies.is_empty() {
+                                    actor.deliver(id, actor.core.item(id)?, bytes)?;
+                                } else {
+                                    actor.core.consume_write(id)?;
+                                }
                             }
                         }
                     }
@@ -1336,6 +1592,42 @@ impl Session {
                 }
             }
         }
+    }
+
+    async fn submit_online(&mut self, actor: &mut Actor, request: Request) -> Result<()> {
+        let result = (|| {
+            ensure!(
+                self.welcomed && actor.status.borrow().online && self.transient.is_none(),
+                "online submission unavailable"
+            );
+            let Command::Snapshot(item) = request.command else {
+                anyhow::bail!("missing transient snapshot");
+            };
+            actor
+                .core
+                .online_only(request.origin, item, request.stream, request.captured)
+        })();
+        let sent = match result {
+            Ok(sent) => sent,
+            Err(e) => {
+                let _ = request.reply.send(Err(e));
+                return Ok(());
+            }
+        };
+        if let Some(id) = sent.blob {
+            let data = actor.transport.clone();
+            let cas = actor.core.cas.clone();
+            self.transfers.spawn(async move {
+                if !data.has(id).await? {
+                    data.put(&cas, id).await?;
+                }
+                Ok(Transfer::TransientUploaded)
+            });
+        } else {
+            send(&mut self.socket, sent.message.clone()).await?;
+        }
+        self.transient = Some((sent, request.reply));
+        Ok(())
     }
 
     async fn mutate(&mut self, actor: &mut Actor, request: Request) -> Result<()> {
@@ -1547,7 +1839,11 @@ impl Session {
         };
         let item = actor.core.item(id)?;
         let Representation { mime, payload } = primary(&item)?;
+        if actor.metadata_only(primary(&item)?) {
+            return actor.deliver(id, item, None);
+        }
         let cap = match mime {
+            Mime::File if actor.mobile.is_some() => sc_protocol::MAX_FILE_SIZE,
             Mime::Text => actor.core.policy.max_bytes.min(BLOB_LIMIT) as u64,
             m if m.compressed_media() => IMAGE_LIMIT as u64,
             _ => return actor.deliver(id, item, None),
@@ -1569,6 +1865,9 @@ impl Session {
                 let cas = actor.core.cas.clone();
                 let key = actor.core.stream_key(id)?;
                 self.downloading = true;
+                let generation = actor.clipboard.generation.load(Ordering::Acquire);
+                let mobile_media = actor.mobile.is_some() && *mime != Mime::Text;
+                let format = *mime;
                 self.transfers.spawn(async move {
                     // The database lease can outlive a missing CAS file. The
                     // transport checks the final length before doing any I/O on the wire.
@@ -1578,6 +1877,17 @@ impl Session {
                             return Ok(Transfer::RepairFailed(revision, error));
                         }
                         return Err(error);
+                    }
+                    if mobile_media {
+                        if format.compressed_media()
+                            && let Err(error) = tokio::task::spawn_blocking(move || {
+                                media::validate_image(&cas, blob, size, format, key)
+                            })
+                            .await?
+                        {
+                            return Ok(Transfer::RepairFailed(revision, error));
+                        }
+                        return Ok(Transfer::Downloaded(id, blob, None, generation));
                     }
                     let bytes = if let Some(key) = key {
                         tokio::task::spawn_blocking(move || -> Result<_> {
@@ -1590,7 +1900,7 @@ impl Session {
                         tokio::fs::read(cas.path(blob)).await?
                     };
                     ensure!(bytes.len() as u64 == size, "wrong blob size");
-                    Ok(Transfer::Downloaded(id, blob, bytes))
+                    Ok(Transfer::Downloaded(id, blob, Some(bytes), generation))
                 });
             }
             Payload::Inline(ref bytes) if bytes.len() as u64 <= cap => {
@@ -1670,7 +1980,9 @@ impl Session {
                     // Replay the gap from the durable cursor, including the skipped broadcast.
                     self.syncing = true;
                 } else {
-                    actor.core.changes(&msg)?;
+                    actor
+                        .core
+                        .changes_during(&msg, self.transient.as_ref().map(|v| &v.0))?;
                     let cursor = actor.core.state()?.event_seq;
                     // A single broadcast also carries has_more=false. It cannot
                     // complete a replay that was requested for a later sequence.
@@ -1706,6 +2018,18 @@ impl Session {
                 // Expose success only after the durable cursor includes the
                 // tombstones (also covers a concurrent snapshot restore).
                 actor.purge = Some((*event_seq, reply));
+            }
+            Msg::AppendAck {
+                op_id, event_seq, ..
+            } if self.transient.as_ref().is_some_and(|v| v.0.op == *op_id) => {
+                let (sent, reply) = self.transient.take().context("missing transient")?;
+                actor.core.acknowledge_online(&sent, &msg)?;
+                if sent.blob.is_some() {
+                    actor.quota.send_modify(|_| {});
+                }
+                self.sync_target = self.sync_target.max(*event_seq);
+                self.syncing = true;
+                let _ = reply.send(Ok(String::new()));
             }
             Msg::AppendAck {
                 op_id, event_seq, ..

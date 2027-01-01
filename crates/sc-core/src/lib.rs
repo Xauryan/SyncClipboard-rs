@@ -800,6 +800,16 @@ impl SyncCoordinator {
         Ok(())
     }
 
+    /// Mobile snapshots include cache presence. Desktop thumbnail requests
+    /// must not invalidate the very UI generation awaiting their response.
+    pub fn downloaded_media(&mut self, owner: ItemId, id: BlobId) -> Result<()> {
+        self.downloaded(owner, id)?;
+        if self.vault.is_none() && text_blob(&self.item(owner)?).is_none() {
+            self.db.execute("UPDATE client_space_state SET history_revision=history_revision+1 WHERE space_id=?",[self.space.0])?;
+        }
+        Ok(())
+    }
+
     pub fn text(&self, id: ItemId) -> Result<Option<String>> {
         let item = self.item(id)?;
         if let Some(key) = self.stream_key(id)? {
@@ -887,23 +897,37 @@ pub fn text_blob(item: &ClipItem) -> Option<(BlobId, u64)> {
     })
 }
 
+fn release_orphans(db: &Connection) -> Result<()> {
+    db.execute(
+        "DELETE FROM blob_roots WHERE removed_seq IS NULL AND owner NOT IN (
+        SELECT item_id FROM client_items UNION SELECT item_id FROM pending_ops
+        UNION SELECT head_item_id FROM client_space_state WHERE head_item_id IS NOT NULL)",
+        [],
+    )?;
+    Ok(())
+}
+
 /// Collect only local objects. A snapshot swap can remove rows while their
 /// offline appends still need the original content.
 pub fn collect(path: &Path, cas: &Cas, now: i64) -> Result<()> {
+    collect_and_measure(path, cas, now, u64::MAX).map(|_| ())
+}
+
+/// Check disk usage off the actor. Only the single writer can authenticate
+/// sealed metadata before evicting media in an unlocked space.
+pub fn collect_and_measure(path: &Path, cas: &Cas, now: i64, limit: u64) -> Result<bool> {
     let mut db = sc_storage::open(path)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    tx.execute(
-        "DELETE FROM blob_roots WHERE owner NOT IN (
-        SELECT item_id FROM client_items UNION SELECT item_id FROM pending_ops)",
-        [],
-    )?;
+    release_orphans(&tx)?;
     sc_storage::mark_in(&tx, now / 1000)?;
     tx.commit()?;
     sc_storage::sweep_limited(&mut db, cas, 500)?;
-    Ok(())
+    Ok(limit != u64::MAX
+        && sc_storage::cached_blobs(&db, cas)?
+            .iter()
+            .map(|(_, n)| n)
+            .sum::<u64>()
+            > limit)
 }
-pub fn collect_with_quota(path: &Path, cas: &Cas, now: i64, cas_max_bytes: u64) -> Result<()> {
-    let mut db = sc_storage::open(path)?;
-    cache::trim(&mut db, cas, cas_max_bytes, now)
-}
+
 pub mod cf_html;

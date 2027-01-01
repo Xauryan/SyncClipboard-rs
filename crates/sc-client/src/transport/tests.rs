@@ -713,3 +713,61 @@ async fn invitations_are_one_use_revocable_and_scoped() -> Result<()> {
     assert!(admin.invite(&issue).await.is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn verified_resume_progress_and_consumer_cancellation() -> Result<()> {
+    use std::sync::atomic::Ordering;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = tempfile::tempdir()?;
+    let (creds, listener, tls) = peer(&dir.path().join("server")).await?;
+    let api = Transport::new(creds)?;
+    let cas = Cas::new(dir.path().join("client"))?;
+    let id = BlobId::digest(b"abcdef");
+    let path = cas.path(id);
+    let part = path.with_extension("part");
+    fs::create_dir_all(path.parent().context("shard")?)?;
+    fs::write(&part, b"ab")?;
+    let a = api.download(cas.clone(), id, 6)?;
+    let b = api.download(cas.clone(), id, 6)?;
+    let progress = a.progress();
+    assert!(Arc::ptr_eq(&progress, &b.progress()));
+    let mut socket = tls.accept(listener.accept().await?.0).await?;
+    let mut request = Vec::new();
+    while !request.ends_with(b"\r\n\r\n") {
+        request.push(socket.read_u8().await?);
+    }
+    assert!(
+        String::from_utf8(request)?
+            .to_lowercase()
+            .contains("range: bytes=2-")
+    );
+    assert_eq!(progress.load(Ordering::Acquire), 0);
+    socket.write_all(format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-5/6\r\nETag: \"{}\"\r\nContent-Length: 4\r\n\r\n",hex::encode(id.0)).as_bytes()).await?;
+    let wait = async |n| {
+        timeout(Duration::from_secs(2), async {
+            while progress.load(Ordering::Acquire) != n {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+    };
+    wait(2).await?;
+    drop(a);
+    socket.write_all(b"cd").await?;
+    wait(4).await?;
+    assert!(part.exists());
+    drop(b);
+    timeout(Duration::from_secs(2), async {
+        while part.exists() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert!(!path.exists());
+    assert!(
+        timeout(Duration::from_secs(2), socket.read_u8())
+            .await?
+            .is_err()
+    );
+    Ok(())
+}

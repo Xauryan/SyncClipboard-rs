@@ -65,6 +65,20 @@ impl VaultFile {
         Ok(())
     }
 
+    /// Keep the device key, slot table and certificate pin intact.
+    pub fn replace_endpoint(root: &Path, store: &dyn VaultKeyStore, ep: &str) -> Result<()> {
+        let ep = authority(ep)?;
+        let mut file = Self::read(root)?.context("sealed profile required")?;
+        let key = file.envelope.unlock_passphrase(store)?;
+        let mut data = key.open(PROFILE, &file.profile)?;
+        let base = 81 + *data.get(80).context("invalid device")? as usize;
+        ensure!(base <= data.len(), "invalid device");
+        data.truncate(base);
+        data.extend_from_slice(ep.as_str().as_bytes());
+        file.profile = key.seal(PROFILE, &data)?;
+        file.replace(root)
+    }
+
     pub fn replace(&self, root: &Path) -> Result<()> {
         self.persist(root, false)
     }

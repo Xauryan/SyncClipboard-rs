@@ -403,7 +403,6 @@ impl SyncCoordinator {
         }
         let item = self.item(owner)?;
         if !matches!(text_blob(&item),Some((id,_)) if id==blob) {
-            self.db.execute("UPDATE client_space_state SET history_revision=history_revision+1 WHERE space_id=?",[self.space.0])?;
             return Ok(());
         }
         let text = text(&item, &self.cas);
