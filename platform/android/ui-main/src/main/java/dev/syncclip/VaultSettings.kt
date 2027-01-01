@@ -1,16 +1,16 @@
 package dev.syncclip
 
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import dev.syncclip.uimain.R.string as S
 import kotlinx.coroutines.*
+import top.yukonga.miuix.kmp.basic.*
+import top.yukonga.miuix.kmp.preference.ArrowPreference
 
-// A busy panel returns no job. A cancelled scope can skip the IO block
-// altogether. In both cases the caller still owns the input buffers.
+// The input remains ours even if the operation is rejected or cancelled
+// before the worker runs.
 internal fun Job?.wipeOnCompletion(vararg inputs: ByteArray) {
     fun wipe() = inputs.forEach { it.fill(0) }
     if (this == null) wipe() else invokeOnCompletion { wipe() }
@@ -24,82 +24,79 @@ internal fun Job?.wipeOnCompletion(vararg inputs: ByteArray) {
     var available by remember { mutableStateOf(false) }
     var rotate by remember { mutableStateOf(false) }
     var showCode by remember { mutableStateOf(false) }
-    var note by remember { mutableStateOf("") }
     val current = remember { SecretInput() }
     val next = remember { SecretInput() }
     val confirm = remember { SecretInput() }
     val recovery = remember { SecretInput() }
     LaunchedEffect(Unit) { available = withContext(Dispatchers.IO) { DeviceKey.available() } }
-    Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text((if (panel.admin) "唯一管理员" else "成员") + " · 第 $epoch 代内容密钥",
-            style = MaterialTheme.typography.titleLarge)
-        Text("本机设备指纹\n" + panel.state.optString("device"))
-        if (epoch == 0 && !panel.admin) Text("请让管理员核对上方指纹并批准此设备。")
-        OutlinedButton(onClick = lock, enabled = !panel.busy) { Text("锁定空间并停止后台同步") }
-        HorizontalDivider()
-        Text("本机解锁", style = MaterialTheme.typography.titleMedium)
-        Text(if (hardware) "已启用硬件自动解锁" else if (available) "当前仅用口令解锁" else "设备无可用硬件密钥，请保留口令。")
-        if (panel.admin) Text("唯一管理员须保留口令。修改口令不会重新加密历史记录。")
-        if (hasPass) SecretField(current, "当前口令（修改口令或硬件设置时需要）")
-        if (hardware || available) {
-            if (!hasPass) Text("关闭硬件解锁前，请先添加备用口令。")
-            OutlinedButton(enabled = hasPass && !panel.busy, onClick = {
-                val pass = current.take()
-                panel.run("硬件设置失败，请检查当前口令和硬件密钥。", {
-                    DeviceKey.setEnabled(!hardware, pass)
-                }) { note = "已更新硬件解锁设置" }.wipeOnCompletion(pass)
-            }) { Text(if (hardware) "关闭硬件自动解锁" else "启用硬件自动解锁") }
-        }
-        SecretField(next, "新口令")
-        SecretField(confirm, "确认新口令")
-        Button(enabled = !panel.busy, onClick = {
-            val a = next.take()
-            val b = confirm.take()
-            val valid = a.isNotEmpty() && a.contentEquals(b)
-            b.fill(0)
-            if (!valid) {
-                a.fill(0)
-                panel.error = "新口令不能为空，两次输入须一致。"
-            } else {
-                val old = current.take()
-                panel.run("更新失败，请检查当前口令。", {
-                    Native.changePassphrase(old, a)
-                }) { note = "已更新本机口令" }.wipeOnCompletion(old, a)
-            }
-        }) { Text(if (hasPass) "修改口令" else "添加备用口令") }
-        if (note.isNotEmpty()) Text(note)
-        HorizontalDivider()
-        Text("内容密钥", style = MaterialTheme.typography.titleMedium)
-        Text("Bech32m 恢复码可恢复缺失的内容密钥，不能重建管理员签名身份，也不会代替新设备审批。")
-        if (panel.admin) {
-            OutlinedButton(onClick = { showCode = true }) { Text("显示内容恢复码") }
-            Button(enabled = !panel.busy, onClick = { rotate = true }) {
-                Text(if (epoch == 0) "初始化密钥" else "轮换密钥")
-            }
-        } else {
-            SecretField(recovery, "输入内容恢复码")
-            Button(enabled = !panel.busy, onClick = {
-                val code = recovery.take()
-                panel.run("恢复失败，请核对恢复码、网络和是否有缺失的密钥。", {
-                    Native.recoverVault(code)
-                }) {
-                    // Observe restarts WindowShown and the query on the new actor.
-                    val before = panel.mirror
-                    panel.mirror = Mirror().apply {
-                        query = before.query
-                        category = before.category
-                        grid = before.grid
-                    }
-                    note = "已恢复缺失的内容密钥"
-                }.wipeOnCompletion(code)
-            }) { Text("恢复内容密钥") }
-        }
-        Spacer(Modifier.height(16.dp))
+    if (current.hasInput || next.hasInput || confirm.hasInput || recovery.hasInput) {
+        guardBack(true) { panel.page = Page.Settings }
     }
-    if (rotate) Confirm("生成新一代密钥？", "已批准的设备将收到新密钥。历史内容仍使用原有密钥。",
-        { rotate = false }) {
+    Form {
+        Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(14.dp)) {
+            Text(s(if (panel.admin) S.admin else S.member) + " · " +
+                if (epoch == 0) s(S.waiting) else s(S.key_version, epoch))
+            Hint(s(S.device_here) + "\n" + panel.state.optString("device").groups())
+            if (epoch == 0 && !panel.admin) Hint(s(S.ask_admin))
+            Action(S.lock_now, Modifier.padding(top = 10.dp), enabled = !panel.busy, click = lock)
+        }
+        Group(S.security) {
+            if (panel.admin) Hint(s(S.admin_pass), Modifier.padding(14.dp))
+            if (hasPass) SecretField(current, S.current_pass, next)
+            if (hardware || available) {
+                Toggle(S.auto_unlock, hardware, s(if (hasPass) S.auto_info else S.need_pass),
+                    enabled = hasPass && !panel.busy) { enabled ->
+                    val pass = current.take()
+                    panel.run(S.unlock_error, { DeviceKey.setEnabled(enabled, pass) }) {
+                        panel.notify(S.saved)
+                    }.wipeOnCompletion(pass)
+                }
+            } else Hint(s(S.no_hardware), Modifier.padding(14.dp))
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                SecretField(next, S.new_pass, confirm)
+                SecretField(confirm, S.confirm_pass)
+                Action(if (hasPass) S.change_pass else S.add_pass, enabled = !panel.busy) {
+                    val a = next.take()
+                    val b = confirm.take()
+                    val valid = a.isNotEmpty() && a.contentEquals(b)
+                    b.fill(0)
+                    if (!valid) {
+                        a.fill(0)
+                        panel.notify(S.pass_bad)
+                    } else {
+                        val old = current.take()
+                        panel.run(S.unlock_error, { Native.changePassphrase(old, a) }) {
+                            panel.notify(S.saved)
+                        }.wipeOnCompletion(old, a)
+                    }
+                }
+            }
+        }
+        Group(S.recovery) {
+            Hint(s(S.recovery_hint), Modifier.padding(14.dp))
+            if (panel.admin) {
+                ArrowPreference(s(S.recovery), enabled = epoch > 0, onClick = { showCode = true })
+                ArrowPreference(s(if (epoch == 0) S.init_key else S.rotate), onClick = { rotate = true })
+            } else {
+                SecretField(recovery, S.recovery)
+                Action(S.recover, Modifier.padding(14.dp), enabled = !panel.busy) {
+                    val code = recovery.take()
+                    panel.run(work = { Native.recoverVault(code) }) {
+                        val before = panel.mirror
+                        panel.mirror = Mirror().apply {
+                            query = before.query
+                            category = before.category
+                            grid = before.grid
+                        }
+                        panel.notify(S.saved)
+                    }.wipeOnCompletion(code)
+                }
+            }
+        }
+    }
+    if (rotate) Confirm(s(S.rotate_confirm), s(S.rotate_info), { rotate = false }) {
         rotate = false
-        panel.run("轮换失败，请等待同步完成后重试。", { control("VaultRotate") })
+        panel.run(work = { control("VaultRotate") }) { panel.notify(S.saved) }
     }
     if (showCode) {
         var code by remember { mutableStateOf<ByteArray?>(null) }
@@ -108,7 +105,7 @@ internal fun Job?.wipeOnCompletion(vararg inputs: ByteArray) {
             try {
                 withContext(Dispatchers.IO) { loaded = Native.recoveryCode() }
                 if (loaded == null) {
-                    panel.error = "无法读取内容恢复码"
+                    panel.notify(S.failed)
                     showCode = false
                 } else {
                     code = loaded

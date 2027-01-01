@@ -1,142 +1,150 @@
 package dev.syncclip
 
 import android.Manifest
-import android.content.Context
-import android.net.nsd.NsdManager
+import android.content.ClipboardManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import dev.syncclip.uimain.R.string as S
 import kotlinx.coroutines.*
 import org.json.JSONObject
+import top.yukonga.miuix.kmp.basic.*
+import top.yukonga.miuix.kmp.icon.MiuixIcons
+import top.yukonga.miuix.kmp.icon.extended.*
+import top.yukonga.miuix.kmp.preference.ArrowPreference
+import top.yukonga.miuix.kmp.theme.MiuixTheme
 
-internal typealias OpenProfile = (Context) -> EngineLifecycle.Lease?
-
-@Composable internal fun Pairing(panel: Panel, connect: (OpenProfile) -> Unit) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var input by remember { mutableStateOf("") }
+@Composable internal fun Pairing(panel: Panel, visible: Boolean, connect: (OpenProfile) -> Unit) {
+    val activity = panel.activity
+    // Invitations are single-use credentials. Avoid saveable state for them.
+    val input = remember { TextFieldState() }
     var endpoint by remember { mutableStateOf("") }
     var scanning by remember { mutableStateOf(false) }
-    var discovering by remember { mutableStateOf(false) }
+    var picker by remember { mutableStateOf(false) }
     var invitation by remember { mutableStateOf<JSONObject?>(null) }
 
-    fun review(uri: String) {
-        scope.launch {
-            val parsed = withContext(Dispatchers.IO) { Native.parseInvitation(uri.trim(), endpoint) }
-            if (parsed == null) panel.error = "邀请无效。请使用包含空间、一次性凭据和服务器指纹的完整邀请链接。"
-            else {
-                invitation = JSONObject(parsed)
-                discovering = false
-                input = ""
-            }
+    fun review(raw: String) {
+        val uri = raw.cleanAddress()
+        val ep = endpoint
+        panel.run(S.bad_invite, { Native.parseInvitation(uri, ep)?.let(::JSONObject) }) {
+            invitation = it
+            input.setTextAndPlaceCursorAtEnd("")
         }
     }
     val camera = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         scanning = granted
-        if (!granted) panel.error = "未授权相机。仍可粘贴邀请链接。"
+        if (!granted) panel.notify(S.camera_error)
     }
-    Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        val invite = invitation
+    if (scanning) {
+        BackHandler { scanning = false }
+        Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+            if (visible) AndroidView(factory = { ctx -> Scanner(ctx) {
+                scanning = false
+                if (it == null) panel.notify(S.camera_error) else review(it)
+            } }, modifier = Modifier.fillMaxSize(), onRelease = Scanner::close)
+            Box(Modifier.fillMaxWidth(.8f).aspectRatio(1f).border(2.dp, Color.White, RoundedCornerShape(26.dp)))
+            Column(Modifier.align(Alignment.BottomCenter).padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(s(S.scan_info), color = Color.White)
+                Action(S.cancel) { scanning = false }
+            }
+        }
+        return
+    }
+    val invite = invitation
+    val locked = panel.vault.optBoolean("exists")
+    val back = guardBack(input.text.isNotEmpty() || endpoint.isNotEmpty() || invite != null) {
+        if (invite != null) invitation = null
+        else panel.profiles.find { it.id == panel.previous }?.let { activity.switchTo(it) } ?: activity.finish()
+    }
+    Form {
+        Spacer(Modifier.height(18.dp))
         when {
-            panel.vault.optBoolean("exists") -> {
-                val pass = remember { SecretInput() }
-                Text("加密空间已锁定", style = MaterialTheme.typography.headlineSmall)
-                if (panel.vault.optBoolean("has_os_slot")) {
-                    Button(onClick = { connect { Engine.unlock(it) { Native.unlockVault(byteArrayOf()) } } }) {
-                        Text("使用本机硬件密钥解锁")
-                    }
-                }
-                if (panel.vault.optBoolean("has_passphrase_slot")) {
-                    SecretField(pass, "本机解锁口令")
-                    Button(onClick = {
-                        val bytes = pass.take()
-                        if (bytes.isEmpty()) panel.error = "请输入解锁口令"
-                        else connect { app ->
-                            try { Engine.unlock(app) { Native.unlockVault(bytes) } }
-                            finally { bytes.fill(0) }
-                        }
-                    }) { Text("用口令解锁") }
-                } else {
-                    Text("此设备只启用了硬件解锁。若密钥已失效，请联系管理员重新邀请。")
-                }
-            }
+            locked -> Unlock(panel, connect)
             invite != null -> {
-                BackHandler { invitation = null }
+                Tool(MiuixIcons.Back, S.back, click = back)
                 ConfirmInvitation(invite, panel, connect)
-                TextButton(onClick = { invitation = null }) { Text("返回并重新选择") }
-            }
-            scanning -> {
-                BackHandler { scanning = false }
-                Text("将另一台设备的邀请二维码放到画面中央。扫码在本机完成。")
-                AndroidView(factory = { ctx -> Scanner(ctx) {
-                    scanning = false
-                    if (it == null) panel.error = "相机不可用，请重试或粘贴邀请。" else review(it)
-                } }, modifier = Modifier.fillMaxWidth().aspectRatio(1f), onRelease = Scanner::close)
-                TextButton(onClick = { scanning = false }) { Text("取消扫码") }
             }
             else -> {
-                Text("连接你的设备", style = MaterialTheme.typography.headlineMedium)
-                Text("在已有设备的「设备」页生成一次性邀请。可以扫码，也可以粘贴邀请链接。")
-                Button(onClick = { camera.launch(Manifest.permission.CAMERA) }, modifier = Modifier.fillMaxWidth()) {
-                    Text("扫描邀请二维码")
+                Text(s(S.connect_title), style = MiuixTheme.textStyles.title1)
+                Hint(s(S.connect_info))
+                Button({ camera.launch(Manifest.permission.CAMERA) }, Modifier.fillMaxWidth().heightIn(min = 88.dp),
+                    colors = ButtonDefaults.buttonColorsPrimary()) {
+                    Icon(MiuixIcons.Scan, null, Modifier.size(32.dp))
+                    Spacer(Modifier.width(12.dp))
+                    Text(s(S.scan), fontWeight = FontWeight.Bold)
                 }
-                OutlinedTextField(input, { input = it }, Modifier.fillMaxWidth(), singleLine = true,
-                    label = { Text("粘贴 syncclip://pair 邀请") }, visualTransformation = PasswordVisualTransformation())
-                OutlinedButton(onClick = { review(input) }, enabled = input.isNotBlank(), modifier = Modifier.fillMaxWidth()) {
-                    Text("检查邀请")
+                Card(Modifier.fillMaxWidth()) {
+                    Nearby(panel) { endpoint = it; panel.notify(S.address_chosen) }
+                    if (endpoint.isNotEmpty()) Chip("$endpoint ×", Modifier.padding(12.dp), selected = true) { endpoint = "" }
                 }
-                HorizontalDivider()
-                Text("局域网发现", style = MaterialTheme.typography.titleMedium)
-                Text("仅用于选择服务地址。仍需邀请中的 SPKI 指纹验证服务器身份。")
-                if (endpoint.isNotEmpty()) InputChip(selected = true, onClick = { endpoint = "" },
-                    label = { Text("$endpoint  ×") })
-                TextButton(onClick = { discovering = !discovering }) {
-                    Text(if (discovering) "停止发现" else "查找局域网服务")
-                }
-                if (discovering) {
-                    var found by remember { mutableStateOf(emptyList<String>()) }
-                    DisposableEffect(context) {
-                        val manager: NsdManager? = context.getSystemService(NsdManager::class.java)
-                        val nsd = manager?.let {
-                            Discovery(it, { hosts -> found = hosts },
-                                { discovering = false; panel.error = "当前网络无法发现服务" })
+                Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(14.dp)) {
+                    Input(input, S.paste_invite, secret = true, trailing = {
+                        Tool(MiuixIcons.Paste, S.paste) {
+                            val text = runCatching {
+                                activity.getSystemService(ClipboardManager::class.java).primaryClip
+                                    ?.getItemAt(0)?.text?.toString()?.cleanAddress()
+                            }.getOrNull()
+                            if (text.isNullOrEmpty()) panel.notify(S.bad_invite)
+                            else input.setTextAndPlaceCursorAtEnd(text)
                         }
-                        if (nsd == null) {
-                            discovering = false
-                            panel.error = "系统不支持局域网发现，请扫码或粘贴邀请。"
-                        } else nsd.start()
-                        onDispose { nsd?.close() }
-                    }
-                    if (found.isEmpty()) Text("正在查找匿名服务…")
-                    found.forEach { host ->
-                        OutlinedButton(onClick = { endpoint = host; discovering = false }) { Text(host) }
+                    })
+                    Action(S.next, Modifier.padding(top = 8.dp), enabled = input.text.isNotBlank() && !panel.busy) {
+                        review(input.text.toString())
                     }
                 }
             }
         }
-        Spacer(Modifier.height(12.dp))
+        if (panel.profiles.size > 1) Action(S.change_profile) { picker = true }
     }
+    if (picker) ProfilePicker(panel) { picker = false }
+}
+
+@Composable private fun Unlock(panel: Panel, connect: (OpenProfile) -> Unit) {
+    val pass = remember { SecretInput() }
+    Icon(MiuixIcons.Lock, null, Modifier.size(40.dp))
+    Text(s(S.locked), style = MiuixTheme.textStyles.title2)
+    panel.current?.let { Hint(it.displayName(panel.activity)) }
+    if (panel.vault.optBoolean("has_os_slot"))
+        Action(S.unlock_key, Modifier.fillMaxWidth(), true) { connect { Engine.unlock(it) { Native.unlockVault(byteArrayOf()) } } }
+    if (panel.vault.optBoolean("has_passphrase_slot")) {
+        SecretField(pass, S.pass)
+        Action(S.unlock_pass, Modifier.fillMaxWidth()) {
+            val bytes = pass.take()
+            if (bytes.isEmpty()) panel.notify(S.unlock_error)
+            else connect { app -> try { Engine.unlock(app) { Native.unlockVault(bytes) } } finally { bytes.fill(0) } }
+        }
+    } else Hint(s(S.key_only))
 }
 
 @Composable private fun ConfirmInvitation(invite: JSONObject, panel: Panel, connect: (OpenProfile) -> Unit) {
-    val mode = invite.optString("mode", "")
-    val embedded = invite.optString("admin", "").takeUnless { invite.isNull("admin") }.orEmpty()
+    val mode = invite.optString("mode")
+    val embedded = if (invite.isNull("admin")) "" else invite.getString("admin")
     val uri = invite.getString("uri")
-    val expires = invite.optLong("expires", 0)
-    val expired = expires > 0 && expires <= System.currentTimeMillis() / 1000
+    val expires = invite.optLong("expires")
+    var remaining by remember { mutableLongStateOf(expires - System.currentTimeMillis() / 1000) }
+    val expired = expires > 0 && remaining <= 0
+    LaunchedEffect(expires) {
+        while (expires > 0 && remaining > 0) {
+            delay(1000)
+            remaining = expires - System.currentTimeMillis() / 1000
+        }
+    }
+    var advanced by remember { mutableStateOf(false) }
     var encrypted by remember { mutableStateOf(mode == "encrypted" || embedded.isNotEmpty()) }
     var create by remember { mutableStateOf(mode == "encrypted" && embedded.isEmpty()) }
-    var admin by remember { mutableStateOf(embedded) }
+    val admin = remember { TextFieldState(embedded) }
     var rememberKey by remember { mutableStateOf(false) }
     var available by remember { mutableStateOf<Boolean?>(null) }
     val pass = remember { SecretInput() }
@@ -147,58 +155,53 @@ internal typealias OpenProfile = (Context) -> EngineLifecycle.Lease?
             rememberKey = available == true
         }
     }
-    Text("确认配对", style = MaterialTheme.typography.headlineSmall)
-    Card(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(invite.getString("endpoint"), style = MaterialTheme.typography.titleLarge)
-            Text("空间 " + invite.getString("space"), style = MaterialTheme.typography.bodySmall)
-            Text("服务器 SPKI 指纹", style = MaterialTheme.typography.labelLarge)
-            Text(invite.getString("pin").chunked(8).joinToString(" "), style = MaterialTheme.typography.bodySmall)
-        }
+    Text(s(S.confirm_pair), style = MiuixTheme.textStyles.title2)
+    Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(16.dp)) {
+        Text(invite.getString("endpoint"), style = MiuixTheme.textStyles.title2)
+        Chip(s(if (encrypted) S.encrypted else S.standard), selected = true)
+        Hint(s(S.fingerprint))
+        Text(invite.getString("pin").groups(), style = MiuixTheme.textStyles.body2)
+        if (expires > 0) Hint(if (expired) s(S.expired) else s(S.expires, remaining), error = expired)
     }
-    if (expired) Text("邀请已过期，请签发新邀请。", color = MaterialTheme.colorScheme.error)
-    if (invite.isNull("mode") && embedded.isEmpty()) Toggle("旧版邀请用于加密空间", encrypted) { encrypted = it }
+    if (invite.isNull("mode") && embedded.isEmpty()) Card(Modifier.fillMaxWidth()) {
+        ArrowPreference(s(S.legacy), onClick = { advanced = !advanced })
+        if (advanced) Toggle(S.legacy_encrypted, encrypted) { encrypted = it }
+    }
     if (encrypted) {
-        if (embedded.isEmpty()) Toggle("作为首位管理员初始化加密空间", create) { create = it }
+        if (embedded.isEmpty()) Toggle(S.first_admin, create) { create = it }
         if (!create) {
-            if (embedded.isEmpty()) OutlinedTextField(admin, { admin = it.trim() }, Modifier.fillMaxWidth(),
-                label = { Text("管理员签名公钥（64 位十六进制）") })
-            else Text("请与管理员核对签名公钥\n" + embedded.chunked(8).joinToString(" "))
+            if (embedded.isEmpty()) Input(admin, S.public_key)
+            else Hint(s(S.check_key) + "\n" + embedded.groups())
         }
-        Text(if (create) "请设置并确认备用口令。恢复码只能恢复内容，不能恢复管理员签名身份。"
-            else "加入后需管理员核对设备指纹并批准。可以只用本机硬件密钥，也可添加备用口令。")
-        Text("加密空间支持文本、图片和单文件。暂不支持目录、iOS 桥接或历史标记。")
-        if (available == true) Toggle("允许本机硬件自动解锁", rememberKey) { rememberKey = it }
-        if (available == false) Text("此设备没有可用的硬件密钥，请使用口令。")
-        SecretField(pass, if (create || !rememberKey) "设置本机解锁口令" else "备用口令（可选）")
-        SecretField(again, "再次输入口令")
-    } else Text("标准空间 · 请仅连接可信服务器。服务器可读取同步内容。")
-    Button(modifier = Modifier.fillMaxWidth(), enabled = !expired && (!encrypted || available != null),
-        onClick = {
-            if (!encrypted) {
-                connect { Engine.acquire(it, uri) }
+        Hint(s(if (create) S.admin_pass else S.join_info))
+        if (available == true) Toggle(S.auto_unlock, rememberKey, s(S.auto_info)) { rememberKey = it }
+        if (available == false) Hint(s(S.no_hardware))
+        SecretField(pass, if (create || !rememberKey) S.pass else S.backup_pass, again)
+        SecretField(again, S.confirm_pass)
+    } else Hint(s(S.trust))
+    Action(S.join, Modifier.fillMaxWidth(), primary = true, enabled = !expired && (!encrypted || available != null)) {
+        if (!encrypted) connect { Engine.acquire(it, uri) }
+        else {
+            val a = pass.take()
+            val b = again.take()
+            val signing = if (create) "" else admin.text.toString().cleanAddress()
+            val error = when {
+                !create && !signing.matches(Regex("[a-fA-F0-9]{64}")) -> S.invalid_key
+                a.isEmpty() && (create || !rememberKey) || !a.contentEquals(b) -> S.pass_bad
+                else -> null
+            }
+            b.fill(0)
+            if (error != null) {
+                a.fill(0)
+                panel.notify(error)
             } else {
-                val a = pass.take()
-                val b = again.take()
-                val error = when {
-                    !create && !admin.matches(Regex("[a-fA-F0-9]{64}")) -> "请填写正确的管理员签名公钥"
-                    a.isEmpty() && (create || !rememberKey) -> "请设置解锁口令"
-                    !a.contentEquals(b) -> "两次输入的口令不一致"
-                    else -> null
-                }
-                b.fill(0)
-                if (error != null) {
-                    a.fill(0)
-                    panel.error = error
-                } else {
-                    val owner = create
-                    val signing = if (create) "" else admin
-                    val hardware = rememberKey
-                    connect { app ->
-                        try { Engine.unlock(app) { Native.pairVault(uri, owner, signing, a, hardware) } }
-                        finally { a.fill(0) }
-                    }
+                val owner = create
+                val hardware = rememberKey
+                connect { app ->
+                    try { Engine.unlock(app) { Native.pairVault(uri, owner, signing, a, hardware) } }
+                    finally { a.fill(0) }
                 }
             }
-        }) { Text(if (!encrypted) "加入标准空间" else if (create) "创建加密空间" else "加入加密空间") }
+        }
+    }
 }

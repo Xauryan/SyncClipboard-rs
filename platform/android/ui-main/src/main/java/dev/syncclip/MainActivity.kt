@@ -1,27 +1,35 @@
 package dev.syncclip
 
-import android.content.Intent
+import android.content.Context
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.*
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
-import androidx.compose.material3.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.unit.dp
+import dev.syncclip.uimain.R.string as S
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
+import top.yukonga.miuix.kmp.basic.*
+import top.yukonga.miuix.kmp.icon.MiuixIcons
+import top.yukonga.miuix.kmp.icon.extended.*
 
-// Keep show/hide, lease changes and ordered history actions off the main thread.
+// Includes engine transitions. A suspend point while retiring push must not
+// let a later acquisition, teardown or history action overtake the switch.
 internal class UiActions(private val dispatch: (String) -> Unit) {
-    @OptIn(ExperimentalCoroutinesApi::class)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
-    fun enqueue(operation: suspend () -> Unit) = scope.launch { operation() }
+    private val mutex = Mutex()
+    fun enqueue(operation: suspend () -> Unit) = scope.launch { mutex.withLock { operation() } }
     fun post(json: String) = enqueue { dispatch(json) }
 }
 internal val actions = UiActions { Native.uiSendAction(it) }
@@ -31,231 +39,325 @@ internal fun control(name: String, payload: Any? = null): JSONObject? {
     return Native.control(request)?.let(::JSONObject)
 }
 
-internal enum class Page(val title: String) {
-    History("剪贴板"), Settings("同步设置"), Devices("设备管理"), Vault("加密空间")
+internal enum class Page(val title: Int) {
+    History(S.clipboard), Devices(S.profiles), Settings(S.settings),
+    Vault(S.vault), Policy(S.policy), Appearance(S.appearance), Diagnostics(S.diagnostics)
 }
 
-internal class Panel(private val scope: CoroutineScope) {
+internal class Panel(val activity: MainActivity, val scope: CoroutineScope) {
+    val snackbar = SnackbarHostState()
+    val theme = ThemeStore(activity)
     var page by mutableStateOf(Page.History)
     var state by mutableStateOf(JSONObject())
     var caps by mutableStateOf<JSONObject?>(null)
     var pending by mutableStateOf(emptyList<String>())
-    var push by mutableStateOf("仅前台或常规连接同步")
-    var error by mutableStateOf<String?>(null)
+    var push by mutableStateOf(false)
     var busy by mutableStateOf(false)
     var refresh by mutableIntStateOf(0)
     var mirror by mutableStateOf(Mirror())
+    var profiles by mutableStateOf(emptyList<ProfileStore.Profile>())
+    var current by mutableStateOf<ProfileStore.Profile?>(null)
+    var capability by mutableStateOf(SyncCapabilitySnapshot())
+    var feature by mutableStateOf(FeaturePrefs())
+    var policy by mutableStateOf(MobilePolicy())
+    var session by mutableIntStateOf(0)
+    var cacheEpoch by mutableIntStateOf(0)
+    var previous by mutableStateOf<String?>(null)
+    var switching by mutableStateOf<String?>(null)
     val vault get() = state.optJSONObject("vault") ?: JSONObject()
-    val encrypted get() = vault.optBoolean("exists")
+    val encrypted get() = state.optBoolean("encrypted") || vault.optBoolean("exists")
     val admin get() = vault.optBoolean("admin")
     val paused get() = state.optLong("pause_until_ms") > System.currentTimeMillis()
+    val reason get() = if (state.isNull("pause_reason")) "" else state.getString("pause_reason")
+    val endpoint get() = state.optString("endpoint")
+    val backend get() = when {
+        !capability.running || !capability.canReadText -> activity.getString(S.manual)
+        capability.backendName.contains("root", true) -> "Root"
+        capability.backendName.contains("shizuku", true) -> "Shizuku"
+        else -> activity.getString(S.manual)
+    }
 
-    fun <T : Any> run(failure: String, work: () -> T?, done: (T) -> Unit = {}): Job? {
-        if (busy) return null
+    fun notify(id: Int, vararg args: Any) {
+        val message = activity.getString(id, *args)
+        scope.launch { snackbar.showSnackbar(message, withDismissAction = true, duration = SnackbarDuration.Custom(4000)) }
+    }
+
+    fun <T : Any> run(failure: Int = S.failed, work: () -> T?, done: (T) -> Unit = {}): Job? {
+        if (busy || switching != null) return null
         busy = true
         return scope.launch {
             try {
                 val result = withContext(Dispatchers.IO) { work() }
-                if (result == null || result == false) error = failure else done(result)
+                if (result == null || result == false) notify(failure) else done(result)
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Exception) {
-                error = failure
+                notify(failure)
             } finally {
                 busy = false
                 refresh++
             }
         }
     }
+
+    fun savePolicy(next: MobilePolicy) {
+        run(work = { Engine.updateMobilePolicy(activity, next) }) {
+            policy = next
+            SystemControl.get()?.refreshConfig(activity)
+        }
+    }
 }
+
+internal typealias OpenProfile = (Context) -> EngineLifecycle.Lease?
 
 class MainActivity : ComponentActivity() {
     private var panelVisible by mutableStateOf(false)
     private var paired by mutableStateOf(false)
     private var ready by mutableStateOf(false)
-    private var lease: EngineLifecycle.Lease? = null
-    override fun onStart() { super.onStart(); panelVisible = true }
+    @Volatile private var lease: EngineLifecycle.Lease? = null
+    private var restoreService = false
+    private val panel by lazy { Panel(this, CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)) }
+
+    override fun attachBaseContext(base: Context) = super.attachBaseContext(base.localized())
+    override fun onStart() {
+        super.onStart()
+        panelVisible = true
+        if (ready && paired && lease?.isActive() != true) transition()
+    }
+    override fun onResume() {
+        super.onResume()
+        panel.refresh++
+    }
     override fun onStop() {
         panelVisible = false
         if (paired) actions.post("\"WindowHidden\"")
         super.onStop()
     }
     override fun onDestroy() {
+        panel.scope.cancel()
         actions.enqueue { lease?.close(); lease = null }
         super.onDestroy()
     }
 
-    private fun connect(panel: Panel, open: OpenProfile? = null) {
-        ready = false
-        actions.enqueue {
-            ExportProvider.cleanup(applicationContext)
-            if (lease == null) lease = if (open == null) Engine.acquire(applicationContext) else open(applicationContext)
-            val state = Native.status()?.let(::JSONObject)
-            val connected = lease != null
-            runOnUiThread {
-                if (!isDestroyed) {
-                    paired = connected
-                    ready = true
-                    panel.state = state ?: JSONObject()
-                    if (state == null) panel.error = "无法读取本机配置，请检查设备存储。"
-                    else if (!connected && open != null) panel.error = if (panel.encrypted)
-                        "无法解锁，请检查口令或本机密钥。" else "配对失败，请检查服务地址、指纹、邀请有效期和空间类型。"
-                }
-            }
-        }
+    private suspend fun retirePush() {
+        val host = application as? PushProvider ?: return
+        val completed = CompletableDeferred<Unit>()
+        host.configurePush(Engine.serverId().orEmpty(), null) { completed.complete(Unit) }
+        withTimeout(60_000) { completed.await() }
     }
 
-    private fun lock(panel: Panel) {
+    internal fun switchTo(target: ProfileStore.Profile, added: Boolean = false) {
+        if (!ready || (panel.busy && !added) || target.id == panel.current?.id) return
+        panel.previous = if (added) panel.current?.id else null
+        panel.switching = target.displayName(this)
+        transition(target = target)
+    }
+
+    private fun transition(target: ProfileStore.Profile? = null, lock: Boolean = false, open: OpenProfile? = null) {
         ready = false
-        stopService(Intent(this, SyncForegroundService::class.java))
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        val app = applicationContext
+        val wasLocked = panel.encrypted
         actions.enqueue {
-            val locked = Engine.lock()
-            val purged = ExportProvider.purgeAll(applicationContext)
-            if (locked) lease = null
-            val state = Native.status()?.let(::JSONObject)
-            runOnUiThread {
-                if (isDestroyed) return@runOnUiThread
-                ready = true
-                if (!locked) panel.error = "无法锁定空间，请重试。"
-                else {
-                    if (!purged) panel.error = "已锁定空间，但部分临时分享文件或授权未能清理。"
-                    paired = false
-                    panel.mirror = Mirror()
-                    panel.caps = null
-                    panel.pending = emptyList()
-                    panel.page = Page.History
-                    panel.state = state ?: JSONObject()
+            val store = ProfileStore(app)
+            val system = SystemControl.get()
+            var failure: Int? = null
+            try {
+                if (open == null) ExportProvider.cleanup(app)
+                if (target != null || lock) {
+                    Native.uiSendAction("\"WindowHidden\"")
+                    restoreService = restoreService || system?.snapshot(app)?.running == true
+                    system?.stopBackgroundSync(app)
                 }
+                when {
+                    target != null -> {
+                        retirePush()
+                        lease = Engine.switchProfile(app, target.id)
+                        DiagLog.record(DiagLog.Module.PROFILE, DiagLog.Level.INFO, DiagLog.Event.SWITCHED)
+                    }
+                    lock -> {
+                        if (Engine.lock()) {
+                            lease = null
+                            if (!ExportProvider.purgeAll(app)) failure = S.lock_error
+                        } else failure = S.lock_error
+                    }
+                    open != null -> {
+                        lease = open(app)
+                        if (lease == null) failure = if (wasLocked) S.unlock_error else S.pair_error
+                    }
+                    lease?.isActive() != true -> lease = Engine.acquire(app)
+                }
+            } catch (_: Exception) {
+                failure = when {
+                    target != null -> S.switch_error
+                    lock -> S.lock_error
+                    else -> S.storage_error
+                }
+                if (lease?.isActive() != true) lease = runCatching { Engine.acquire(app) }.getOrNull()
+            }
+            val state = runCatching { Native.status()?.let(::JSONObject) }.getOrNull()
+            val connected = lease?.isActive() == true && state?.optBoolean("running") == true
+            val current = runCatching { store.active() }.getOrNull()
+            val profiles = runCatching { store.list() }.getOrDefault(emptyList())
+            if (state == null || current == null) failure = S.storage_error
+            val feature = FeaturePrefs.load(app)
+            val policy = MobilePolicy.load(app)
+            if (connected && restoreService && system != null) {
+                restoreService = false
+                runCatching { system.startBackgroundSync(app, feature.allowRoot) }.onFailure { failure = S.service_error }
+            }
+            withContext(Dispatchers.Main) {
+                if (isDestroyed) return@withContext
+                panel.apply {
+                    this.state = state ?: JSONObject()
+                    this.current = current
+                    this.profiles = profiles
+                    this.feature = feature
+                    this.policy = policy
+                    switching = null
+                    if (connected) previous = null
+                    mirror = Mirror()
+                    caps = null
+                    pending = emptyList()
+                    push = false
+                    page = Page.History
+                    session++
+                    refresh++
+                }
+                paired = connected
+                ready = true
+                failure?.let { panel.notify(it) }
             }
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        prepareWindow()
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        transition()
         setContent {
-            val scope = rememberCoroutineScope()
-            val panel = remember { Panel(scope) }
-            LaunchedEffect(panel.mirror) {
-                panel.mirror.zoom = getSharedPreferences("history", MODE_PRIVATE).getInt("zoom", 100).coerceIn(50, 200)
-            }
-            val sensitive = !paired || panel.encrypted || panel.page == Page.Devices
+            val p = panel
+            val sensitive = !ready || !paired || p.encrypted || p.page == Page.Devices
             SideEffect {
                 if (sensitive) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
                 else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
             }
-            val colors = if (isSystemInDarkTheme()) darkColorScheme(primary = Color(0xff81ddc9))
-                else lightColorScheme(primary = Color(0xff006b5b), primaryContainer = Color(0xffb6f1e3))
-            MaterialTheme(colorScheme = colors) {
-                Surface(Modifier.fillMaxSize()) {
-                    LaunchedEffect(Unit) { connect(panel) }
-                    if (panelVisible && ready && paired) Observe(panel)
-                    Column(Modifier.safeDrawingPadding().imePadding().padding(horizontal = 16.dp)) {
-                        Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text(if (!paired) "SyncClipboard" else panel.page.title,
-                                style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
-                            if (paired && ready) TextButton(onClick = {
-                                panel.page = if (panel.page == Page.History) Page.Settings else Page.History
-                            }) { Text(if (panel.page == Page.History) "设置" else "历史") }
-                        }
-                        if (!ready || panel.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-                        if (panelVisible && ready) {
-                            if (!paired) Pairing(panel) { connect(panel, it) }
-                            else {
-                                if (panel.page != Page.History) BackHandler {
-                                    panel.page = if (panel.page == Page.Settings) Page.History else Page.Settings
-                                }
-                                StatusLine(panel)
-                                when (panel.page) {
-                                    Page.History -> History(panel)
-                                    Page.Settings -> Settings(panel)
-                                    Page.Devices -> Devices(panel)
-                                    Page.Vault -> VaultSettings(panel) { lock(panel) }
-                                }
-                            }
-                        }
-                        (panel.error ?: panel.mirror.message)?.let { message ->
-                            fun clear() { panel.error = null; panel.mirror.message = null }
-                            AlertDialog(onDismissRequest = ::clear, text = { Text(message) },
-                                confirmButton = { TextButton(onClick = ::clear) { Text("知道了") } })
-                        }
-                    }
-                }
+            AppTheme(p.theme) {
+                if (panelVisible && ready && paired) Observe(p)
+                key(p.session) { Screen(p) }
             }
         }
     }
 
-    @Composable private fun Observe(panel: Panel) {
-        val mirror = panel.mirror
+    @Composable private fun Screen(p: Panel) {
+        val tabs = Page.entries.take(3)
+        val primary = p.page in tabs
+        val scroll = key(p.page) { MiuixScrollBehavior() }
+        val session = lease
+        val scope = rememberCoroutineScope()
+        val media = remember(session) {
+            ItemActions(this, scope, p.encrypted, { session?.isActive() == true && !isDestroyed },
+                { p.notify(it) }, { p.notify(S.copied) })
+        }
+        LaunchedEffect(p.cacheEpoch, media) { media.transfers.downloaded.clear() }
+        val history = p.page == Page.History && paired && ready
+        BackHandler(!ready || (paired && p.page != Page.History)) {
+            if (ready) p.page = if (primary) Page.History else Page.Settings
+        }
+        Scaffold(Modifier.nestedScroll(scroll.nestedScrollConnection),
+            topBar = {
+                if (ready && paired) {
+                    if (primary) TopAppBar(s(p.page.title), scrollBehavior = scroll)
+                    else SmallTopAppBar(s(p.page.title), navigationIcon = {
+                        Tool(MiuixIcons.Back, S.back) { onBackPressedDispatcher.onBackPressed() }
+                    })
+                }
+            },
+            bottomBar = {
+                if (ready && paired && primary) NavigationBar {
+                    tabs.forEach { tab ->
+                        val icon = when (tab) {
+                            Page.History -> MiuixIcons.Notes
+                            Page.Devices -> MiuixIcons.Phone
+                            else -> MiuixIcons.Settings
+                        }
+                        NavigationBarItem(p.page == tab, { p.page = tab }, icon, s(tab.title),
+                            badge = if (tab != Page.Devices || p.pending.isEmpty()) null else {
+                                { Box(Modifier.size(8.dp).background(Color(0xffdf4545), CircleShape)) }
+                            })
+                    }
+                }
+            },
+            floatingToolbar = { if (history && p.mirror.checked.isNotEmpty()) BatchBar(p) },
+            snackbarHost = { SnackbarHost(p.snackbar, Modifier.imePadding()) }
+        ) { padding ->
+            Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).padding(horizontal = 16.dp)) {
+                if (p.busy || !ready) LinearProgressIndicator(Modifier.fillMaxWidth())
+                if (!ready) {
+                    p.switching?.let { Text(s(S.switching, it), Modifier.padding(24.dp)) }
+                } else if (!paired) Pairing(p, panelVisible) { transition(open = it) }
+                else when (p.page) {
+                    Page.History -> History(p, media)
+                    Page.Devices -> Devices(p)
+                    Page.Settings -> Settings(p)
+                    Page.Vault -> VaultSettings(p) { transition(lock = true) }
+                    Page.Policy -> Policy(p)
+                    Page.Appearance -> Appearance(p.theme)
+                    Page.Diagnostics -> Diagnostics(p)
+                }
+            }
+            if (ready && paired && !p.paused) ItemOverlays(media)
+        }
+    }
+
+    @Composable private fun Observe(p: Panel) {
+        val mirror = p.mirror
+        val owner = lease ?: return
+        val system = SystemControl.get()
+        DisposableEffect(system) {
+            val unsubscribe = system?.observeSnapshot { next -> runOnUiThread { p.capability = next } }
+            onDispose { unsubscribe?.invoke() }
+        }
         LaunchedEffect(mirror) {
             actions.post("\"WindowShown\"").join()
             mirror.search()
             mirror.filter()
-            while (isActive) {
+            while (isActive && owner.isActive()) {
                 val json = withContext(Dispatchers.IO) { Native.uiPollPatch(30_000) }
                 if (json == null) { delay(150); continue }
                 if (json == "\"ShouldExit\"") break
                 mirror.apply(JSONObject(json))
             }
         }
-        LaunchedEffect(panel.refresh) {
-            while (isActive) {
-                withContext(Dispatchers.IO) { Native.status()?.let(::JSONObject) }?.let { panel.state = it }
-                if (panel.admin && !panel.paused) {
+        LaunchedEffect(p.refresh, owner) {
+            system?.let { p.capability = it.snapshot(this@MainActivity) }
+            while (isActive && owner.isActive()) {
+                withContext(Dispatchers.IO) { Native.status()?.let(::JSONObject) }?.let { p.state = it }
+                if (p.admin && !p.paused) {
                     val list = withContext(Dispatchers.IO) { control("VaultInfo") }
                         ?.optJSONObject("Vault")?.optJSONArray("pending_devices")
-                    panel.pending = if (list == null) emptyList()
+                    p.pending = if (list == null) emptyList()
                         else List(list.length()) { list.getJSONObject(it).getString("device_id") }
-                }
+                } else p.pending = emptyList()
                 delay(5000)
             }
         }
-        LaunchedEffect(panel.mirror.online, panel.paused) {
-            if (panel.paused) return@LaunchedEffect
-            val caps = withContext(Dispatchers.IO) { control("Capabilities") }?.optJSONObject("Capabilities")
-                ?: return@LaunchedEffect
-            panel.caps = caps
+        LaunchedEffect(mirror.online, p.paused, p.endpoint, owner) {
+            if (p.paused) return@LaunchedEffect
+            val (caps, server) = withContext(Dispatchers.IO) {
+                control("Capabilities")?.optJSONObject("Capabilities") to Engine.serverId()
+            }
+            if (caps == null || server == null || !owner.isActive() || !ready) return@LaunchedEffect
+            p.caps = caps
             val options = caps.optJSONObject("fcm")?.let {
                 PushOptions(it.optString("project_id"), it.optString("application_id"),
                     it.optString("api_key"), it.optString("gcm_sender_id"))
             }
-            val server = withContext(Dispatchers.IO) { Engine.serverId() } ?: return@LaunchedEffect
             (application as? PushProvider)?.configurePush(server, options) { mode ->
-                runOnUiThread { if (!isDestroyed) panel.push = mode }
+                runOnUiThread {
+                    if (!isDestroyed && owner.isActive()) p.push = options != null && mode == "ready"
+                }
             }
         }
-    }
-}
-
-@Composable private fun StatusLine(panel: Panel) {
-    val prefix = if (panel.encrypted) "加密空间" else "标准空间"
-    val status = if (panel.paused) "已暂停" else panel.mirror.status
-    Text("$prefix · $status", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
-    if (panel.encrypted && panel.vault.optInt("key_epoch") == 0) {
-        TextButton(onClick = { panel.page = Page.Vault }) {
-            Text(if (panel.admin) "尚未生成内容密钥，前往初始化" else "等待管理员批准 · 查看本机指纹")
-        }
-    }
-    val device = panel.pending.firstOrNull()
-    if (device != null && !panel.paused) Card(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
-        Column(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
-            Text("有 ${panel.pending.size} 台设备申请加入，请与对方核对指纹")
-            Text(device, style = MaterialTheme.typography.bodySmall)
-            Row {
-                TextButton(enabled = !panel.busy, onClick = {
-                    panel.run("审批失败，请刷新后重试。", { control("VaultApprove", device) }) {
-                        panel.pending = panel.pending - device
-                    }
-                }) { Text("指纹一致，批准") }
-                TextButton(onClick = { panel.page = Page.Devices }) { Text("查看全部") }
-            }
-        }
-    }
-}
-
-@Composable internal fun Toggle(title: String, value: Boolean, change: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(title, modifier = Modifier.weight(1f))
-        Switch(value, change)
     }
 }

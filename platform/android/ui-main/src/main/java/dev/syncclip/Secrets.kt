@@ -3,12 +3,24 @@ package dev.syncclip
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.text.InputType
+import androidx.core.widget.doAfterTextChanged
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.*
-import androidx.compose.material3.*
+import android.text.method.PasswordTransformationMethod
+import androidx.compose.foundation.border
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.sp
+import dev.syncclip.uimain.R.string as S
+import top.yukonga.miuix.kmp.icon.MiuixIcons
+import top.yukonga.miuix.kmp.icon.extended.*
+import top.yukonga.miuix.kmp.overlay.OverlayDialog
+import top.yukonga.miuix.kmp.squircle.squircleSurface
+import top.yukonga.miuix.kmp.theme.MiuixTheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.nativeCanvas
@@ -21,6 +33,7 @@ import java.nio.CharBuffer
 // autofill. Copy directly from Editable into a wipeable UTF-8 buffer.
 internal class SecretInput {
     var view: EditText? = null
+    var hasInput by mutableStateOf(false)
     fun take(): ByteArray {
         val edit = view?.text ?: return ByteArray(0)
         return try {
@@ -34,48 +47,68 @@ internal class SecretInput {
     }
 }
 
-@Composable internal fun SecretField(value: SecretInput, title: String) {
-    val ink = MaterialTheme.colorScheme.onSurface.toArgb()
-    val muted = MaterialTheme.colorScheme.onSurfaceVariant.toArgb()
-    AndroidView(factory = { context ->
-        EditText(context).apply {
-            setSingleLine()
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING or EditorInfo.IME_ACTION_DONE
-            isSaveEnabled = false
-            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
-            if (android.os.Build.VERSION.SDK_INT >= 29)
-                importantForContentCapture = View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS
-        }
-    }, modifier = Modifier.fillMaxWidth(), update = {
-        value.view = it
-        it.hint = title
-        it.setTextColor(ink)
-        it.setHintTextColor(muted)
-    }, onRelease = {
-        it.text.clear()
-        value.view = null
-    })
+@Composable internal fun SecretField(value: SecretInput, title: Int, next: SecretInput? = null) {
+    val colors = MiuixTheme.colorScheme
+    val label = s(title)
+    var focused by remember { mutableStateOf(false) }
+    var show by remember { mutableStateOf(false) }
+    Row(Modifier.fillMaxWidth().squircleSurface(color = colors.surfaceContainerHigh, cornerRadius = 14.dp)
+        .border(1.dp, if (focused) colors.primary else Color.Transparent, RoundedCornerShape(14.dp))
+        .padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+        AndroidView(factory = { context ->
+            EditText(context).apply {
+                setSingleLine()
+                background = null
+                textSize = 16f
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                isSaveEnabled = false
+                importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+                if (android.os.Build.VERSION.SDK_INT >= 30)
+                    importantForContentCapture = View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS
+                doAfterTextChanged { value.hasInput = !it.isNullOrEmpty() }
+                setOnFocusChangeListener { _, hasFocus -> focused = hasFocus }
+            }
+        }, modifier = Modifier.weight(1f).heightIn(min = 52.dp).revealOnFocus(), update = {
+            value.view = it
+            it.hint = label
+            it.imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING or
+                if (next != null) EditorInfo.IME_ACTION_NEXT else EditorInfo.IME_ACTION_DONE
+            it.setOnEditorActionListener { _, action, _ ->
+                action == EditorInfo.IME_ACTION_NEXT && next?.view?.requestFocus() == true
+            }
+            val transform = if (show) null else PasswordTransformationMethod.getInstance()
+            if (it.transformationMethod !== transform) {
+                val end = it.selectionEnd
+                it.transformationMethod = transform
+                it.setSelection(end.coerceIn(0, it.length()))
+            }
+            it.setTextColor(colors.onSurface.toArgb())
+            it.setHintTextColor(colors.onSurfaceVariantSummary.toArgb())
+        }, onRelease = {
+            it.text.clear()
+            value.view = null
+        })
+        Tool(if (show) MiuixIcons.Hide else MiuixIcons.Show, if (show) S.hide else S.show) { show = !show }
+    }
 }
 
 @Composable internal fun RecoveryDisplay(bytes: ByteArray, close: () -> Unit) {
     val chars = remember(bytes) { CharArray(bytes.size) { bytes[it].toInt().toChar() }.also { bytes.fill(0) } }
     DisposableEffect(chars) { onDispose { chars.fill('\u0000') } }
-    AlertDialog(onDismissRequest = close, title = { Text("内容恢复码") }, text = {
-        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text("按行连续抄录，换行不属于恢复码。请离线保管。持有者可恢复内容密钥，无法恢复管理员签名身份。")
-            val ink = MaterialTheme.colorScheme.onSurface.toArgb()
-            Canvas(Modifier.fillMaxWidth().height(144.dp)) {
-                val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = ink
-                    typeface = Typeface.MONOSPACE
-                    textSize = minOf(size.width / 10, size.height / 6)
-                }
-                for (i in chars.indices step 16) {
-                    drawContext.canvas.nativeCanvas.drawText(chars, i, minOf(16, chars.size-i),
-                        0f, (1+i/16)*size.height/5.3f, paint)
-                }
+    OverlayDialog(true, title = s(S.recovery), summary = s(S.recovery_hint), onDismissRequest = close) {
+        val ink = MiuixTheme.colorScheme.onSurface.toArgb()
+        val lines = (chars.size + 15) / 16
+        Canvas(Modifier.fillMaxWidth().height((26 * lines).dp)) {
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = ink
+                typeface = Typeface.MONOSPACE
+                textSize = minOf(size.width / 10, 19.sp.toPx())
+            }
+            for (i in chars.indices step 16) {
+                drawContext.canvas.nativeCanvas.drawText(chars, i, minOf(16, chars.size - i),
+                    0f, (0.8f + i / 16) * size.height / lines, paint)
             }
         }
-    }, confirmButton = { TextButton(onClick = close) { Text("已抄录并关闭") } })
+        Action(S.recorded, Modifier.fillMaxWidth(), click = close)
+    }
 }

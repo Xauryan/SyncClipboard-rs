@@ -2,7 +2,8 @@ plugins { id("com.android.application") }
 
 android {
     namespace = "dev.syncclip"
-    compileSdk = 36
+    // MIUIX 0.9.3 AAR metadata requires API 37. Runtime behavior stays on target 36.
+    compileSdk = 37
     defaultConfig {
         applicationId = "dev.syncclip"
         minSdk = 28
@@ -12,6 +13,7 @@ android {
         ndk { abiFilters += "arm64-v8a" }
     }
     packaging { jniLibs.useLegacyPackaging = false }
+    bundle.language.enableSplit = false
 
     val signingEnv = mapOf(
         "ANDROID_KEYSTORE_PATH" to providers.environmentVariable("ANDROID_KEYSTORE_PATH").orNull,

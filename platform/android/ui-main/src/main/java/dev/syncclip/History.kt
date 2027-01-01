@@ -1,30 +1,39 @@
 package dev.syncclip
 
-import android.content.Intent
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.*
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.grid.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.syncclip.uimain.R.string as S
+import java.text.DateFormat
+import java.util.Date
+import kotlin.math.abs
 import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
+import top.yukonga.miuix.kmp.basic.*
+import top.yukonga.miuix.kmp.icon.MiuixIcons
+import top.yukonga.miuix.kmp.icon.extended.*
+import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 internal fun JSONArray.hexId(): String = buildString {
     val alphabet = "0123456789abcdef"
@@ -35,8 +44,8 @@ internal fun JSONArray.hexId(): String = buildString {
     }
 }
 
-internal enum class Filter(val title: String) {
-    All("全部"), Text("文本"), Image("图片"), File("文件"), Link("链接"), Starred("星标"), Trash("回收站");
+internal enum class Filter(val title: Int) {
+    All(S.all), Text(S.text), Image(S.image), File(S.file), Link(S.link), Starred(S.favorites), Trash(S.trash);
 
     fun payload(): JSONObject = when (this) {
         Text, Image, File -> JSONObject().put("kind", name)
@@ -49,24 +58,16 @@ internal enum class Filter(val title: String) {
 
 internal class RowView(json: JSONObject) {
     val id: JSONArray = json.getJSONArray("item_id")
-    val hex = id.hexId()
+    val item = Item.parse(json)
+    val hex = item.id
     val revision = json.getLong("record_rev")
-    val preview = json.getString("preview")
-    val image = json.getString("kind") == "Image"
-    val tree = json.optBoolean("is_tree")
-    val title = if (!json.isNull("title")) json.getString("title") else when (json.getString("kind")) {
-        "Image" -> "图片"
-        "File" -> if (tree) "文件夹" else "文件"
-        else -> if (json.optBoolean("is_link")) "链接" else "文本"
-    }
+    val time = json.optLong("accessed_at_ms")
     val starred = json.getBoolean("starred")
     val pinned = json.getBoolean("pinned")
     val deleted = json.getBoolean("deleted")
-    val badges = (if (pinned) "↑ " else "") + (if (starred) "★" else "")
 }
 
-// Rust owns the cursor. Selection retains the revision as seen, even if
-// a later page or a background refresh changes the currently visible rows.
+// The record revision at selection time protects cross-page batch edits.
 internal class Mirror {
     val rows = mutableStateListOf<RowView>()
     val checked = mutableStateMapOf<String, RowView>()
@@ -75,22 +76,20 @@ internal class Mirror {
     var category by mutableStateOf(Filter.All)
     var grid by mutableStateOf(false)
     var online by mutableStateOf(false)
-    var status by mutableStateOf("正在连接…")
-    var message by mutableStateOf<String?>(null)
-    var zoom by mutableIntStateOf(100)
-    private var revision = 0L
+    var failed by mutableStateOf(false)
+    var revision by mutableLongStateOf(0L)
+        private set
     private var sequence = 0L
     fun send(name: String, payload: Any) {
         val json = JSONObject().put(name, payload).toString()
         actions.enqueue {
-            if (!Native.uiSendAction(json)) withContext(Dispatchers.Main.immediate) {
-                message = "历史会话已关闭或繁忙，请重新打开。"
-            }
+            if (!Native.uiSendAction(json)) withContext(Dispatchers.Main.immediate) { failed = true }
         }
     }
     fun search() = send("SetQuery", JSONObject().put("query_id", ++sequence).put("text", query))
     fun filter() = send("SetFilter", category.payload())
     fun choose(value: Filter) {
+        if (value != Filter.Image) grid = false
         if (category == value) return
         checked.clear()
         selected = null
@@ -101,17 +100,12 @@ internal class Mirror {
         selected = null
         if (checked.remove(row.hex) == null) checked[row.hex] = row
     }
-
     private fun append(data: JSONArray) {
         for (i in 0 until data.length()) rows.add(RowView(data.getJSONObject(i)))
     }
-
     fun apply(patch: JSONObject) {
-        patch.optJSONObject("StatusUpdated")?.let {
-            online = it.getBoolean("online")
-            status = (if (online) "已连接" else "离线") + " · 待同步 " + it.getLong("pending")
-        }
-        patch.optJSONObject("CommandResult")?.let { if (!it.isNull("error")) message = it.getString("error") }
+        patch.optJSONObject("StatusUpdated")?.let { online = it.getBoolean("online") }
+        patch.optJSONObject("CommandResult")?.let { if (!it.isNull("error")) failed = true }
         patch.optJSONObject("ResetSnapshot")?.let {
             revision = it.getLong("revision")
             rows.clear()
@@ -126,192 +120,218 @@ internal class Mirror {
     }
 }
 
-@Composable internal fun ColumnScope.History(panel: Panel) {
-    val mirror = panel.mirror
-    val zoom = mirror.zoom / 100f
-    val grid = mirror.grid && mirror.category == Filter.Image
-    val list = rememberLazyListState()
-    val tiles = rememberLazyGridState()
-    LaunchedEffect(grid, mirror.category, mirror.query) {
-        if (grid) tiles.scrollToItem(0) else list.scrollToItem(0)
+@Composable internal fun History(panel: Panel, media: ItemActions) {
+    val m = panel.mirror
+    val zoom = panel.theme.zoom / 100f
+    val grid = m.grid
+    val scroll = rememberLazyGridState()
+    val search = remember { TextFieldState(m.query) }
+    val transfers = media.transfers
+    // History patches do not carry cache flags. Only auto-decode verified local
+    // entries. For older, unclassified rows require an explicit fetch.
+    val metadata by produceState(emptyMap<String, Item>(), panel.cacheEpoch, panel.state.optLong("revision")) {
+        value = withContext(Dispatchers.IO) { Native.quickSnapshot(200)?.recent()?.associateBy { it.id }.orEmpty() }
+    }
+    LaunchedEffect(m.failed) {
+        if (m.failed) { m.failed = false; panel.notify(S.history_error) }
+    }
+    LaunchedEffect(panel.paused) {
+        if (panel.paused) { m.selected = null; media.preview = null; transfers.cancelAll() }
+    }
+    LaunchedEffect(search) {
+        snapshotFlow { search.text.toString() }.collect { query ->
+            if (m.query != query) {
+                m.query = query
+                m.selected = null
+                m.checked.clear()
+                m.search()
+            }
+        }
+    }
+    LaunchedEffect(grid, m.category, m.query) { scroll.scrollToItem(0) }
+    LaunchedEffect(scroll, m) {
         snapshotFlow {
-            if (grid) tiles.firstVisibleItemIndex to tiles.layoutInfo.visibleItemsInfo.size
-            else list.firstVisibleItemIndex to list.layoutInfo.visibleItemsInfo.size
+            val visible = scroll.layoutInfo.visibleItemsInfo.filter { it.index > 0 }
+            (visible.firstOrNull()?.index?.minus(1) ?: 0) to visible.size
         }.collect { (first, count) ->
-            mirror.send("ViewportChanged", JSONObject().put("first_index", first).put("visible_count", count))
+            m.send("ViewportChanged", JSONObject().put("first_index", first).put("visible_count", count))
         }
     }
-
-    OutlinedTextField(mirror.query, {
-        mirror.query = it
-        mirror.selected = null
-        mirror.checked.clear()
-        mirror.search()
-    }, Modifier.fillMaxWidth().padding(top = 8.dp), singleLine = true, label = { Text("搜索历史") })
-    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        Filter.entries.filterNot { panel.encrypted && it in listOf(Filter.Starred, Filter.Trash) }.forEach { filter ->
-            FilterChip(selected = mirror.category == filter, onClick = { mirror.choose(filter) },
-                label = { Text(filter.title) })
-        }
-    }
-    if (mirror.category == Filter.Image) {
-        TextButton(onClick = { mirror.grid = !mirror.grid }) { Text(if (grid) "切换列表" else "切换图片网格") }
-    }
-    if (mirror.checked.isNotEmpty()) BatchBar(panel)
-    fun select(row: RowView) {
-        if (mirror.checked.isNotEmpty()) mirror.toggle(row)
-        else {
-            mirror.selected = row.hex
-            mirror.send("Select", row.id)
-        }
-    }
-    @Composable fun tile(row: RowView) = Modifier.fillMaxWidth()
-        .background(if (row.hex in mirror.checked || row.hex == mirror.selected)
-            MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface)
-        .combinedClickable(onClick = { select(row) }, onLongClick = if (panel.encrypted) null else { { mirror.toggle(row) } })
-
-    if (mirror.rows.isEmpty()) {
-        Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) { Text("暂无匹配的记录") }
-    } else if (grid) {
-        LazyVerticalGrid(columns = GridCells.Adaptive((116 * zoom).dp), state = tiles,
-            horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp),
-            modifier = Modifier.weight(1f)) {
-            items(mirror.rows, key = { it.hex }) { row ->
-                Box(tile(row).aspectRatio(1f).padding(5.dp)) {
-                    Preview(row, Modifier.fillMaxSize(), 512)
-                    val mark = if (row.hex in mirror.checked) "✓" else row.badges
-                    if (mark.isNotBlank()) Surface(shape = MaterialTheme.shapes.small) {
-                        Text(mark, Modifier.padding(4.dp))
+    LazyVerticalGrid(if (grid) GridCells.Adaptive((128 * zoom).coerceAtLeast(104f).dp) else GridCells.Fixed(1),
+        state = scroll, modifier = Modifier.fillMaxSize().imePadding(),
+        verticalArrangement = Arrangement.spacedBy(8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
+        contentPadding = PaddingValues(bottom = if (m.checked.isEmpty()) 16.dp else 92.dp)) {
+        item(key = "header", span = { GridItemSpan(maxLineSpan) }) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Hero(panel)
+                Approvals(panel)
+                Input(search, S.search, leading = { Icon(MiuixIcons.Search, null) }, trailing = {
+                    if (search.text.isNotEmpty()) Tool(MiuixIcons.Clear, S.clear) { search.setTextAndPlaceCursorAtEnd("") }
+                })
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CompactRow(Modifier.weight(1f)) {
+                        Filter.entries.filterNot { panel.encrypted && (it == Filter.Starred || it == Filter.Trash) }
+                            .forEach { filter -> Chip(s(filter.title), selected = filter == m.category) { m.choose(filter) } }
+                    }
+                    Tool(if (grid) MiuixIcons.ListView else MiuixIcons.GridView, if (grid) S.list_view else S.grid) {
+                        if (!grid) m.choose(Filter.Image)
+                        m.grid = !grid
                     }
                 }
             }
         }
-    } else {
-        LazyColumn(state = list, modifier = Modifier.weight(1f)) {
-            items(mirror.rows, key = { it.hex }) { row ->
-                Row(tile(row).padding(vertical = 12.dp, horizontal = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (row.image) Preview(row, Modifier.size((60 * zoom).dp), 256)
-                    Column(Modifier.weight(1f)) {
-                        Text(row.title, fontSize = (15 * zoom).sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(row.preview, fontSize = (14 * zoom).sp, lineHeight = (20 * zoom).sp,
-                            maxLines = 3, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    if (mirror.checked.isNotEmpty()) Checkbox(row.hex in mirror.checked, { mirror.toggle(row) })
-                    else Text(row.badges, color = MaterialTheme.colorScheme.primary)
+        if (m.rows.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
+            Column(Modifier.fillMaxWidth().padding(26.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                val filtered = m.category != Filter.All || m.query.isNotBlank()
+                Icon(MiuixIcons.Notes, null, Modifier.size(52.dp), tint = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                Hint(s(if (filtered) S.no_results else S.empty), Modifier.padding(10.dp))
+                if (filtered) Action(S.clear_filters) {
+                    search.setTextAndPlaceCursorAtEnd("")
+                    m.choose(Filter.All)
                 }
-                HorizontalDivider()
             }
         }
-    }
-    mirror.rows.firstOrNull { it.hex == mirror.selected }?.let { Details(panel, it) }
-}
-
-@Composable private fun Details(panel: Panel, row: RowView) {
-    val context = LocalContext.current
-    val mirror = panel.mirror
-    BackHandler { mirror.selected = null }
-    Card(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
-        Column(Modifier.padding(12.dp)) {
-            if (row.image) Preview(row, Modifier.heightIn(max = 200.dp).fillMaxWidth(), 1024)
-            else SelectionContainer {
-                Text(row.preview, Modifier.heightIn(max = 112.dp).verticalScroll(rememberScrollState()))
-            }
-            Row(Modifier.horizontalScroll(rememberScrollState())) {
-                if (!panel.encrypted) {
-                    TextButton(onClick = { mirror.toggle(row) }) { Text("多选") }
-                    if (!row.deleted) {
-                        TextButton(onClick = { mirror.send("ToggleStar", row.id) }) { Text(if (row.starred) "取消星标" else "星标") }
-                        TextButton(onClick = { mirror.send("TogglePin", row.id) }) { Text(if (row.pinned) "取消置顶" else "置顶") }
-                        TextButton(onClick = {
-                            mirror.send("Activate", JSONObject().put("item_id", row.id).put("plain_text_only", false))
-                        }) { Text("激活") }
-                    }
-                    TextButton(onClick = { mirror.send(if (row.deleted) "Restore" else "Delete", row.id) }) {
-                        Text(if (row.deleted) "恢复" else "删除")
-                    }
-                }
-                if (!row.tree) TextButton(enabled = !panel.busy, onClick = {
-                    panel.run("暂时无法导出此条目", { ExportProvider.export(context, row.hex) }) { uri ->
-                        context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
-                            type = if (row.image) "image/*" else "application/octet-stream"
-                            putExtra(Intent.EXTRA_STREAM, uri)
-                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        }, "分享副本"))
-                    }
-                }) { Text("分享副本") }
-                TextButton(onClick = { mirror.selected = null }) { Text("收起") }
-            }
+        items(m.rows, key = { it.hex }) { row ->
+            HistoryCard(panel, media, row, metadata[row.hex] ?: row.item, zoom)
         }
     }
 }
 
-@Composable private fun BatchBar(panel: Panel) {
-    val mirror = panel.mirror
-    val selected = mirror.checked.values.toList()
+@Composable private fun timestamp(ms: Long): String {
+    val minutes = (System.currentTimeMillis() - ms) / 60_000
+    return when {
+        minutes < 1 -> s(S.just_now)
+        minutes < 60 -> s(S.minutes, minutes)
+        else -> DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(ms))
+    }
+}
+
+@Composable private fun HistoryCard(p: Panel, media: ItemActions, row: RowView, item: Item, zoom: Float) {
+    val m = p.mirror
+    val selected = row.hex in m.checked
+    val choosing = m.checked.isNotEmpty()
+    val grid = m.grid && item.image
+    val ready = media.transfers.ready(item)
+    val expanded = m.selected == row.hex && !p.paused
+    val swipe = !choosing && !p.encrypted && !row.deleted && !p.paused
+    val threshold = with(LocalDensity.current) { 76.dp.toPx() }
+    var offset by remember(swipe) { mutableFloatStateOf(0f) }
+    fun click() {
+        when {
+            choosing -> m.toggle(row)
+            p.paused -> p.notify(S.manual_pause)
+            item.image && ready -> media.preview = item
+            grid -> media.transfers.download(item.id)
+            else -> m.selected = if (expanded) null else row.hex
+        }
+    }
+    val theme = MiuixTheme.colorScheme
+    Box(Modifier.fillMaxWidth()) {
+        if (abs(offset) >= 1f) Box(
+            Modifier.matchParentSize().background(if (offset > 0) theme.primary else theme.error, RoundedCornerShape(16.dp))
+                .padding(16.dp), contentAlignment = if (offset > 0) Alignment.CenterStart else Alignment.CenterEnd
+        ) { Icon(if (offset > 0) MiuixIcons.Favorites else MiuixIcons.Delete, null, tint = Color.White) }
+        Card(Modifier.fillMaxWidth().graphicsLayer { translationX = offset }
+            .draggable(rememberDraggableState { offset = (offset + it).coerceIn(-threshold * 1.5f, threshold * 1.5f) },
+                Orientation.Horizontal, enabled = swipe, onDragStopped = {
+                    if (abs(offset) >= threshold) m.send(if (offset > 0) "ToggleStar" else "Delete", row.id)
+                    Animatable(offset).animateTo(0f) { offset = value }
+                }).animateContentSize(),
+            colors = CardDefaults.defaultColors(if (selected) theme.tertiaryContainer else theme.surfaceContainer),
+            insideMargin = PaddingValues(if (grid) 6.dp else 12.dp),
+            onClick = ::click, onLongPress = if (p.encrypted) null else { { m.toggle(row) } }) {
+            if (grid) {
+                Box(Modifier.fillMaxWidth().aspectRatio(1f), contentAlignment = Alignment.Center) {
+                    if (ready && !p.paused) Preview(item, Modifier.fillMaxSize())
+                    else Icon(if (p.paused) MiuixIcons.Pause else MiuixIcons.CloudFill, null, Modifier.size(36.dp))
+                    if (choosing) Checkbox(ToggleableState(selected), { m.toggle(row) }, Modifier.align(Alignment.TopStart))
+                    Chip(sizeLabel(item.size), modifier = Modifier.align(Alignment.BottomEnd))
+                }
+                if (!ready && !p.paused) Download(item, media.transfers, compact = true)
+            } else {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (choosing) Checkbox(ToggleableState(selected), { m.toggle(row) })
+                    Icon(item.icon, s(item.title), Modifier.size(18.dp))
+                    Text(item.name.ifBlank { s(item.title) }, Modifier.weight(1f).padding(horizontal = 6.dp),
+                        fontSize = (15 * zoom).sp, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+                    if (row.pinned) Icon(MiuixIcons.Pin, s(S.pin), Modifier.size(17.dp))
+                    if (row.starred) Icon(MiuixIcons.FavoritesFill, s(S.favorites), Modifier.size(17.dp), tint = theme.primary)
+                    Hint(timestamp(row.time))
+                }
+                if (item.text) {
+                    val text by produceState<String?>(null, expanded, item.id) {
+                        value = if (expanded) withContext(Dispatchers.IO) { Native.readItemText(item.id) } else null
+                        if (expanded && value == null) p.notify(S.media_error)
+                    }
+                    @Composable fun Body() {
+                        Text(if (expanded) text ?: item.preview else item.preview, Modifier.padding(vertical = 6.dp),
+                            fontSize = (15 * zoom).sp, lineHeight = (21 * zoom).sp,
+                            maxLines = if (expanded) Int.MAX_VALUE else 3, overflow = TextOverflow.Ellipsis)
+                    }
+                    if (expanded) SelectionContainer { Body() } else Body()
+                } else if (item.tree) Hint(s(S.tree_hint))
+                else if (!p.paused && item.image && ready)
+                    Preview(item, Modifier.padding(top = 6.dp).size((64 * zoom).dp))
+                if (!ready && !item.tree && !p.paused) Download(item, media.transfers)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Hint(sizeLabel(item.size), Modifier.weight(1f))
+                    if (ready && !item.tree && !choosing && !p.paused) {
+                        Tool(MiuixIcons.Copy, S.copy, !media.busy) { media.perform(item, S.copy) }
+                        Tool(MiuixIcons.Share, S.share, !media.busy) { media.perform(item, S.share) }
+                    }
+                    if (!p.encrypted && !choosing) {
+                        if (!row.deleted) Tool(if (row.pinned) MiuixIcons.Unpin else MiuixIcons.Pin,
+                            if (row.pinned) S.unpin else S.pin) { m.send("TogglePin", row.id) }
+                        else Action(S.restore) { m.send("Restore", row.id) }
+                    }
+                }
+                if (expanded && !p.encrypted && !row.deleted) Action(S.activate) {
+                    m.send("Activate", JSONObject().put("item_id", row.id).put("plain_text_only", false))
+                }
+                if (expanded && !item.text && !item.tree && ready) ItemBar(item, media)
+            }
+        }
+    }
+}
+
+@Composable internal fun BatchBar(panel: Panel) {
+    val m = panel.mirror
+    val selected = m.checked.values.toList()
     var purge by remember { mutableStateOf(false) }
-    BackHandler { mirror.checked.clear() }
+    BackHandler { m.checked.clear() }
     fun submit(field: String, value: Boolean = true) {
-        val permanent = field == "purge"
-        panel.run("批量操作失败。请检查网络，或刷新后重新选择有变化的记录。", {
+        panel.run(S.history_error, {
             val ids = JSONArray(selected.map { it.id })
-            if (permanent) control("PurgeItems", ids)?.let { selected.size }
+            if (field == "purge") control("PurgeItems", ids)?.let { selected.size }
             else control("BatchPatch", JSONObject().put("item_ids", ids)
                 .put("record_revs", JSONArray(selected.map { it.revision }))
                 .put("patch", JSONObject().put(field, value)))?.getInt("BatchUpdated")
         }) { count ->
-            selected.take(count).forEach { mirror.checked.remove(it.hex) }
-            if (count < selected.size) panel.error = "已完成 $count 条。其余条目发生冲突或连接中断，请刷新后重试。"
+            selected.take(count).forEach { m.checked.remove(it.hex) }
+            if (count < selected.size) panel.notify(S.partial_batch, count)
         }
     }
-    Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
-        TextButton(onClick = { mirror.checked.clear() }) { Text("取消 (${selected.size})") }
-        if (mirror.category == Filter.Trash) {
-            TextButton(onClick = { submit("deleted", false) }) { Text("恢复") }
-            if (panel.caps?.optBoolean("can_purge") == true) TextButton(onClick = {
-                if (selected.size > 100) panel.error = "每次最多永久删除 100 条，请减少选择。" else purge = true
-            }) { Text("永久删除", color = MaterialTheme.colorScheme.error) }
-        } else {
-            val star = !selected.all { it.starred }
-            val pin = !selected.all { it.pinned }
-            TextButton(onClick = { submit("starred", star) }) { Text(if (star) "星标" else "取消星标") }
-            TextButton(onClick = { submit("pinned", pin) }) { Text(if (pin) "置顶" else "取消置顶") }
-            TextButton(onClick = { submit("deleted") }) { Text("删除") }
+    FloatingToolbar {
+        CompactRow {
+            Hint(s(S.selection_count, selected.size))
+            if (m.category == Filter.Trash) {
+                Action(S.restore) { submit("deleted", false) }
+                if (panel.caps?.optBoolean("can_purge") == true) Action(S.purge) {
+                    if (selected.size > 100) panel.notify(S.too_many) else purge = true
+                }
+            } else {
+                val star = !selected.all { it.starred }
+                val pin = !selected.all { it.pinned }
+                Tool(if (star) MiuixIcons.Favorites else MiuixIcons.FavoritesFill,
+                    if (star) S.favorites else S.unstar) { submit("starred", star) }
+                Tool(if (pin) MiuixIcons.Pin else MiuixIcons.Unpin, if (pin) S.pin else S.unpin) { submit("pinned", pin) }
+                Tool(MiuixIcons.Delete, S.delete) { submit("deleted") }
+            }
+            Tool(MiuixIcons.Close, S.close) { m.checked.clear() }
         }
     }
-    if (purge) Confirm("永久删除 ${selected.size} 条记录？", "此操作将同步到其他设备，且无法撤销。",
-        { purge = false }) { purge = false; submit("purge") }
-}
-
-// One decode at a time bounds peak allocations for large shared photos.
-// There is no image loader or plaintext disk cache.
-@OptIn(ExperimentalCoroutinesApi::class)
-private val decoder = Dispatchers.IO.limitedParallelism(1)
-
-internal fun sampleSize(width: Int, height: Int, bound: Int): Int {
-    var sample = 1
-    while (maxOf(width, height) / sample > bound) sample *= 2
-    return sample
-}
-
-@Composable private fun Preview(row: RowView, modifier: Modifier, bound: Int) {
-    var loading by remember(row.hex, bound) { mutableStateOf(true) }
-    val bitmap by produceState<Bitmap?>(null, row.hex, bound) {
-        value = withContext(decoder) {
-            val bytes = Native.imageBytes(row.hex) ?: return@withContext null
-            try {
-                val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
-                options.inJustDecodeBounds = false
-                options.inSampleSize = sampleSize(options.outWidth, options.outHeight, bound)
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
-            } finally { bytes.fill(0) }
-        }
-        loading = false
+    if (purge) Confirm(s(S.purge_title, selected.size), s(S.purge_info), { purge = false }) {
+        purge = false
+        submit("purge")
     }
-    bitmap?.let { Image(it.asImageBitmap(), "图片预览", modifier, contentScale = ContentScale.Fit) }
-        ?: Box(modifier, contentAlignment = Alignment.Center) {
-            if (loading) CircularProgressIndicator(Modifier.size(24.dp))
-            else Text("预览不可用", style = MaterialTheme.typography.labelSmall)
-        }
 }
