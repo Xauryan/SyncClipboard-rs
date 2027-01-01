@@ -4,6 +4,7 @@ import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 import java.nio.file.Files
 import java.nio.file.attribute.PosixFilePermissions
@@ -102,7 +103,8 @@ class WaveOneTest {
                 entered.countDown()
                 if (stopping.await(3, TimeUnit.SECONDS)) {
                     inactive.set(!owner.isActive())
-                    // Also re-enter a synchronized operation from this callback.
+                    // The exiting reader must never wait for its own retirement.
+                    check(lifecycle.acquire(one.home.absolutePath) == null)
                     owner.close()
                     callbackDone.countDown()
                 }
@@ -126,6 +128,64 @@ class WaveOneTest {
                 next?.close()
             }
         }
+    }
+
+    @Test fun switchProfileWaitsForTheLastOwnersReaderToExit() {
+        fun awaitWaiting(worker: Thread) {
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+            while (worker.isAlive && worker.state != Thread.State.WAITING && System.nanoTime() < deadline) {
+                worker.join(1)
+            }
+            assertEquals(Thread.State.WAITING, worker.state)
+        }
+        val store = ProfileStore(temp.root)
+        val one = store.active()
+        val two = store.create("next")
+        val entered = CountDownLatch(1)
+        val stopping = CountDownLatch(1)
+        val releaseReader = CountDownLatch(1)
+        val lifecycle = EngineLifecycle({ _, _ -> true }, { stopping.countDown() }, { "text" })
+        val owner = checkNotNull(lifecycle.acquire(one.home.absolutePath))
+        owner.listen {
+            entered.countDown()
+            releaseReader.await(10, TimeUnit.SECONDS)
+        }
+        assertTrue(entered.await(3, TimeUnit.SECONDS))
+        val closer = thread(isDaemon = true) { owner.close() }
+        assertTrue(stopping.await(3, TimeUnit.SECONDS))
+        awaitWaiting(closer)
+        val purges = AtomicInteger()
+        var next: EngineLifecycle.Lease? = null
+        val switcher = thread(isDaemon = true) {
+            next = lifecycle.switchProfile(store, two.id, { purges.incrementAndGet(); true }) {
+                lifecycle.acquire(store.active().home.absolutePath)
+            }
+        }
+        try {
+            awaitWaiting(switcher)
+            val interrupted = AtomicBoolean()
+            val waiter = thread(isDaemon = true) {
+                val lease = lifecycle.acquire(one.home.absolutePath)
+                interrupted.set(lease == null && Thread.currentThread().isInterrupted)
+            }
+            awaitWaiting(waiter)
+            waiter.interrupt()
+            waiter.join(3000)
+            assertTrue(interrupted.get())
+            assertEquals(one.id, store.active().id)
+            assertEquals(0, purges.get())
+        } finally {
+            releaseReader.countDown()
+        }
+        closer.join(3000)
+        switcher.join(3000)
+        assertFalse(closer.isAlive)
+        assertFalse(switcher.isAlive)
+        assertEquals(1, purges.get())
+        assertEquals(two.id, store.active().id)
+        assertEquals(two.home.absolutePath, next?.home)
+        assertTrue(next?.isActive() == true)
+        next?.close()
     }
 
     @Test fun coldWakeRejectsUnpairedAndLockedProfilesBeforeCheckingTheEnvironment() {

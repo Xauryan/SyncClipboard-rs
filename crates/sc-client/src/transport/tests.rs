@@ -790,7 +790,7 @@ fn immediate_retry_waits_for_cancelled_writer_across_runtimes() -> Result<()> {
     let size = bytes.len() as u64;
     let path = cas.path(id);
     let part = path.with_extension("part");
-    let (first, _socket) = old.block_on(async {
+    let (first, mut socket) = old.block_on(async {
         let (creds, listener, tls) = peer(&dir.path().join("peer")).await?;
         let download = Transport::new(creds)?.download(cas.clone(), id, size)?;
         let mut socket = tls.accept(listener.accept().await?.0).await?;
@@ -832,14 +832,29 @@ fn immediate_retry_waits_for_cancelled_writer_across_runtimes() -> Result<()> {
         tokio::task::yield_now().await;
         Ok::<_, anyhow::Error>(download)
     })?;
+    // Windows forbids reading the locked prefix through a second handle.
+    #[cfg(not(windows))]
     assert_eq!(fs::read(&part)?, b"x");
+    // Let the async worker cancel the request with its only blocking thread
+    // occupied. Unlink must stay queued until that thread is available.
+    let (release, resume) = std::sync::mpsc::channel();
+    let blocked = old.spawn_blocking(move || resume.recv_timeout(Duration::from_secs(5)));
     old.block_on(async {
+        assert!(
+            timeout(Duration::from_secs(3), socket.read_u8())
+                .await?
+                .is_err()
+        );
+        assert_eq!(part.metadata()?.len(), 1);
+        release.send(())?;
+        blocked.await??;
         timeout(Duration::from_secs(3), async {
             while part.exists() {
                 tokio::task::yield_now().await;
             }
         })
-        .await
+        .await?;
+        Ok::<_, anyhow::Error>(())
     })?;
     retry.block_on(async {
         timeout(Duration::from_secs(5), second.wait()).await??;

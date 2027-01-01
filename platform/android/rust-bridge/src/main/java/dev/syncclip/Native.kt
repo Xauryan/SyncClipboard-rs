@@ -94,6 +94,24 @@ class EngineLifecycle(
     @Volatile private var reader: Thread? = null
     @Volatile private var listener: Pair<Lease, (RemoteWrite) -> Unit>? = null
     private var retiring = false
+    private var retiringReader: Thread? = null
+
+    @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
+    private val monitor get() = this as java.lang.Object
+
+    // Called under this monitor. Only the reader being joined cannot wait.
+    internal fun awaitRetirementLocked(): Boolean {
+        while (retiring) {
+            if (Thread.currentThread() === retiringReader) return false
+            try {
+                monitor.wait()
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
+        }
+        return true
+    }
 
     inner class Lease internal constructor(val home: String) : Closeable {
         override fun close() = release(this)
@@ -107,7 +125,7 @@ class EngineLifecycle(
     @Synchronized fun acquire(
         home: String, invitation: String = "", unlock: ((String) -> Boolean)? = null
     ): Lease? {
-        if (retiring) return null
+        if (!awaitRetirementLocked()) return null
         if (owners.isEmpty()) {
             if (!(unlock?.invoke(home) ?: start(home, invitation))) return null
             activeHome = home
@@ -119,7 +137,7 @@ class EngineLifecycle(
         if (owners.isEmpty()) acquire(home, invitation) { boot() } else acquire(home, invitation)
 
     @Synchronized fun syncOnce(home: String, timeoutMs: Int, prepare: () -> Boolean = { Native.init(home, "") }): Boolean {
-        if (retiring) return false
+        if (!awaitRetirementLocked()) return false
         if (owners.isEmpty()) {
             if (!prepare()) return false
         } else if (activeHome != home) return false
@@ -128,7 +146,7 @@ class EngineLifecycle(
 
     fun lock(): Boolean {
         val previous = synchronized(this) {
-            if (retiring || owners.isEmpty() || !Native.lockVault()) return false
+            if (!awaitRetirementLocked() || owners.isEmpty() || !Native.lockVault()) return false
             retireLocked(alreadyStopped = true)
         }
         return finishRetirement(previous) { true }
@@ -136,7 +154,7 @@ class EngineLifecycle(
 
     fun retire() {
         val previous = synchronized(this) {
-            if (retiring) return
+            if (!awaitRetirementLocked()) return
             retireLocked()
         }
         finishRetirement(previous) {}
@@ -146,20 +164,18 @@ class EngineLifecycle(
         profiles: ProfileStore, id: String, purge: () -> Boolean, open: () -> Lease?
     ): Lease? {
         val previous = synchronized(this) {
-            if (retiring) return null
+            if (!awaitRetirementLocked()) return null
             require(profiles.list().any { it.id == id })
             if (profiles.active().id == id) return open()
             retireLocked()
         }
-        return finishRetirement(previous) {
+        return finishRetirement(previous, selectProfile = {
             check(purge())
             profiles.switchTo(id)
-            open()
-        }
+        }, after = open)
     }
 
     private fun retireLocked(alreadyStopped: Boolean = false): Thread? {
-        retiring = true
         val previous = reader
         reader = null
         listener = null
@@ -167,13 +183,17 @@ class EngineLifecycle(
         owners.clear()
         if (activeHome != null && !alreadyStopped) stop()
         activeHome = null
+        retiring = true
+        retiringReader = previous
         return previous
     }
 
     // Never join under the lifecycle monitor. A callback can check or close
     // its lease while the releasing thread waits for it. New acquisitions
     // cannot start another engine until the old reader has drained.
-    private fun <T> finishRetirement(previous: Thread?, after: () -> T): T {
+    private fun <T> finishRetirement(
+        previous: Thread?, selectProfile: () -> Unit = {}, after: () -> T
+    ): T {
         var interrupted = false
         if (previous != null && previous !== Thread.currentThread()) {
             while (previous.isAlive) {
@@ -182,7 +202,14 @@ class EngineLifecycle(
         }
         if (interrupted) Thread.currentThread().interrupt()
         return synchronized(this) {
-            retiring = false
+            try {
+                selectProfile()
+            } finally {
+                retiring = false
+                retiringReader = null
+                monitor.notifyAll()
+            }
+            // open() can re-enter acquire() before waiters regain the monitor.
             after()
         }
     }
@@ -243,6 +270,8 @@ object Engine {
     }
 
     fun acquire(context: Context, invitation: String = "") = synchronized(lifecycle) {
+        // A pending switch may change the active home while we wait.
+        if (!lifecycle.awaitRetirementLocked()) return@synchronized null
         val home = ProfileStore(context).active().home.absolutePath
         lifecycle.acquirePrepared(home, invitation) { prepare(context, home, invitation) && Native.start() }
     }
@@ -250,6 +279,7 @@ object Engine {
     fun acquireQuickSheet(context: Context) = acquire(context)
 
     fun unlock(context: Context, start: () -> Boolean) = synchronized(lifecycle) {
+        if (!lifecycle.awaitRetirementLocked()) return@synchronized null
         lifecycle.acquire(ProfileStore(context).active().home.absolutePath) {
             prepare(context, it, "") && start()
         }
@@ -269,7 +299,7 @@ object Engine {
     fun lock() = lifecycle.lock()
 
     fun syncOnce(context: Context, timeoutMs: Int): Boolean = synchronized(lifecycle) {
-        if (!MobilePolicy.canSyncOnce(context)) return false
+        if (!lifecycle.awaitRetirementLocked() || !MobilePolicy.canSyncOnce(context)) return false
         val home = ProfileStore(context).active().home.absolutePath
         lifecycle.syncOnce(home, timeoutMs) { prepare(context, home, "") }
     }

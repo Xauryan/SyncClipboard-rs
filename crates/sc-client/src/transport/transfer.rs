@@ -2,7 +2,7 @@ use super::*;
 use futures_util::{StreamExt, stream};
 use sc_model::{CHUNK_SIZE, ChunkManifest, SINGLE_BLOB_LIMIT};
 use sc_protocol::{CHUNK_MANIFEST_LIMIT, MAX_FILE_SIZE, UploadPlan, UploadRequest};
-use std::io::Read;
+use std::io::{Read, Seek, Write};
 use std::sync::{
     Weak,
     atomic::{AtomicU64, Ordering},
@@ -84,7 +84,7 @@ impl Download {
 }
 
 // Cancellation drops the future at any await, including the first blocking
-// open. Only the holder of the OS lock may discard its own part. Transient
+// open. Only the writer which locked the part may discard it. Transient
 // transport failures explicitly disarm this guard to allow a later If-Range.
 struct CancelPart(Option<PathBuf>);
 impl Drop for CancelPart {
@@ -95,13 +95,59 @@ impl Drop for CancelPart {
     }
 }
 
-// Rust drops fields in declaration order. Unlink while the file is
-// locked, close the handle, then let the next writer open this path.
+// Fields drop in declaration order. Unix unlinks under the OS lock.
+// Windows must close the only handle before deletion to avoid a pending
+// delete when the next writer opens the same path.
 struct Part {
+    #[cfg(not(windows))]
     cancel: CancelPart,
-    file: tokio::fs::File,
-    writer: tokio::sync::OwnedMutexGuard<()>,
-    slot: Arc<DownloadPath>,
+    file: fs::File,
+    #[cfg(windows)]
+    cancel: CancelPart,
+    _writer: tokio::sync::OwnedMutexGuard<()>,
+    _slot: Arc<DownloadPath>,
+}
+
+// A cancellation can also happen while waiting for the network or before
+// polling a completed blocking task. Keep unlink off the async worker.
+struct PendingPart(Option<Part>);
+
+impl Drop for PendingPart {
+    fn drop(&mut self) {
+        if let Some(part) = self.0.take() {
+            tokio::task::spawn_blocking(move || drop(part));
+        }
+    }
+}
+
+impl PendingPart {
+    fn new(
+        slot: Arc<DownloadPath>,
+        writer: tokio::sync::OwnedMutexGuard<()>,
+        file: fs::File,
+    ) -> Self {
+        Self(Some(Part {
+            cancel: CancelPart(Some(slot.path.with_extension("part"))),
+            file,
+            _writer: writer,
+            _slot: slot,
+        }))
+    }
+
+    async fn io<T: Send + 'static>(
+        &mut self,
+        operation: impl FnOnce(&mut fs::File) -> io::Result<T> + Send + 'static,
+    ) -> Result<T> {
+        // Never leave the writer guard behind while a syscall is in flight.
+        let mut part = self.0.take().expect("part between operations");
+        let (pending, result) = tokio::task::spawn_blocking(move || {
+            let result = operation(&mut part.file);
+            (Self(Some(part)), result)
+        })
+        .await?;
+        *self = pending;
+        Ok(result?)
+    }
 }
 
 fn scan(cas: &Cas, id: BlobId) -> Result<UploadRequest> {
@@ -272,7 +318,7 @@ impl Transport {
         ensure!(res.status() == StatusCode::OK, "GET: HTTP {}", res.status());
         let mut file = tokio::fs::File::from_std(file);
         let mut hash = blake3::Hasher::new();
-        let result = receive(res, &mut file, 0, size, Some(&mut hash), None).await;
+        let result = receive(res, 0, size, Destination::Export(&mut file, &mut hash)).await;
         drop(finish_io(file, result).await?);
         ensure!(hash.finalize().as_bytes() == &id.0, "invalid export digest");
         Ok(())
@@ -336,12 +382,7 @@ impl Transport {
                 )),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     let file = store.download_part(id)?;
-                    Ok(Some(Part {
-                        cancel: CancelPart(Some(slot.path.with_extension("part"))),
-                        file: tokio::fs::File::from_std(file),
-                        writer,
-                        slot,
-                    }))
+                    Ok(Some(PendingPart::new(slot, writer, file)))
                 }
                 Err(e) => Err(e),
             }
@@ -350,36 +391,33 @@ impl Transport {
         let Some(mut part) = part else { return Ok(()) };
         let mut discard = false;
         let result = self
-            .download_into(&mut part.file, id, size, &mut discard, progress)
+            .download_into(&mut part, id, size, &mut discard, progress)
             .await;
-        let flushed = part.file.flush().await;
-        if let Err(error) = flushed.map_err(anyhow::Error::from).and(result) {
+        tokio::task::spawn_blocking(move || {
+            let Some(mut part) = part.0.take() else {
+                return result;
+            };
             if !discard {
                 part.cancel.0 = None;
             }
-            return Err(error);
-        }
-        let file = part.file.into_std().await;
-        part.cancel.0 = None;
-        tokio::task::spawn_blocking(move || {
-            let _access = (part.writer, part.slot);
-            cas.finish_download(id, file, size)
+            result?;
+            cas.finish_download(id, part.file, size)?;
+            Ok(())
         })
-        .await??;
-        Ok(())
+        .await?
     }
 
     async fn download_into(
         &self,
-        file: &mut tokio::fs::File,
+        part: &mut PendingPart,
         id: BlobId,
         size: u64,
         discard: &mut bool,
         progress: &AtomicU64,
     ) -> Result<()> {
-        let mut offset = file.metadata().await?.len();
+        let mut offset = part.io(|file| Ok(file.metadata()?.len())).await?;
         if offset > size {
-            file.set_len(0).await?;
+            part.io(|file| file.set_len(0)).await?;
             offset = 0;
         }
         if offset < size || size == 0 {
@@ -409,7 +447,7 @@ impl Transport {
             .await??;
             match res.status() {
                 StatusCode::OK => {
-                    file.set_len(0).await?;
+                    part.io(|file| file.set_len(0)).await?;
                     offset = 0;
                 }
                 StatusCode::PARTIAL_CONTENT => {
@@ -423,7 +461,8 @@ impl Transport {
                         *discard = true;
                         anyhow::bail!("invalid resumed range");
                     }
-                    file.seek(io::SeekFrom::Start(offset)).await?;
+                    part.io(move |file| file.seek(io::SeekFrom::Start(offset)))
+                        .await?;
                 }
                 status => {
                     if matches!(
@@ -439,7 +478,9 @@ impl Transport {
                 }
             }
             progress.store(offset, Ordering::Release);
-            if let Err(error) = receive(res, file, offset, size, None, Some(progress)).await {
+            if let Err(error) =
+                receive(res, offset, size, Destination::Download(part, progress)).await
+            {
                 if error
                     .downcast_ref::<io::Error>()
                     .is_some_and(|e| e.kind() == io::ErrorKind::FileTooLarge)
@@ -455,30 +496,37 @@ impl Transport {
 
 // Exports hash in flight. A resumed CAS download verifies the whole file,
 // including its existing prefix, in finish_download instead.
+enum Destination<'a> {
+    Export(&'a mut tokio::fs::File, &'a mut blake3::Hasher),
+    Download(&'a mut PendingPart, &'a AtomicU64),
+}
+
 async fn receive(
     res: Response<Incoming>,
-    file: &mut tokio::fs::File,
     mut offset: u64,
     size: u64,
-    mut hash: Option<&mut blake3::Hasher>,
-    progress: Option<&AtomicU64>,
+    mut destination: Destination<'_>,
 ) -> Result<()> {
     let mut chunks = res.into_body().into_data_stream();
     // Bound slow trickles without imposing a single deadline on a large file.
     let mut deadline = Instant::now() + Duration::from_secs(30);
     let mut checkpoint = offset;
-    while let Some(next) = timeout_at(deadline, chunks.try_next()).await?? {
+    while let Some(mut next) = timeout_at(deadline, chunks.try_next()).await?? {
         if next.len() as u64 > size - offset {
             return Err(io::Error::new(io::ErrorKind::FileTooLarge, "oversized body").into());
         }
-        for buf in next.chunks(STREAM_BUFFER) {
-            if let Some(hasher) = hash.as_deref_mut() {
-                hasher.update(buf);
-            }
-            file.write_all(buf).await?;
+        while !next.is_empty() {
+            let buf = next.split_to(next.len().min(STREAM_BUFFER));
             offset += buf.len() as u64;
-            if let Some(progress) = progress {
-                progress.store(offset, Ordering::Release);
+            match &mut destination {
+                Destination::Export(file, hash) => {
+                    hash.update(&buf);
+                    file.write_all(&buf).await?;
+                }
+                Destination::Download(part, progress) => {
+                    part.io(move |file| file.write_all(&buf)).await?;
+                    progress.store(offset, Ordering::Release);
+                }
             }
         }
         if offset - checkpoint >= SINGLE_BLOB_LIMIT {
@@ -487,5 +535,44 @@ async fn receive(
         }
     }
     ensure!(offset == size, "truncated body");
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn cancelled_part_keeps_writer_until_blocking_io_and_cleanup_finish() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cas = Cas::new(dir.path())?;
+    let id = BlobId::digest(b"test");
+    let path = cas.path(id).with_extension("part");
+    let slot = DownloadPath::get(cas.path(id));
+    let writer = slot.writer.clone().lock_owned().await;
+    let mut part = PendingPart::new(slot, writer, cas.download_part(id)?);
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let task = tokio::spawn(async move {
+        part.io(move |file| {
+            file.write_all(b"te")?;
+            entered.send(()).expect("waiting for write");
+            resume
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(io::Error::other)?;
+            file.write_all(b"st")
+        })
+        .await
+    });
+    timeout(Duration::from_secs(3), started).await??;
+    task.abort();
+    assert!(task.await.expect_err("cancelled writer").is_cancelled());
+    let retry = DownloadPath::get(cas.path(id));
+    assert!(retry.writer.try_lock().is_err());
+    assert!(path.exists());
+    release.send(())?;
+    let _writer = timeout(Duration::from_secs(3), retry.writer.lock()).await?;
+    assert!(!path.try_exists()?);
+    let fresh = cas.download_part(id)?;
+    assert_eq!(fresh.metadata()?.len(), 0);
+    drop(fresh);
+    tokio::fs::remove_file(path).await?;
     Ok(())
 }
