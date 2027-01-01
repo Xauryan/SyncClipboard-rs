@@ -2,7 +2,7 @@
 
 <h1>SyncClipboard-rs</h1>
 
-<p><strong>Self-hosted, zero-CLI consumer clipboard sync for Windows, macOS, Linux and Android</strong></p>
+<p><strong>Fast, lightweight, self-hosted clipboard sync for Windows, macOS, Linux, and Android.</strong></p>
 
 <p><strong>English</strong> · <a href="README_CN.md">简体中文</a></p>
 
@@ -10,124 +10,99 @@
   <a href="https://github.com/Xauryan/SyncClipboard-rs/actions/workflows/ci.yml"><img src="https://github.com/Xauryan/SyncClipboard-rs/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/Xauryan/SyncClipboard-rs/releases"><img src="https://img.shields.io/github/v/release/Xauryan/SyncClipboard-rs?display_name=tag&sort=semver&color=2ea44f" alt="Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
-  <img src="https://img.shields.io/badge/Rust-Edition%202024-DEA584?logo=rust&logoColor=white" alt="Rust Edition 2024">
-  <img src="https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android-4c1" alt="Platforms">
+  <img src="https://img.shields.io/badge/Rust-2024-DEA584?logo=rust&logoColor=white" alt="Rust">
+  <img src="https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android-4c1" alt="Platforms">
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/Tokio-Async-000000?logo=rust&logoColor=white" alt="Tokio">
-  <img src="https://img.shields.io/badge/Axum-HTTP%2F2%20%2B%20WSS-1f6feb" alt="Axum">
-  <img src="https://img.shields.io/badge/TLS%201.3-rustls%20SPKI%20Pinning-0969da" alt="TLS 1.3">
-  <img src="https://img.shields.io/badge/BLAKE3-Content%20Addressed-6f42c1" alt="BLAKE3">
-  <img src="https://img.shields.io/badge/E2EE-XChaCha20--Poly1305%20%2B%20HPKE-d73a49" alt="E2EE">
-  <img src="https://img.shields.io/badge/SQLite-WAL%20%2B%20FTS5-003B57?logo=sqlite&logoColor=white" alt="SQLite">
-</p>
-
-<p>
-  <img src="https://img.shields.io/badge/Windows-Win32%20%2B%20Direct2D-0078D6?logo=windows&logoColor=white" alt="Windows">
-  <img src="https://img.shields.io/badge/macOS-Swift%20%2B%20AppKit-000000?logo=apple&logoColor=white" alt="macOS">
-  <img src="https://img.shields.io/badge/Linux-GTK4%20%2B%20X11%2FWayland-FCC624?logo=linux&logoColor=black" alt="Linux">
-  <img src="https://img.shields.io/badge/Android-Jetpack%20Compose%20%2B%20JNI-3DDC84?logo=android&logoColor=white" alt="Android">
+  <img src="https://img.shields.io/badge/Protocol-CBOR%20%2B%20WSS%20%2B%20HTTP%2F2-1f6feb" alt="Protocol">
+  <img src="https://img.shields.io/badge/TLS%201.3-SPKI%20Pinning-0969da" alt="TLS 1.3">
+  <img src="https://img.shields.io/badge/E2EE-HPKE%20%2B%20XChaCha20-d73a49" alt="E2EE">
+  <img src="https://img.shields.io/badge/Storage-SQLite%20WAL%20%2B%20BLAKE3-003B57?logo=sqlite&logoColor=white" alt="Storage">
+  <img src="https://img.shields.io/badge/UI-Win32%20%7C%20AppKit%20%7C%20GTK4%20%7C%20Compose-6f42c1" alt="Native UI">
 </p>
 
 </div>
 
-**SyncClipboard-rs** is a fast, lightweight, self-hosted clipboard sync suite written in Rust with native desktop interfaces and an Android app. Sync text, rich HTML, images, files, directories and searchable history across your devices—either over a one-click built-in desktop server or a multi-account Docker server—while keeping resident daemon memory around 10 MiB.
+**SyncClipboard-rs** synchronizes text, rich HTML, images, files, directories, and searchable clipboard history across your devices. Built around a Rust core and native system interfaces, it runs with ~10 MiB resident memory and works either peer-hosted from your desktop or via a multi-account Docker server.
 
-The **SyncClip vNext** protocol uses integer-keyed CBOR over WSS for real-time events and HTTP/2 over TLS 1.3 for BLAKE3 content-addressed transfers. It is incompatible with the original .NET SyncClipboard, SignalR and WebDAV servers.
+## Features
 
-## Quick start (Zero CLI)
+- **Native & lightweight** — Win32/Direct2D on Windows, Swift/AppKit on macOS, GTK4 on Linux, and Jetpack Compose on Android, backed by a ~10 MiB Rust daemon.
+- **Ready out of the box** — First-run setup wizard creates a built-in server or pairs via QR code, with optional LAN discovery (mDNS) and native system trays & login auto-start.
+- **Rich clipboard & history** — Real-time sync for text, HTML, images, files, and folders; type filters, image grid view, full-text search, cross-page batch actions, and 50%–200% zoom.
+- **End-to-end encryption** — Optional encrypted spaces using Ed25519, RFC 9180 HPKE key rotation, per-item keys, and XChaCha20-Poly1305 streaming encryption, unlocked via OS Keystore or passphrase.
+- **Resumable transfers** — Content-addressed BLAKE3 storage with 2 MiB chunked uploads, HTTP `Range` downloads, and deduplication.
+- **Multi-account self-hosting** — Single-binary static Docker image (`10.7 MiB`), per-account and instance storage quotas, retention policies, optional embedded admin WebUI, and optional self-hosted Android push wake-up.
 
-### 1. Download a release
+## Quick Start
 
-Download the package for your platform and `SHA256SUMS` from the [GitHub Releases](https://github.com/Xauryan/SyncClipboard-rs/releases) page.
+### 1. Download
 
-| Platform | Release file |
+Grab the package for your platform from [GitHub Releases](https://github.com/Xauryan/SyncClipboard-rs/releases):
+
+| Platform | Package |
 | --- | --- |
-| Linux x86_64 | `syncclipboard-linux-x86_64.tar.gz` |
 | Windows x86_64 | `syncclipboard-windows-x86_64.zip` |
-| macOS 13+ (Intel) | `syncclipboard-macos-x86_64.zip` |
-| macOS 13+ (Apple Silicon) | `syncclipboard-macos-arm64.zip` |
+| macOS 13+ (Apple Silicon / Intel) | `syncclipboard-macos-arm64.zip` / `syncclipboard-macos-x86_64.zip` |
+| Linux x86_64 | `syncclipboard-linux-x86_64.tar.gz` |
 | Android 9+ (arm64-v8a) | `syncclipboard-android-arm64.apk` |
 
-Verify checksums before running:
-- Linux: `sha256sum --ignore-missing -c SHA256SUMS`
-- macOS: `shasum -a 256 <file>`
-- Windows: `Get-FileHash <file> -Algorithm SHA256`
+Keep the extracted desktop binaries (`scd`, `sc-server`, `sc-worker`, `sc-ui-*`) in the same folder. On macOS, move `SyncClipboard.app` to `/Applications`.
 
-Keep the extracted desktop binaries (`scd`, `sc-server`, `sc-worker`, and `sc-ui-*`) in the same folder. On macOS, move `SyncClipboard.app` to `/Applications`.
+### 2. Pair your devices
 
-### 2. Two-device sync in under 30 seconds
+1. Open the app (`sc-ui-win.exe`, `SyncClipboard.app`, or `sc-ui-linux`) — the background daemon starts automatically.
+2. Select **Create Sync Service on this PC** (Standard or Encrypted) and enable LAN access on your trusted network.
+3. Click **Add New Device** to show a one-time QR code or copy the invitation link.
+4. On your phone or second computer, select **Join Existing Service** and scan the QR code (or paste the link).
 
-1. **Launch the native app** on your first computer (`sc-ui-win.exe`, `sc-ui-linux`, or `SyncClipboard.app`). The panel automatically starts the background `scd` daemon and opens the first-run wizard.
-2. Choose **Create Sync Service on this PC** (Standard or E2EE space). Enable LAN TLS 1.3 access when prompted on a trusted local network.
-3. Click **Add New Device** to display a one-time QR code (or copy the invitation with OS sensitive-clipboard exclusion).
-4. On your phone or second computer, choose **Join Existing Service** and scan the QR code (offline Camera2 + ZXing on Android) or paste the invitation. You can also browse anonymous local services via on-demand mDNS (`_syncclip._tcp.local.`), with strict SPKI SHA-256 pinning verified before pairing.
+All desktop trays provide quick access to history, manual upload/pull, pause timers, device pairing, settings, vault lock, and login auto-start.
 
-### 3. System tray and history controls
+## Platform Support
 
-All three desktop trays (Windows `WS_POPUP`, macOS `NSStatusItem`, Linux `com.canonical.dbusmenu`) provide live status, **Open History**, **Upload Current Clipboard**, **Pull & Apply Latest**, **Pause Sync** (15m / 1h / manual), **Add New Device**, **Settings**, **Lock Vault** (when encrypted), and **Quit**, along with native login auto-start.
+| Feature | Windows | macOS | Linux | Android | iOS Shortcuts |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| Native UI, setup wizard & QR pairing | Win32 / D2D | Swift / AppKit | GTK4 | Compose M3 | — |
+| Text, HTML & images | ✅ | ✅ | X11 / Wayland | ✅ | Plain space |
+| File & folder clipboard sync (opt-in) | ✅ | ✅ | ✅ | Files (share/export) | Single file |
+| Auto-paste from history panel | ✅ | Copy | Opt-in X11 | — | — |
+| System tray & auto-start | ✅ | ✅ | ✅ | Root / Shizuku service | — |
+| LAN discovery (mDNS) | ✅ | ✅ | ✅ | ✅ | — |
+| E2EE GUI & OS Keystore | DPAPI / CredMan | Keychain | Secret Service | AndroidKeyStore | — |
+| Optional Doze push wake-up | — | — | — | Self-hosted FCM | — |
 
-Inside the history panel on all four platforms:
-- Filter by **All / Text / Image / File / Link / Starred / Trash** and search with FTS5 (plain) or bounded in-memory search (encrypted).
-- Switch to **Image Grid** view, use **cross-page multi-select** for batch Star / Pin / Delete / Permanent Purge, and adjust UI zoom between **50% and 200%**.
+<details>
+<summary><strong>Platform setup notes (macOS Gatekeeper, GNOME Shell, File sync, Android verification)</strong></summary>
 
-## Platform capabilities
+- **macOS 13+**: Release `.app` bundles are ad-hoc signed. On first launch, approve under **System Settings → Privacy & Security → Open Anyway**. Ad-hoc builds unlock encrypted spaces with your passphrase.
+- **Linux / GNOME Shell 45–49**: Wayland uses `ext-data-control-v1` or `zwlr-data-control-v1`. On GNOME Shell without data-control, install the bundled D-Bus extension for text sync (automatically pauses while locked):
+  ```sh
+  dest="$HOME/.local/share/gnome-shell/extensions/gnome-bridge@syncclipboard.org"
+  mkdir -p "$dest" && cp platform/gnome-extension/extension.js platform/gnome-extension/metadata.json "$dest/"
+  # Log out and back in, then run:
+  gnome-extensions enable gnome-bridge@syncclipboard.org
+  ```
+- **File & folder sync**: Enable single-file sync (default ≤16 MiB) and folder sync (default ≤32 MiB) separately in **Settings**. Cut operations and cloud-only placeholders (OneDrive/iCloud) are skipped automatically. In encrypted spaces, export files explicitly via the UI or `scd pull-file`.
+- **Android APK verification**: Release APKs are signed (V1/V2/V3) and 16 KiB aligned. Official SHA-256 certificate fingerprint:
+  ```text
+  7D:D2:25:12:8B:ED:07:4E:4C:84:F7:2D:65:D1:B9:96:B3:FF:61:28:A2:9B:C1:BD:9E:76:0C:C3:56:B5:A3:BB
+  ```
+  Verify with `apksigner verify --print-certs syncclipboard-android-arm64.apk`, and verify all release archives with `sha256sum --ignore-missing -c SHA256SUMS`.
 
-| Capability | Windows | macOS | Linux | Android | iOS Shortcuts |
-| --- | --- | --- | --- | --- | --- |
-| Zero-CLI wizard, QR & settings | Win32 + Direct2D | Swift + AppKit | GTK4 | Compose M3 + offline QR | — |
-| Text, HTML & images | Text, `CF_HTML`, PNG, JPEG, GIF, WebP | NSPasteboard | X11 / Wayland¹ | Share, quick actions, grid | Upload / read (plain) |
-| Opt-in file & dir clipboard sync | Files ≤16 MiB, dirs ≤32 MiB² | Files ≤16 MiB, dirs ≤32 MiB² | Files ≤16 MiB, dirs ≤32 MiB² | Share / export (files) | Single-file read |
-| Auto-paste after panel activation | Native `Ctrl+V` | Copy + shortcut | Opt-in X11 `xtest`³ / Wayland hint | — | — |
-| System tray & auto-start | Tray + HKCU Run | `NSMenu` + `SMAppService` | `dbusmenu` + `systemd`/XDG | Foreground service (Root/Shizuku) | — |
-| On-demand LAN discovery (mDNS) | Pure-Rust UDP | Pure-Rust UDP | Pure-Rust UDP | `NsdManager` | — |
-| Full E2EE GUI + OS Keystore | DPAPI / CredMan | Keychain `ThisDeviceOnly` | `zbus` Secret Service | AndroidKeyStore AES-GCM | — |
-| Optional Doze push wake-up | — | — | — | Isolated `:push-fcm`⁴ | — |
+</details>
 
-### ¹ Linux, Wayland and GNOME Shell
-Open history with `sc-ui-linux` or `Ctrl+Alt+V` (X11). Wayland tries `ext-data-control-v1`, then `zwlr-data-control-v1`. On GNOME Shell 45–49 without data-control, install the optional D-Bus extension for plain-text bridging (pauses on screen lock and resumes automatically on unlock):
+## End-to-End Encryption
 
-```sh
-dest="$HOME/.local/share/gnome-shell/extensions/gnome-bridge@syncclipboard.org"
-mkdir -p "$dest"
-cp platform/gnome-extension/extension.js platform/gnome-extension/metadata.json "$dest/"
-```
+Encrypted spaces isolate ciphertext storage from plain spaces and protect every item and attachment with a unique random key:
 
-Log out and back in, then run `gnome-extensions enable gnome-bridge@syncclipboard.org`.
+- **Cryptography**: Ed25519 device identities, RFC 9180 HPKE (X25519) key-epoch rotations, and 64 KiB `XChaCha20-Poly1305` streaming encryption.
+- **Two-slot local unlock**: A random 256-bit `LocalVaultKey` is wrapped independently by your OS Keystore and an Argon2id passphrase slot, so changing passphrases or toggling device-remember takes effect immediately without re-encrypting the database.
+- **Recovery & governance**: Bech32m recovery codes restore encrypted clipboard history across key rotations, while retention policies and permanent purge operate on ciphertext metadata.
 
-### ² Opt-in file and directory clipboard sync
-File sync is **off by default** and enabled explicitly in Settings. Once enabled, single files up to 16 MiB (configurable) auto-upload and auto-materialize on receivers with OS-level `local_clipboard_generation` and `head_rev` checks before updating the clipboard (`CF_HDROP`, `public.file-url`, `text/uri-list`). Directory sync uses a separate opt-in toggle (default 32 MiB / 256 entries / depth 8 / 250 ms read-only streaming preflight). Captures always ignore `CUT` operations (`DROPEFFECT_MOVE`, GNOME and KDE Dolphin cut markers) and cloud placeholders (OneDrive/iCloud), and never clobber the local clipboard. Encrypted spaces never auto-materialize plaintext files to disk; use explicit `pull-file` or Android's active-session export instead.
+## Self-Hosting
 
-### ³ X11 optional auto-paste and Wayland
-Linux never injects `Ctrl+C`. On X11, enabling auto-paste uses pure-Rust `x11rb::xtest` to check focus and modifier release and sends `Ctrl+V` (or `Ctrl+Shift+V` to detected terminals). Wayland never uses `/dev/uinput`; activating an item copies it and displays a brief paste hint.
-
-### ⁴ Android signing, E2EE and optional self-hosted FCM
-Release builds sign `syncclipboard-android-arm64.apk` (V1/V2/V3, 16 KiB aligned). Verify the certificate fingerprint with:
-
-```sh
-"$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs syncclipboard-android-arm64.apk
-```
-
-Official fingerprint: `7D:D2:25:12:8B:ED:07:4E:4C:84:F7:2D:65:D1:B9:96:B3:FF:61:28:A2:9B:C1:BD:9E:76:0C:C3:56:B5:A3:BB`
-
-- **Zero-GMS ready**: Offline QR scanning uses Camera2 + R8-minified `zxing:core` (no ML Kit or Play Services Vision). `:push-fcm` removes `FirebaseInitProvider` and excludes all Firebase Analytics/Measurement packages, initializing `FirebaseOptions` dynamically only when your own server advertises Firebase client parameters. Non-GMS devices degrade cleanly without crashing.
-- **E2EE on Android**: Hardware-backed `AndroidKeyStore` AES-GCM wraps the local vault key alongside an Argon2id passphrase slot. Encrypted image previews decode strictly in memory (`BitmapFactory.decodeByteArray`) with zero disk writes; locking the vault revokes active `FileProvider` grants and purges temporary exports immediately.
-
-### macOS 13+
-Both macOS archives target `MACOSX_DEPLOYMENT_TARGET=13.0` and use inside-out ad-hoc signatures (not Apple-notarized). On first launch, if Gatekeeper prompts, approve SyncClipboard under **System Settings → Privacy & Security → Security → Open Anyway**. Note that `kSecUseDataProtectionKeychain` requires a signed keychain entitlement on macOS; ad-hoc unsigned builds fall back cleanly to the Argon2id passphrase slot.
-
-## End-to-End Encryption (E2EE)
-
-Create an encrypted space from the first-run wizard, Settings, or `sc-server --encrypted`. Encrypted spaces are physically isolated from plain spaces and use Ed25519 device signing, RFC 9180 HPKE (X25519) key rotation, per-item random DEKs, and 64 KiB XChaCha20-Poly1305 streaming attachment encryption.
-
-- **Two-slot local key wrapping**: A random 256-bit `LocalVaultKey` is wrapped independently by your OS Keystore (Slot 1) and an Argon2id passphrase KEK (Slot 2). Changing passphrases or toggling device-remember never rewrites the encrypted SQLite database. Regular members can unlock automatically via OS Keystore; the sole space administrator keeps a verified passphrase fallback.
-- **Recovery scope**: The Bech32m recovery code restores encrypted clipboard content across epochs; keep the administrator passphrase/device identity backed up separately to retain administrative rotation authority.
-- **Server governance**: Encrypted spaces support atomic `PurgeItems` and retention policies without exposing plaintext to the server. Directory sync and the iOS Shortcuts bridge remain plain-space only.
-
-## Self-hosted multi-account server, WebUI and optional push
-
-Run a standalone multi-account server with Docker (static musl `FROM scratch` image, **10.69 MiB**, running as non-root `65532:65532`):
+Deploy a standalone multi-account server with Docker (`FROM scratch`, `10.7 MiB`, non-root `65532:65532`):
 
 ```sh
 docker build -f packaging/docker/Dockerfile -t syncclipboard-server .
@@ -145,70 +120,53 @@ docker run --rm \
   syncclipboard-server
 ```
 
-- **Strict port isolation**: Sync port `8765` speaks only `SyncClip vNext` with TLS 1.3 SPKI pinning and rejects browser `Origin` headers (`403`). The zero-build embedded WebUI (`<36 KiB` raw / `<13.5 KiB` gzipped) runs only on the optional `SC_WEBUI_LISTEN` port and enforces TLS or explicit `SC_WEBUI_BEHIND_PROXY=1` on non-loopback addresses. The WebUI manages accounts, per-account logical and instance physical quotas (`507 Insufficient Storage`), retention policies, invitations (with local SVG QR), device revocations, iOS bridge tokens, GC and usage reconciliation—never clipboard content or E2EE keys.
-- **Optional self-hosted Android push**: SyncClipboard-rs operates **no central push relay**. Self-hosters who want Android Doze wake-ups can configure their own free Firebase project directly on `sc-server` (`FcmDirect`, zero Firebase Admin SDK) or deploy the included Cloudflare Worker template in [tools/sc-push-relay/](tools/sc-push-relay/README.md) (`FcmRelay`). Every wake signal is content-free (`{"v":"1","type":"sync"}`, high priority, 60s TTL).
-- Full server environment variables, multi-account setup and quota details are documented in [packaging/docker/deploy.md](packaging/docker/deploy.md).
+- **Admin WebUI**: Enable on a dedicated port via `SC_WEBUI_LISTEN` (`12.9 KiB` gzipped) to manage accounts, storage quotas, retention policies, QR invitations, devices, iOS bridge tokens, and garbage collection.
+- **Optional Android Doze push**: Configure your own Firebase project directly in `sc-server` (`FcmDirect`) or deploy the included Cloudflare Worker template in [tools/sc-push-relay/](tools/sc-push-relay/README.md) (`FcmRelay`) to send content-free sync wake signals.
+- **CLI automation**: Every desktop and server action is also available via `scd` (`daemon`, `pair`, `push`, `pull`, `search`, `push-file`, `pull-file`, `push-dir`, `pull-dir`, `vault ...`) and `sc-server invite`.
 
-## CLI quick reference
+See [packaging/docker/deploy.md](packaging/docker/deploy.md) for full configuration options.
 
-All desktop capabilities also remain scriptable via `scd` and `sc-server`:
-- `scd daemon [--builtin-server]` / `scd stop` / `scd status` / `scd pair <URI>`
-- `scd push <text>` / `scd pull` / `scd search <query>` / `scd push-file <path>` / `scd pull-file <dir>` / `scd push-dir <dir>` / `scd pull-dir <dir>`
-- `scd vault create | join | admit | unlock | rotate | revoke | recovery | recover | info`
-- `sc-server invite --home <dir> --endpoint <host:port>` (issue dynamic `v=2` invitations offline while the server runs)
+## Footprint & Performance
+
+Measured on `v1.1.0` release builds (Ubuntu x86_64 loopback over TLS 1.3 / WSS / HTTP/2):
+
+| Metric | Measurement |
+| --- | ---: |
+| `scd` idle RSS (plain / E2EE) | **9.7 MiB** / **10.1 MiB** |
+| `sc-server` idle RSS (plain / E2EE) | **8.0 MiB** / **7.9 MiB** |
+| Desktop UI binary (`sc-ui-win.exe` / `sc-ui-linux`) | **783 KiB** |
+| Android arm64 APK (signed release) | **9.88 MiB** |
+| `sc-server` Docker image | **10.7 MiB** |
+| Embedded WebUI (gzipped) | **12.9 KiB** |
+| Sync latency P50 (text / 4K PNG / 8 MiB E2EE file) | **~1 ms** / **44.7 ms** / **181.9 ms** |
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    UI["Win32/D2D · GTK4 · Swift/AppKit"] <-->|IPC| D["scd"]
+    UI["Win32/D2D · AppKit · GTK4"] <-->|IPC| D["scd"]
     D <-->|jobs| W["sc-worker"]
-    D -.->|"--supervised CBOR"| S["sc-server :8765"]
-    D <-->|WSS + HTTPS TLS 1.3| S
-    A["Android Compose / Quick Entry"] <-->|JNI| R["sc-ffi-android"]
-    R <-->|WSS + HTTPS TLS 1.3| S
-    S -.->|"optional content-free wake"| F["Self-hosted FCM / Worker"]
-    B["Admin Browser"] <-->|optional SC_WEBUI_LISTEN| S
-    I["iOS Shortcuts (plain)"] <-->|HTTPS| S
+    D -.->|"supervised"| S["sc-server :8765"]
+    D <-->|WSS + HTTP/2 TLS 1.3| S
+    A["Android App"] <-->|JNI| R["sc-ffi-android"]
+    R <-->|WSS + HTTP/2 TLS 1.3| S
+    S -.->|"optional wake"| F["Self-hosted FCM / Worker"]
+    B["Admin Browser"] <-->|"optional WebUI port"| S
+    I["iOS Shortcuts"] <-->|HTTPS| S
 ```
 
-CI enforces strict dependency boundaries via [check-dependencies.sh](.github/scripts/check-dependencies.sh) and [check-android.sh](.github/scripts/check-android.sh): `sc-model` has zero I/O, `sc-core` has zero Tokio/HTTP/GUI, `sc-ipc` defaults to zero Tokio, `sc-ui-core`/`sc-ffi-ui` have zero DB/TLS/media codecs, `scd` has zero GUI/media/OpenSSL deps, `sc-server` has zero `sc-ipc`/Firebase Admin SDK/OpenSSL/GUI deps, and Android `:quick-entry`/`:push-fcm` have zero Compose.
+## Building from Source
 
-## Measurements (`v1.1.0`)
+Requires stable Rust (Edition 2024):
 
-### Resident idle RSS on Linux (`tests/idle.py`, 20-sample median)
-| Process | Plain | E2EE | Target |
-| --- | ---: | ---: | ---: |
-| `scd` | **9.73 MiB** | **10.13 MiB** | < 10.5 MiB |
-| `sc-server` | **7.95 MiB** | **7.88 MiB** | < 9.0 MiB |
-
-### Release artifact footprints
-| Artifact | Measured size | Budget |
-| --- | ---: | ---: |
-| `sc-ui-win.exe` (Windows GNU release) | **783.0 KiB** | < 800 KiB |
-| `sc-ui-linux` (Linux GTK4 release) | **783.0 KiB** | < 950 KiB |
-| Embedded WebUI (`index.html` + `app.css` + `app.js`) | **34.5 KiB** raw / **12.9 KiB** gzip | < 60 KiB / < 25 KiB |
-| `sc-server` `FROM scratch` Docker image | **10.69 MiB** | < 12 MiB |
-| `app-release-unsigned.apk` (Android arm64) | **9.78 MiB** | — |
-
-Loopback sync latency (Ubuntu x86_64 release, real TCP/TLS 1.3/WSS/HTTPS, 100 samples, `docs/milestone-5.md`): plain text **0.98 ms** P50, E2EE text **0.93 ms** P50, 4K PNG **44.7 ms** P50, E2EE 8 MiB file **181.9 ms** P50.
-
-## Building from source
-
-Use stable Rust (Edition 2024) and the committed `Cargo.lock` from the repository root.
-
-| Platform | Prerequisites | Build command |
+| Platform | Prerequisites | Command |
 | --- | --- | --- |
 | Linux x86_64 | C compiler, `pkg-config`, `libgtk-4-dev` | `cargo build --release --locked -p scd -p sc-worker -p sc-server -p sc-ui-linux` |
-| Windows x86_64 | Rust MSVC, VS C++ Build Tools, PowerShell | `./packaging/windows/build.ps1` |
+| Windows x86_64 | Rust MSVC, VS C++ Build Tools | `./packaging/windows/build.ps1` |
 | macOS 13+ | Xcode, Swift 5.9+, Rust targets | `bash packaging/macos/build.sh x86_64` / `arm64` |
-| Android arm64 | JDK 21, Gradle 9.5.0, Android SDK 36, NDK 28.2.13676358 | `bash .github/scripts/android-native.sh && bash .github/scripts/build-android.sh` |
+| Android arm64 | JDK 21, Gradle 9.5, SDK 36, NDK 28.2 | `bash .github/scripts/android-native.sh && bash .github/scripts/build-android.sh` |
 
-## Documentation
+## Documentation & License
 
-- [Architecture](docs/architecture.md) · [v1.1 Consumer Roadmap](docs/roadmap-v1.1-v1.4.md) · [Docker & Multi-Account Deploy](packaging/docker/deploy.md) · [Optional FCM Relay](tools/sc-push-relay/README.md)
-- [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
-
-## Acknowledgments and license
-
-Inspired by [Jeric-X/SyncClipboard](https://github.com/Jeric-X/SyncClipboard) and [Jeric-X/syncclipboard-mobile](https://github.com/Jeric-X/syncclipboard-mobile). Released under the [MIT License](LICENSE).
+- [Architecture](docs/architecture.md) · [Docker Deployment](packaging/docker/deploy.md) · [FCM Relay Template](tools/sc-push-relay/README.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+- Inspired by [SyncClipboard](https://github.com/Jeric-X/SyncClipboard). Licensed under the [MIT License](LICENSE).
