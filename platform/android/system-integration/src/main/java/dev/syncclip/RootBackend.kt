@@ -6,102 +6,154 @@ import android.net.LocalSocket
 import android.net.LocalSocketAddress
 import android.os.Process
 import android.system.Os
-import java.io.DataInputStream
-import java.io.DataOutputStream
 import java.io.File
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
+import org.json.JSONObject
 
-private fun DataInputStream.readFrame(): String {
-    val size = readInt()
-    require(size in 1..4_194_304)
-    return ByteArray(size).also { readFully(it) }.decodeToString()
-}
-private fun DataOutputStream.send(text: String) {
-    val bytes = text.toByteArray()
-    if (bytes.size !in 1..4_194_304) return
-    synchronized(this) { writeInt(bytes.size); write(bytes); flush() }
+private fun process(vararg command: String): java.lang.Process = ProcessBuilder(*command)
+    .redirectOutput(File("/dev/null")).redirectError(File("/dev/null")).start()
+
+internal fun rootCommand(command: String): Boolean {
+    val task = process("su", "-c", command)
+    try {
+        task.outputStream.close()
+        return task.waitFor(10, TimeUnit.SECONDS) && task.exitValue() == 0
+    } finally {
+        task.destroy()
+    }
 }
 
 internal class RootBackend(private val context: Context) : ClipboardBackend {
     override val name = "Root"
-    private var process: java.lang.Process? = null
-    private var peer: LocalSocket? = null
-    private var out: DataOutputStream? = null
+    private var child: java.lang.Process? = null
+    @Volatile private var peer: LocalSocket? = null
+    private var wire: ClipWire? = null
+    @Volatile override var rootScreenshots = false
+        private set
 
-    override fun listen(changed: (String) -> Unit, disconnected: () -> Unit): Boolean {
-        val dir = File(context.filesDir, "helper").apply { mkdirs() }
-        Os.chmod(dir.path, 0x1c0) // 0700
-        val path = File(dir, "clipboard.sock")
-        path.delete()
-        val socket = LocalSocket()
-        socket.bind(LocalSocketAddress(path.path, LocalSocketAddress.Namespace.FILESYSTEM))
-        Os.chmod(path.path, 0x1c0)
-        val server = LocalServerSocket(socket.fileDescriptor)
-        try {
-            val apk = context.applicationInfo.sourceDir
-            require(!apk.contains("'") && !path.path.contains("'"))
-            val uid = Process.myUid()
-            process = ProcessBuilder("su", "-c",
-                "CLASSPATH='$apk' exec /system/bin/app_process /system/bin dev.syncclip.RootHelper '${path.path}' $uid")
-                .redirectOutput(File("/dev/null"))
-                .redirectError(File("/dev/null"))
-                .start()
-            val accept = FutureTask {
-                val connection = server.accept()
-                // getPeerCredentials performs SO_PEERCRED on the connected UDS.
-                if (connection.peerCredentials.uid != 0) {
-                    connection.close()
-                    error("Unexpected helper UID")
-                }
-                connection
-            }
-            thread(isDaemon = true) { accept.run() }
-            val connection = accept.get(15, TimeUnit.SECONDS)
-            peer = connection
-            connection.soTimeout = 5000
-            val input = DataInputStream(connection.inputStream)
-            check(input.readInt() == myUserId)
-            connection.soTimeout = 0
-            out = DataOutputStream(connection.outputStream)
-            thread(isDaemon = true, name = "clipboard-events") {
-                runCatching { while (true) changed(input.readFrame()) }
-                disconnected()
-            }
-            return true
-        } finally {
-            runCatching { server.close() }
-            runCatching { socket.close() }
-            path.delete()
+    override fun listen(prefs: FeaturePrefs, events: ClipboardEvents): Boolean {
+        val pkg = context.packageName
+        require(pkg.matches(Regex("[a-zA-Z0-9_.]+")))
+        if (!rootCommand("appops set --user $myUserId $pkg WRITE_CLIPBOARD allow")) {
+            DiagLog.record(DiagLog.Module.CLIPBOARD, DiagLog.Level.WARN, DiagLog.Event.PERMISSION_DENIED)
         }
+        val random = SecureRandom()
+        val name = ByteArray(16).also(random::nextBytes).joinToString("") { "%02x".format(it) }
+        val nonce = ByteArray(32).also(random::nextBytes)
+        val connection = try {
+            LocalServerSocket(name).use { server ->
+                val apk = context.applicationInfo.sourceDir
+                require('\'' !in apk)
+                val appUid = Process.myUid()
+                val helper = process("su", "2000", "-g", "2000", "-G", "1015,1023,9997", "-c",
+                    "CLASSPATH='$apk' exec /system/bin/app_process /system/bin dev.syncclip.ClipHelper '$name' $appUid")
+                child = helper
+                helper.outputStream.use { it.write(nonce) }
+                val accept = FutureTask {
+                    val socket = server.accept()
+                    try {
+                        check(socket.peerCredentials.uid == 2000)
+                        socket.soTimeout = 5000
+                        val response = socket.inputStream.exact(32) {
+                            socket.ancillaryFileDescriptors?.let { fds ->
+                                fds.forEach { Os.close(it) }
+                                check(fds.isEmpty())
+                            }
+                        }
+                        check(MessageDigest.isEqual(nonce, response))
+                        socket
+                    } catch (e: Exception) {
+                        socket.close()
+                        throw e
+                    }
+                }
+                thread(isDaemon = true, name = "clip-accept") { accept.run() }
+                accept.get(15, TimeUnit.SECONDS)
+            }
+        } finally {
+            nonce.fill(0)
+        }
+        peer = connection
+        val channel = ClipWire(connection)
+        wire = channel
+        channel.send(Message.CONFIG, JSONObject().put("pkg", pkg).put("images", prefs.backgroundImages)
+            .put("files", prefs.backgroundFiles).put("screenshots", prefs.screenshotUpload).toString())
+        channel.receive { type, meta, _ ->
+            if (type == Message.FAILED) events.failed(ClipError.valueOf(meta))
+            check(type == Message.READY)
+            rootScreenshots = meta.toBooleanStrict()
+        }
+        connection.soTimeout = 0
+        thread(isDaemon = true, name = "clipboard-events") {
+            try {
+                while (peer === connection) channel.receiveEvent(events)
+            } catch (_: Exception) {
+                if (peer === connection) events.disconnected()
+            }
+        }
+        return true
     }
 
-    override fun write(text: String) { out?.send(text) }
+    override fun fallbackText(text: String, sensitive: Boolean): Boolean {
+        val channel = wire ?: return false
+        channel.send(if (sensitive) Message.WRITE_SENSITIVE else Message.WRITE, text)
+        return true
+    }
+
     override fun close() {
-        runCatching { peer?.close() }
-        process?.destroy()
+        val socket = peer
+        peer = null
+        wire = null
+        try { socket?.close() }
+        finally { child?.destroy() }
     }
 }
 
-object RootHelper {
+object ClipHelper {
     @JvmStatic fun main(args: Array<String>) {
-        require(Process.myUid() == 0)
+        require(Process.myUid() == 2000)
         val appUid = args[1].toInt()
-        val user = appUid / 100_000
+        val nonce = System.`in`.exact(32)
         LocalSocket().use { socket ->
-            socket.connect(LocalSocketAddress(args[0], LocalSocketAddress.Namespace.FILESYSTEM))
+            socket.connect(LocalSocketAddress(args[0], LocalSocketAddress.Namespace.ABSTRACT))
             check(socket.peerCredentials.uid == appUid)
-            val input = DataInputStream(socket.inputStream)
-            val output = DataOutputStream(socket.outputStream)
-            val clipboard = ClipboardListener(user) { output.send(it) }
-            synchronized(output) {
-                clipboard.start()
-                output.writeInt(user)
-                output.flush()
+            socket.outputStream.write(nonce)
+            nonce.fill(0)
+            val channel = ClipWire(socket)
+            val events = channel.events()
+            var clipboard: ClipboardListener? = null
+            var screenshots: RootScreenshots? = null
+            try {
+                channel.receive { type, meta, _ ->
+                    require(type == Message.CONFIG)
+                    val config = JSONObject(meta)
+                    val listener = ClipboardListener(appUid, config.getString("pkg"),
+                        config.getBoolean("images"), config.getBoolean("files"), events)
+                    // Serialize READY before any callbacks triggered by registration.
+                    synchronized(channel) {
+                        listener.start()
+                        clipboard = listener
+                        if (config.getBoolean("screenshots")) {
+                            screenshots = RootScreenshots(appUid / 100_000, events)
+                        }
+                        channel.send(Message.READY, (screenshots?.start() == true).toString())
+                    }
+                }
+                while (true) channel.receive { type, text, _ ->
+                    require(type == Message.WRITE || type == Message.WRITE_SENSITIVE)
+                    try { clipboard!!.write(text, type == Message.WRITE_SENSITIVE) }
+                    catch (_: Exception) { events.failed(ClipError.WRITE_FAILED) }
+                }
+            } catch (e: Exception) {
+                if (clipboard == null) events.failed(ClipError.read(e))
+            } finally {
+                screenshots?.close()
+                clipboard?.stop()
             }
-            try { while (true) clipboard.write(input.readFrame()) }
-            finally { clipboard.stop() }
         }
     }
 }
