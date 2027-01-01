@@ -37,7 +37,36 @@ import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.*
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
+// Lease, revision waiter and transfers are siblings. A blocking JNI wait
+// must not hold up lease release when the sheet leaves the foreground.
+internal class QuickSheetSession(dispatcher: CoroutineDispatcher = Dispatchers.Main.immediate) {
+    val scope = CoroutineScope(SupervisorJob() + dispatcher)
+    var choosingDocument by mutableStateOf(false)
+
+    fun stop(): Boolean {
+        if (choosingDocument) return false
+        close()
+        return true
+    }
+
+    fun close() = scope.cancel()
+
+    suspend fun holdLease(acquire: () -> EngineLifecycle.Lease?, ready: suspend (EngineLifecycle.Lease?) -> Unit) {
+        var owner: EngineLifecycle.Lease? = null
+        try {
+            // Assign before dispatching back so cancellation cannot lose an acquired lease.
+            withContext(Dispatchers.IO) { owner = acquire() }
+            ready(owner)
+            if (owner != null) awaitCancellation()
+        } finally {
+            withContext(NonCancellable + Dispatchers.IO) { owner?.close() }
+        }
+    }
+}
+
 class QuickSheetActivity : ComponentActivity() {
+    private val session = QuickSheetSession()
+
     override fun attachBaseContext(base: Context) = super.attachBaseContext(base.localized())
 
     @Suppress("DEPRECATION")
@@ -55,7 +84,18 @@ class QuickSheetActivity : ComponentActivity() {
         setContent { AppTheme(remember { ThemeStore(this) }) { Sheet() } }
     }
 
+    override fun onStop() {
+        super.onStop()
+        if (session.stop() && !isFinishing) finish()
+    }
+
+    override fun onDestroy() {
+        session.close()
+        super.onDestroy()
+    }
+
     override fun finish() {
+        session.close()
         super.finish()
         disableTransitions()
     }
@@ -66,8 +106,16 @@ class QuickSheetActivity : ComponentActivity() {
         finish()
     }
 
+    // Unlike composition disposal, cancellation on finish/onStop is immediate.
+    @Composable private fun SessionEffect(vararg keys: Any?, work: suspend CoroutineScope.() -> Unit) {
+        DisposableEffect(*keys) {
+            val job = session.scope.launch(block = work)
+            onDispose { job.cancel() }
+        }
+    }
+
     @Composable private fun Sheet() {
-        val scope = rememberCoroutineScope()
+        val scope = session.scope
         var lease by remember { mutableStateOf<EngineLifecycle.Lease?>(null) }
         var status by remember { mutableStateOf(JSONObject()) }
         var profile by remember { mutableStateOf("") }
@@ -88,55 +136,51 @@ class QuickSheetActivity : ComponentActivity() {
             if (closing) finish()
         }
 
-        // Close our lease independently of the blocking revision wait, including
-        // cancellation between acquire() and dispatch back to the main thread.
-        LaunchedEffect(Unit) {
-            var owner: EngineLifecycle.Lease? = null
+        SessionEffect(Unit) {
             try {
-                val initial = withContext(Dispatchers.IO) {
-                    owner = Engine.acquireQuickSheet(applicationContext)
-                    ProfileStore(applicationContext).active() to (Native.status()?.let(::JSONObject) ?: JSONObject())
+                session.holdLease({ Engine.acquireQuickSheet(applicationContext) }) { owner ->
+                    val initial = withContext(Dispatchers.IO) {
+                        ProfileStore(applicationContext).active() to (Native.status()?.let(::JSONObject) ?: JSONObject())
+                    }
+                    profile = initial.first.displayName(this@QuickSheetActivity)
+                    status = initial.second
+                    lease = owner
+                    if (owner == null) loading = false
                 }
-                profile = initial.first.displayName(this@QuickSheetActivity)
-                status = initial.second
-                lease = owner
-                if (owner == null) loading = false
-                awaitCancellation()
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
                 loading = false
                 notify(S.failed)
-            } finally {
-                withContext(NonCancellable + Dispatchers.IO) { owner?.close() }
             }
         }
         val owner = lease
         // Limit manual refreshes to one blocking revision waiter. Refresh requests
         // read a snapshot immediately while the subscribed wait remains in place.
         var revision by remember { mutableLongStateOf(-1) }
-        LaunchedEffect(owner, refresh) {
-            if (owner == null) return@LaunchedEffect
+        SessionEffect(owner, refresh) {
+            if (owner == null) return@SessionEffect
             if (owner.isActive()) {
                 val (snapshot, state) = withContext(Dispatchers.IO) {
                     Native.quickSnapshot(12) to Native.status()?.let(::JSONObject)
                 }
-                if (!owner.isActive()) { finish(); return@LaunchedEffect }
+                if (!owner.isActive()) { finish(); return@SessionEffect }
                 loading = false
                 if (state != null) status = state
-                if (snapshot == null) { notify(S.failed); return@LaunchedEffect }
+                if (snapshot == null) { notify(S.failed); return@SessionEffect }
                 recent = snapshot.recent()
                 if (recent.none { it.id == selected }) selected = null
                 revision = snapshot.getLong("revision")
             }
         }
-        LaunchedEffect(owner) {
-            if (owner == null) return@LaunchedEffect
+        SessionEffect(owner) {
+            if (owner == null) return@SessionEffect
             snapshotFlow { revision }.first { it >= 0 }
             while (isActive && owner.isActive()) {
                 val after = revision
                 val next = withContext(Dispatchers.IO) { Native.waitRevision(after, 15_000) }
                 if (!owner.isActive()) break
+                if (session.choosingDocument) snapshotFlow { session.choosingDocument }.first { !it }
                 refresh++
                 if (next > after) {
                     // Let the snapshot establish the next cursor before waiting again.
@@ -150,7 +194,7 @@ class QuickSheetActivity : ComponentActivity() {
         val paused = status.optString("pause_reason") == "manual"
         val actions = remember(owner) {
             ItemActions(this, scope, status.optBoolean("encrypted", true),
-                { owner?.isActive() == true && !isFinishing }, ::notify) {
+                { owner?.isActive() == true && !isFinishing }, ::notify, onExternalLaunch = ::finish) {
                 window.decorView.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
                 Toast.makeText(this, S.copied, Toast.LENGTH_SHORT).show()
                 dismiss()
@@ -163,7 +207,8 @@ class QuickSheetActivity : ComponentActivity() {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
                 Box(Modifier.fillMaxSize().graphicsLayer { alpha = fraction.value }
                     .background(Color.Black.copy(alpha = .42f)))
-                Box(Modifier.align(Alignment.TopCenter).fillMaxWidth().fillMaxHeight(.38f).clickable { dismiss() })
+                Box(Modifier.align(Alignment.TopCenter).fillMaxWidth().fillMaxHeight(.38f)
+                    .clickable(interactionSource = null, indication = null) { dismiss() })
                 val c = MiuixTheme.colorScheme
                 Column(Modifier.fillMaxWidth().fillMaxHeight(.62f).graphicsLayer {
                     translationY = size.height * (1f - fraction.value) + drag
@@ -250,7 +295,7 @@ class QuickSheetActivity : ComponentActivity() {
                     }
                 }
             }
-            if (!paused) ItemOverlays(actions)
+            if (!paused) ItemOverlays(actions) { session.choosingDocument = it }
         }
     }
 }

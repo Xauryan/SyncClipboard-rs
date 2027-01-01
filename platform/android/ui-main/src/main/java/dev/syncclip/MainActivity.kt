@@ -61,7 +61,6 @@ internal class Panel(val activity: MainActivity, val scope: CoroutineScope) {
     var feature by mutableStateOf(FeaturePrefs())
     var policy by mutableStateOf(MobilePolicy())
     var session by mutableIntStateOf(0)
-    var cacheEpoch by mutableIntStateOf(0)
     var previous by mutableStateOf<String?>(null)
     var switching by mutableStateOf<String?>(null)
     val vault get() = state.optJSONObject("vault") ?: JSONObject()
@@ -107,6 +106,11 @@ internal class Panel(val activity: MainActivity, val scope: CoroutineScope) {
         }
     }
 }
+
+// Carry the service across an unpaired or locked switch target, but a manual
+// lock explicitly stops background sync and must discard any pending restart.
+internal fun restoreAfterStop(lock: Boolean, pending: Boolean, running: () -> Boolean): Boolean =
+    !lock && (pending || running())
 
 internal typealias OpenProfile = (Context) -> EngineLifecycle.Lease?
 
@@ -166,7 +170,7 @@ class MainActivity : ComponentActivity() {
                 if (open == null) ExportProvider.cleanup(app)
                 if (target != null || lock) {
                     Native.uiSendAction("\"WindowHidden\"")
-                    restoreService = restoreService || system?.snapshot(app)?.running == true
+                    restoreService = restoreAfterStop(lock, restoreService) { system?.snapshot(app)?.running == true }
                     system?.stopBackgroundSync(app)
                 }
                 when {
@@ -257,9 +261,9 @@ class MainActivity : ComponentActivity() {
         val scope = rememberCoroutineScope()
         val media = remember(session) {
             ItemActions(this, scope, p.encrypted, { session?.isActive() == true && !isDestroyed },
-                { p.notify(it) }, { p.notify(S.copied) })
+                { p.notify(it) }, copied = { p.notify(S.copied) })
         }
-        LaunchedEffect(p.cacheEpoch, media) { media.transfers.downloaded.clear() }
+        LaunchedEffect(p.mirror, p.mirror.cacheEpoch, media) { media.transfers.downloaded.clear() }
         val history = p.page == Page.History && paired && ready
         BackHandler(!ready || (paired && p.page != Page.History)) {
             if (ready) p.page = if (primary) Page.History else Page.Settings
@@ -318,6 +322,7 @@ class MainActivity : ComponentActivity() {
             val unsubscribe = system?.observeSnapshot { next -> runOnUiThread { p.capability = next } }
             onDispose { unsubscribe?.invoke() }
         }
+        LaunchedEffect(mirror) { mirror.observeMetadata(Native::quickSnapshot) }
         LaunchedEffect(mirror) {
             actions.post("\"WindowShown\"").join()
             mirror.search()

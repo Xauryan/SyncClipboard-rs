@@ -68,7 +68,7 @@ private const val MB = 1024L * 1024
                 }
                 Action(S.trim, enabled = !panel.busy && stats != null) {
                     panel.run(work = { Native.trimCache(0) }) {
-                        panel.cacheEpoch++
+                        panel.mirror.invalidateCache()
                         cache = it
                         panel.notify(S.trimmed, sizeLabel((used - it.optLong("bytes")).coerceAtLeast(0)))
                     }
@@ -126,7 +126,7 @@ private const val MB = 1024L * 1024
         fields.forEachIndexed { i, (key, _) -> body.put(key, numbers[i]) }
         panel.run(S.policy_error, { control("SetPolicy", body) }) {
             panel.notify(S.saved)
-            panel.page = Page.Settings
+            if (panel.page == Page.Policy) panel.page = Page.Settings
         }
     }
 }

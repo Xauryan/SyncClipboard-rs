@@ -5,7 +5,7 @@ import android.app.Application
 class ClipApplication : Application(), PushProvider {
     override fun onCreate() {
         super.onCreate()
-        QuickSheetEntry.bind(QuickSheetActivity::class.java)
+        QuickSheetEntry.register { QuickSheetActivity::class.java }
         SystemIntegration.install(this)
         // A missing or disabled services package must not affect quick entry.
         runCatching { Fcm.restore(this) }

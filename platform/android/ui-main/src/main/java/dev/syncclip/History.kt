@@ -28,6 +28,7 @@ import java.text.DateFormat
 import java.util.Date
 import kotlin.math.abs
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.collectLatest
 import org.json.JSONArray
 import org.json.JSONObject
 import top.yukonga.miuix.kmp.basic.*
@@ -79,6 +80,30 @@ internal class Mirror {
     var failed by mutableStateOf(false)
     var revision by mutableLongStateOf(0L)
         private set
+    var metadata by mutableStateOf(emptyMap<String, Item>())
+        private set
+    var cacheEpoch by mutableIntStateOf(0)
+        private set
+
+    fun invalidateCache() {
+        metadata = emptyMap()
+        cacheEpoch++
+    }
+
+    // Only the session owns this subscription. Tab recomposition neither drops
+    // cached flags nor starts a fresh batch of serialized Describe requests.
+    suspend fun observeMetadata(snapshot: (Int) -> JSONObject?) {
+        snapshotFlow { revision to cacheEpoch }.collectLatest { (version, epoch) ->
+            delay(150)
+            if (rows.none { !it.item.text && !it.item.tree }) return@collectLatest
+            val limit = rows.size.coerceIn(32, 200)
+            val media = withContext(Dispatchers.IO) {
+                snapshot(limit)?.recent()?.filterNot { it.text || it.tree }?.associateBy { it.id }
+            }
+            if (media != null && version == revision && epoch == cacheEpoch) metadata = media
+        }
+    }
+
     private var sequence = 0L
     fun send(name: String, payload: Any) {
         val json = JSONObject().put(name, payload).toString()
@@ -127,11 +152,6 @@ internal class Mirror {
     val scroll = rememberLazyGridState()
     val search = remember { TextFieldState(m.query) }
     val transfers = media.transfers
-    // History patches do not carry cache flags. Only auto-decode verified local
-    // entries. For older, unclassified rows require an explicit fetch.
-    val metadata by produceState(emptyMap<String, Item>(), panel.cacheEpoch, panel.state.optLong("revision")) {
-        value = withContext(Dispatchers.IO) { Native.quickSnapshot(200)?.recent()?.associateBy { it.id }.orEmpty() }
-    }
     LaunchedEffect(m.failed) {
         if (m.failed) { m.failed = false; panel.notify(S.history_error) }
     }
@@ -192,7 +212,7 @@ internal class Mirror {
             }
         }
         items(m.rows, key = { it.hex }) { row ->
-            HistoryCard(panel, media, row, metadata[row.hex] ?: row.item, zoom)
+            HistoryCard(panel, media, row, m.metadata[row.hex] ?: row.item, zoom)
         }
     }
 }
@@ -288,7 +308,7 @@ internal class Mirror {
                 if (expanded && !p.encrypted && !row.deleted) Action(S.activate) {
                     m.send("Activate", JSONObject().put("item_id", row.id).put("plain_text_only", false))
                 }
-                if (expanded && !item.text && !item.tree && ready) ItemBar(item, media)
+                if (expanded && (!item.text || item.link) && !item.tree && ready) ItemBar(item, media)
             }
         }
     }

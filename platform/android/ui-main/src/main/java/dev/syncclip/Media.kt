@@ -86,7 +86,13 @@ internal data class Progress(val received: Long = 0, val total: Long = 0, val fa
 
 // The job belongs to the surface, never to a recycled LazyColumn cell. A native
 // handle is released exactly once, by consuming its terminal state or cancelling.
-internal class Transfers(private val scope: CoroutineScope, val active: () -> Boolean) {
+internal class Transfers(
+    private val scope: CoroutineScope,
+    private val active: () -> Boolean,
+    private val startFetch: (String) -> Long = { Native.startMediaFetch(it) },
+    private val waitFetch: (Long) -> String? = { Native.waitMediaFetch(it, 200) },
+    private val cancelFetch: (Long) -> Unit = { Native.cancelMediaFetch(it) }
+) {
     private val jobs = mutableMapOf<String, Job>()
     val progress = mutableStateMapOf<String, Progress>()
     val downloaded = mutableStateMapOf<String, Boolean>()
@@ -99,20 +105,21 @@ internal class Transfers(private val scope: CoroutineScope, val active: () -> Bo
         progress[id] = Progress()
         val job = scope.launch(start = CoroutineStart.LAZY) {
             var handle = 0L
+            var cancelled = false
             try {
-                withContext(Dispatchers.IO) {
-                    if (active()) handle = Native.startMediaFetch(id)
-                    while (handle > 0 && isActive && active()) {
-                        val result = Native.waitMediaFetch(handle, 200)?.let(::JSONObject) ?: break
-                        if (result.getString("state") != "running") {
-                            handle = 0
-                            if (result.getString("state") == "complete" && active()) {
-                                withContext(Dispatchers.Main) { downloaded[id] = true }
-                            }
-                            break
+                withContext(Dispatchers.IO) { if (active()) handle = startFetch(id) }
+                while (handle > 0 && isActive && active()) {
+                    val result = withContext(Dispatchers.IO) {
+                        waitFetch(handle)?.let(::JSONObject)?.also {
+                            // The JNI wait already consumed a terminal handle, even if
+                            // dispatch back to the UI is cancelled before it resumes.
+                            if (it.getString("state") != "running") handle = 0
                         }
-                        val next = Progress(result.optLong("received_bytes"), result.optLong("total_bytes"))
-                        withContext(Dispatchers.Main) { progress[id] = next }
+                    } ?: break
+                    when (result.getString("state")) {
+                        "running" -> progress[id] = Progress(result.optLong("received_bytes"), result.optLong("total_bytes"))
+                        "complete" -> if (active()) downloaded[id] = true
+                        "cancelled" -> cancelled = true
                     }
                 }
             } catch (e: CancellationException) {
@@ -120,9 +127,16 @@ internal class Transfers(private val scope: CoroutineScope, val active: () -> Bo
             } catch (_: Exception) {
                 DiagLog.record(DiagLog.Module.MEDIA, DiagLog.Level.WARN, DiagLog.Event.FAILED)
             } finally {
-                if (handle > 0) withContext(NonCancellable + Dispatchers.IO) { Native.cancelMediaFetch(handle) }
-                jobs.remove(id)
-                if (id in downloaded) progress.remove(id) else progress[id] = Progress(failed = true, cancelled = !isActive)
+                try {
+                    if (handle > 0) withContext(NonCancellable + Dispatchers.IO) { cancelFetch(handle) }
+                } finally {
+                    // Dispatch back from IO can itself throw cancellation. Always
+                    // retire the UI job as well, so the same item can be retried.
+                    jobs.remove(id)
+                    if (id in downloaded) progress.remove(id)
+                    else if (cancelled || !isActive) progress[id] = Progress(cancelled = true)
+                    else progress[id] = Progress(failed = true)
+                }
             }
         }
         jobs[id] = job
@@ -132,7 +146,7 @@ internal class Transfers(private val scope: CoroutineScope, val active: () -> Bo
 
 @Composable internal fun Download(item: Item, transfers: Transfers, compact: Boolean = false) {
     val progress = transfers.progress[item.id]
-    if (progress == null || progress.failed) {
+    if (progress == null || progress.failed || progress.cancelled) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (!compact) {
                 Icon(MiuixIcons.CloudFill, null, tint = MiuixTheme.colorScheme.primary)
@@ -141,7 +155,7 @@ internal class Transfers(private val scope: CoroutineScope, val active: () -> Bo
                     progress.cancelled -> S.cancelled
                     else -> S.download_error
                 }),
-                    Modifier.weight(1f).padding(horizontal = 6.dp), error = progress != null)
+                    Modifier.weight(1f).padding(horizontal = 6.dp), error = progress?.failed == true)
             }
             Action(if (progress == null) S.download else S.retry, primary = true) { transfers.download(item.id) }
         }
@@ -174,12 +188,18 @@ internal fun Context.writeClip(value: Any, encrypted: Boolean) {
 
 internal class ItemActions(
     val activity: Activity, private val scope: CoroutineScope, val encrypted: Boolean,
-    val active: () -> Boolean, val notify: (Int) -> Unit, private val copied: () -> Unit
+    val active: () -> Boolean, val notify: (Int) -> Unit,
+    private val onExternalLaunch: () -> Unit = {}, private val copied: () -> Unit
 ) {
     val transfers = Transfers(scope, active)
     var preview by mutableStateOf<Item?>(null)
     var saveRequest by mutableStateOf<Item?>(null)
     var busy by mutableStateOf(false)
+
+    private fun launchExternal(intent: Intent) {
+        activity.startActivity(intent)
+        onExternalLaunch()
+    }
 
     fun perform(item: Item, action: Int, destination: Uri? = null) {
         if (!active() || busy) return
@@ -212,7 +232,7 @@ internal class ItemActions(
                         activity.writeClip(value, encrypted)
                         copied()
                     }
-                    S.share -> activity.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+                    S.share -> launchExternal(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
                         this.type = type
                         if (value is String) putExtra(Intent.EXTRA_TEXT, value)
                         else {
@@ -220,7 +240,7 @@ internal class ItemActions(
                             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                         }
                     }, null))
-                    S.open -> activity.startActivity(Intent(Intent.ACTION_VIEW).apply {
+                    S.open -> launchExternal(Intent(Intent.ACTION_VIEW).apply {
                         if (value is String) {
                             data = value.trim().toUri().also { require(it.scheme in listOf("http", "https")) }
                         } else {
@@ -238,8 +258,10 @@ internal class ItemActions(
     }
 }
 
-private fun Item.exportName(): String = name.takeIf { !image && it.isNotBlank() }
-    ?: "SyncClipboard-${System.currentTimeMillis()}.${if (image) mime.substringAfter('/', "png") else "bin"}"
+internal fun Item.exportName(): String = safeFilename(
+    name.takeIf { !image && it.isNotBlank() }
+        ?: "SyncClipboard-${System.currentTimeMillis()}.${if (image) mime.substringAfter('/', "png") else "bin"}"
+)
 
 @Composable internal fun ItemBar(item: Item, actions: ItemActions, enabled: Boolean = true) {
     if (item.tree) return
@@ -266,9 +288,10 @@ private fun Item.exportName(): String = name.takeIf { !image && it.isNotBlank() 
     }
 }
 
-@Composable internal fun ItemOverlays(actions: ItemActions) {
+@Composable internal fun ItemOverlays(actions: ItemActions, onChoosingDocument: (Boolean) -> Unit = {}) {
     var pending by remember { mutableStateOf<Item?>(null) }
     val create = rememberLauncherForActivityResult(CreateDocument("*/*")) { uri ->
+        onChoosingDocument(false)
         pending?.let { if (uri != null) actions.perform(it, S.save, uri) }
         pending = null
     }
@@ -276,7 +299,15 @@ private fun Item.exportName(): String = name.takeIf { !image && it.isNotBlank() 
     fun save(item: Item) {
         actions.saveRequest = null
         if (Build.VERSION.SDK_INT >= 29) actions.perform(item, S.save)
-        else { pending = item; create.launch(item.exportName()) }
+        else {
+            pending = item
+            onChoosingDocument(true)
+            runCatching { create.launch(item.exportName()) }.onFailure {
+                pending = null
+                onChoosingDocument(false)
+                actions.notify(S.media_error)
+            }
+        }
     }
     if (request != null && !actions.encrypted) LaunchedEffect(request) { save(request) }
     @Composable fun warning() {

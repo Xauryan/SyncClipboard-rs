@@ -215,7 +215,6 @@
     <string name="just_now">刚刚</string>
     <string name="minutes">%1$d 分钟前</string>
     <string name="tree_hint">请在电脑端打开此文件夹。</string>
-    <string name="connecting">正在连接…</string>
     <string name="background">后台同步与剪贴板</string>
     <string name="auto_sync">启用后台自动同步</string>
     <string name="root">使用 Root 读取后台剪贴板</string>

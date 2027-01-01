@@ -215,7 +215,6 @@
     <string name="just_now">Just now</string>
     <string name="minutes">%1$d min ago</string>
     <string name="tree_hint">Open this folder on a computer.</string>
-    <string name="connecting">Connecting…</string>
     <string name="background">Background sync &amp; clipboard</string>
     <string name="auto_sync">Enable background sync</string>
     <string name="root">Use Root for background reads</string>

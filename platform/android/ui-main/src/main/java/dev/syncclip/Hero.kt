@@ -23,6 +23,7 @@ import androidx.compose.ui.unit.dp
 import dev.syncclip.uimain.R.string as S
 import java.text.DateFormat
 import java.util.Date
+import org.json.JSONObject
 import top.yukonga.miuix.kmp.basic.*
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.*
@@ -56,6 +57,22 @@ private fun MainActivity.uploadClipboard(clip: ClipData?): Boolean {
         clip.description.extras?.getBoolean("android.content.extra.IS_SENSITIVE") == true) return false
     val item = clip.getItemAt(0)
     return item.uri?.let { upload(it) } ?: (item.text?.toString()?.takeIf(String::isNotBlank)?.let(Native::submitText) == true)
+}
+
+internal fun clipboardUploadAllowed(reason: String): Boolean =
+    reason != "manual" && reason != "battery_saver" && reason != "metered"
+
+// PullAndApply can advance the head. Read the resulting snapshot on the
+// worker before publishing both the status and the successful copy marker.
+internal fun pullLatest(
+    export: (String) -> Uri?,
+    pull: () -> JSONObject? = { control("PullAndApply") },
+    status: () -> String? = Native::status
+): Pair<Any, JSONObject?>? {
+    val result = pull() ?: return null
+    val content = if (result.has("Text")) result.getString("Text")
+        else export(result.getJSONArray("Head").hexId()) ?: return null
+    return content to status()?.let(::JSONObject)
 }
 
 @Composable internal fun connectionLabel(p: Panel): String {
@@ -132,19 +149,18 @@ private fun MainActivity.uploadClipboard(clip: ClipData?): Boolean {
             Spacer(Modifier.weight(.1f))
             if (!p.paused) {
                 if (synced) Chip(s(S.synced), selected = true) { syncedHead = null }
-                else Tool(MiuixIcons.UploadCloud, S.upload, !p.busy) {
+                else Tool(MiuixIcons.UploadCloud, S.upload, !p.busy && clipboardUploadAllowed(p.reason)) {
                     val clip = runCatching { activity.getSystemService(ClipboardManager::class.java).primaryClip }.getOrNull()
                     p.run(S.nothing, { activity.uploadClipboard(clip) }) { p.notify(S.uploaded) }
                 }
                 Tool(MiuixIcons.Download, S.pull, !p.busy) {
                     p.run(S.pull_error, {
-                        val result = control("PullAndApply") ?: return@run null
-                        if (result.has("Text")) result.getString("Text")
-                        else ExportProvider.export(activity, result.getJSONArray("Head").hexId())
-                    }) { content ->
+                        pullLatest(export = { ExportProvider.export(activity, it) })
+                    }) { (content, latest) ->
                         if (activity.hasWindowFocus()) {
                             activity.writeClip(content, p.encrypted)
-                            syncedHead = p.state.optString("head").takeUnless { p.state.isNull("head") }
+                            if (latest != null) p.state = latest
+                            syncedHead = latest?.takeUnless { it.isNull("head") }?.getString("head")
                             p.notify(S.copied)
                         } else p.notify(S.pull_error)
                     }
