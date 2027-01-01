@@ -29,6 +29,48 @@ internal fun screenshotFailure(permission: Boolean = false) {
 
 private fun nowSec() = System.currentTimeMillis() / 1000
 
+/** The encoder owns both the bitmap and the writer only after a successful start. */
+internal object JpegPipe {
+    fun filename(name: String) = ClipboardAdmission.fileName(name.substringBeforeLast('.') + ".jpg", "screenshot.jpg")
+
+    fun <T : Closeable> transfer(
+        create: () -> Array<T>, launch: (() -> Unit) -> Unit, recycle: () -> Unit,
+        compress: (T) -> Boolean, consume: (T) -> Boolean
+    ): Boolean {
+        var started = false
+        try {
+            val (read, write) = create()
+            return read.use {
+                try {
+                    launch {
+                        try {
+                            if (!write.use(compress)) screenshotFailure()
+                        } catch (_: Exception) {
+                            screenshotFailure()
+                        } finally { recycle() }
+                    }
+                    started = true
+                } finally {
+                    if (!started) write.close()
+                }
+                consume(it)
+            }
+        } finally {
+            if (!started) recycle()
+        }
+    }
+}
+
+/** A bad individual file does not invalidate the watch on its parent directory. */
+internal fun reportCaptureFailure(code: ClipError, report: (ClipError) -> Unit, lostWatch: () -> Unit) {
+    if (code == ClipError.SCREENSHOT_READ_FAILED) {
+        screenshotFailure()
+        return
+    }
+    report(code)
+    if (code == ClipError.SCREENSHOT_WATCH_LOST) lostWatch()
+}
+
 /** A single serial queue orders bursts and owns all retry state. */
 internal class ScreenshotWatcher(
     private val context: Context, private val active: () -> Boolean
@@ -171,9 +213,10 @@ internal class ScreenshotWatcher(
             val name = ClipboardAdmission.fileName(rawName, "screenshot.jpg")
             val success = if (mime == "image/heic" || mime == "image/heif") {
                 if (size <= 0) throw IOException()
-                jpeg(fd, size, name.substringBeforeLast('.') + ".jpg", active)
+                jpeg(fd, size, JpegPipe.filename(name), active)
             } else active() && Native.submitScreenshotFd(fd.detachFd(), mime, name)
-            if (!success) DiagLog.record(DiagLog.Module.SCREENSHOT, DiagLog.Level.WARN, DiagLog.Event.FAILED)
+            if (!success && active())
+                DiagLog.record(DiagLog.Module.SCREENSHOT, DiagLog.Level.WARN, DiagLog.Event.INVALID_CONTENT)
         }
 
         private fun jpeg(fd: ParcelFileDescriptor, size: Long, name: String, active: () -> Boolean): Boolean {
@@ -186,17 +229,17 @@ internal class ScreenshotWatcher(
                     decoder.setTargetSampleSize(ceil(sqrt(pixels / 12_000_000.0)).toInt().coerceAtLeast(1))
                 }
             }
-            val (read, write) = ParcelFileDescriptor.createPipe()
-            thread(isDaemon = true, name = "screenshot-jpeg") {
-                try {
-                    ParcelFileDescriptor.AutoCloseOutputStream(write).use {
-                        if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 94, it)) screenshotFailure()
+            return JpegPipe.transfer(
+                create = { ParcelFileDescriptor.createPipe() },
+                launch = { task -> thread(isDaemon = true, name = "screenshot-jpeg", block = task) },
+                recycle = bitmap::recycle,
+                compress = { writer ->
+                    ParcelFileDescriptor.AutoCloseOutputStream(writer).use {
+                        bitmap.compress(Bitmap.CompressFormat.JPEG, 94, it)
                     }
-                } catch (_: IOException) {
-                    screenshotFailure()
-                } finally { bitmap.recycle() }
-            }
-            return read.use { active() && Native.submitScreenshotFd(it.detachFd(), "image/jpeg", name) }
+                },
+                consume = { active() && Native.submitScreenshotFd(it.detachFd(), "image/jpeg", name) }
+            )
         }
     }
 }
@@ -218,7 +261,7 @@ internal class RootScreenshots(private val user: Int, private val events: Clipbo
                 val observer = object : FileObserver(dir.path, CLOSE_WRITE or MOVED_TO or DELETE_SELF or MOVE_SELF) {
                     override fun onEvent(event: Int, path: String?) {
                         if (event and (DELETE_SELF or MOVE_SELF) != 0) {
-                            events.failed(ClipError.SCREENSHOT_FAILED)
+                            events.failed(ClipError.SCREENSHOT_WATCH_LOST)
                             return
                         }
                         if (path == null || path.startsWith('.') || '/' in path || '\\' in path) return
@@ -265,7 +308,7 @@ internal class RootScreenshots(private val user: Int, private val events: Clipbo
 
     private fun retry(file: File, attempt: Int, pending: Boolean) {
         val delay = ScreenshotPolicy.retryDelay(pending, attempt)
-        if (delay == null) events.failed(ClipError.SCREENSHOT_FAILED)
+        if (delay == null) events.failed(ClipError.SCREENSHOT_READ_FAILED)
         else enqueue(file, attempt + 1, delay)
     }
 

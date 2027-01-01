@@ -37,7 +37,8 @@ internal fun labeledText(text: String, sensitive: Boolean): ClipData {
 
 internal enum class ClipError {
     READ_DENIED, READ_FAILED, MEDIA_DENIED, MEDIA_UNREADABLE, INVALID_MEDIA,
-    WRITE_FAILED, ROOT_FAILED, SHIZUKU_FAILED, DISCONNECTED, SCREENSHOT_FAILED, PROBE_TIMEOUT;
+    WRITE_FAILED, ROOT_FAILED, SHIZUKU_FAILED, DISCONNECTED, SCREENSHOT_WATCH_LOST, SCREENSHOT_READ_FAILED,
+    PROBE_TIMEOUT;
 
     companion object {
         fun read(error: Exception, media: Boolean = false): ClipError {
@@ -134,16 +135,19 @@ internal class ClipReader(
                 type == "text/uri-list" || '*' in type) hint ?: type else type
             if (resolver == null) {
                 ShellProvider.withProvider(authority, user) { provider ->
-                    send(provider.name(local) ?: local.lastPathSegment, resolveType(provider.type(local))) {
+                    val name = ClipboardAdmission.displayName(local.lastPathSegment) { provider.name(local) }
+                    send(name, resolveType(provider.type(local))) {
                         provider.open(local)
                     }
                 }
             } else {
-                val name = resolver.query(local, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
-                    val column = it.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (column >= 0 && it.moveToFirst()) it.getString(column) else null
+                val name = ClipboardAdmission.displayName(local.lastPathSegment) {
+                    resolver.query(local, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                        val column = it.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (column >= 0 && it.moveToFirst()) it.getString(column) else null
+                    }
                 }
-                send(name ?: local.lastPathSegment, resolveType(resolver.getType(local))) {
+                send(name, resolveType(resolver.getType(local))) {
                     resolver.openFileDescriptor(local, "r")
                 }
             }

@@ -1,10 +1,26 @@
 package dev.syncclip
 
+import java.lang.reflect.InvocationTargetException
+
 internal const val LABEL = "dev.syncclip.remote"
 internal const val PROBE_PREFIX = "SyncClipboard self-test "
 
 internal object ClipboardAdmission {
     fun allowed(label: String?, sensitive: Boolean) = label != LABEL && !sensitive
+
+    fun paused(reason: String?) = reason == "manual" || reason == "battery_saver" || reason == "metered"
+
+    fun displayName(fallback: String?, query: () -> String?): String? {
+        val name = try {
+            // ShellProvider invokes the same provider API through reflection.
+            try { query() } catch (e: InvocationTargetException) { throw e.targetException }
+        } catch (_: UnsupportedOperationException) {
+            null
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+        return name ?: fallback
+    }
 
     /** Android prefixes content authorities with a decimal user id in multi-user clips. */
     fun authority(raw: String?, pkg: String, user: Int): String? {
@@ -77,7 +93,7 @@ internal object RemoteAdmission {
         return when (write.kind) {
             "text" -> write.text != null
             "image" -> !encrypted || e2eeAutoWriteImages
-            "file" -> true
+            "file" -> !encrypted
             else -> false
         }
     }

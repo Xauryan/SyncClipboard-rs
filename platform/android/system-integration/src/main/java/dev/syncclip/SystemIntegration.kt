@@ -44,7 +44,7 @@ internal object Capabilities {
             ClipError.PROBE_TIMEOUT -> DiagLog.Event.TIMEOUT
             else -> DiagLog.Event.FAILED
         }
-        val module = if (code == ClipError.SCREENSHOT_FAILED) DiagLog.Module.SCREENSHOT else DiagLog.Module.CLIPBOARD
+        val module = if (code == ClipError.SCREENSHOT_WATCH_LOST) DiagLog.Module.SCREENSHOT else DiagLog.Module.CLIPBOARD
         DiagLog.record(module, DiagLog.Level.ERROR, event)
         update {
             when (code) {
@@ -56,6 +56,30 @@ internal object Capabilities {
             }.copy(lastErrorCode = code.name)
         }
         if (code == ClipError.READ_DENIED || code == ClipError.READ_FAILED) ClipboardProbe.fail(code)
+    }
+}
+
+/** Registration must finish before a probe can rely on the service listener. */
+internal object ProbePolicy {
+    enum class Listener { SERVICE, STARTING, STANDALONE }
+
+    fun listener(state: SyncCapabilitySnapshot, attached: String?) = when {
+        !state.running -> Listener.STANDALONE
+        state.backendName == "未启动" || state.backendName != attached -> Listener.STARTING
+        else -> Listener.SERVICE
+    }
+
+    fun <T : Any> restore(
+        original: T?, stillMarker: () -> Boolean?, replace: (T) -> Unit, clear: () -> Unit,
+        report: (ClipError) -> Unit
+    ) {
+        // A new copy made while the probe was waiting belongs to the user.
+        val ours = runCatching(stillMarker).onFailure { report(ClipError.READ_FAILED) }.getOrNull()
+        if (ours == false) return
+        if (ours == true && original != null) {
+            if (runCatching { replace(original) }.onFailure { report(ClipError.WRITE_FAILED) }.isSuccess) return
+        }
+        runCatching(clear).onFailure { report(ClipError.WRITE_FAILED) }
     }
 }
 
@@ -78,18 +102,41 @@ internal object ClipboardProbe {
         probe.latch.countDown()
     }
 
+    private fun backup(clip: ClipData): ClipData {
+        val description = clip.description
+        val first = clip.getItemAt(0)
+        if (clip.itemCount == 1 && first.text != null && first.uri == null && first.intent == null &&
+            first.htmlText == null && description.hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN)) {
+            return labeledText(first.text.toString(), description.sensitive())
+        }
+        // Preserve richer items and original flags when the app still has URI access.
+        val types = Array(description.mimeTypeCount) { description.getMimeType(it) }
+        val copy = ClipDescription(LABEL, types).apply { description.extras?.let { extras = it } }
+        return ClipData(copy, first).apply {
+            for (index in 1 until clip.itemCount) addItem(clip.getItemAt(index))
+        }
+    }
+
     fun run(context: Context): SelfTestResult {
         val state = Capabilities.value
-        val backend = if (state.running) state.backendName else "Standard"
+        val mode = ProbePolicy.listener(state, SyncForegroundService.attachedName())
+        val attached = mode == ProbePolicy.Listener.SERVICE
+        val backend = if (attached) state.backendName else "Standard"
         fun result(ok: Boolean, written: Boolean, detail: String) =
             SelfTestResult(ok, backend, written, ok, detail)
         if (Looper.myLooper() == Looper.getMainLooper()) return result(false, false, "请在后台线程执行剪贴板自检")
+        val clipboard = context.getSystemService(ClipboardManager::class.java)
         val probe = Probe()
         if (!pending.compareAndSet(null, probe)) return result(false, false, "自检正在进行")
-        val clipboard = context.getSystemService(ClipboardManager::class.java)
-        val temporary = if (state.running) null else ClipboardManager.OnPrimaryClipChangedListener {
+        val original = runCatching { clipboard.primaryClip?.let(::backup) }
+            .onFailure {
+                DiagLog.record(DiagLog.Module.CLIPBOARD, DiagLog.Level.WARN,
+                    if (it is SecurityException) DiagLog.Event.PERMISSION_DENIED else DiagLog.Event.READ_FAILED)
+            }.getOrNull()
+        val temporary = if (attached) null else ClipboardManager.OnPrimaryClipChangedListener {
+            if (pending.get() !== probe) return@OnPrimaryClipChangedListener
             try {
-                Native.notifyClipboardChanged()
+                if (mode == ProbePolicy.Listener.STARTING) SyncForegroundService.notifyDuringStartup()
                 val clip = clipboard.primaryClip
                 if (clip != null && clip.itemCount == 1 && clip.description.label?.toString() == LABEL)
                     read(clip.getItemAt(0).text?.toString().orEmpty())
@@ -114,7 +161,14 @@ internal object ClipboardProbe {
             return result(false, written, "自检失败（${code.name}），请检查系统读写剪贴板权限")
         } finally {
             pending.compareAndSet(probe, null)
-            if (temporary != null) clipboard.removePrimaryClipChangedListener(temporary)
+            if (temporary != null) runCatching { clipboard.removePrimaryClipChangedListener(temporary) }
+                .onFailure { Capabilities.error(ClipError.READ_FAILED) }
+            if (written) ProbePolicy.restore(original, {
+                clipboard.primaryClip?.let { current ->
+                    current.itemCount == 1 && current.description.label?.toString() == LABEL &&
+                        current.getItemAt(0).text?.toString() == probe.marker
+                }
+            }, clipboard::setPrimaryClip, clipboard::clearPrimaryClip, Capabilities::error)
         }
     }
 }

@@ -11,6 +11,15 @@ import org.json.JSONObject
 class SyncForegroundService : Service() {
     companion object {
         @Volatile private var current: SyncForegroundService? = null
+        internal fun attachedName(): String? = current?.let { service ->
+            if (service.active() && service.attached) service.backend?.name else null
+        }
+
+        internal fun notifyDuringStartup() {
+            val service = current ?: return
+            if (service.active() && !service.attached) Native.notifyClipboardChanged()
+        }
+
         fun observe(listener: (String) -> Unit) = Capabilities.observe { listener(it.summary) }
         internal fun refresh() {
             current?.let { service ->
@@ -26,6 +35,7 @@ class SyncForegroundService : Service() {
     @Volatile private var closed = false
     @Volatile private var lease: EngineLifecycle.Lease? = null
     @Volatile private var backend: ClipboardBackend? = null
+    @Volatile private var attached = false
     private var screenshots: ScreenshotWatcher? = null
     private var prefs = FeaturePrefs()
 
@@ -87,6 +97,12 @@ class SyncForegroundService : Service() {
     private fun events(candidate: ClipboardBackend) = object : ClipboardEvents {
         private fun listening() = active() && backend === candidate
 
+        private fun canSubmitMedia(): Boolean {
+            if (!listening()) return false
+            val state = Native.status()?.let(::JSONObject) ?: return false
+            return state.optBoolean("running") && !ClipboardAdmission.paused(state.optString("pause_reason"))
+        }
+
         override fun clipboardChanged() {
             // Never queue generation bumps behind export, provider I/O or a pending write.
             if (listening()) Native.notifyClipboardChanged()
@@ -102,7 +118,9 @@ class SyncForegroundService : Service() {
         override fun attachment(fd: ParcelFileDescriptor, mime: String, name: String, screenshot: Boolean) {
             if (!listening()) return
             val owned = try { ParcelFileDescriptor.dup(fd.fileDescriptor) }
-            catch (_: Exception) { return failed(ClipError.MEDIA_UNREADABLE) }
+            catch (_: Exception) {
+                return failed(if (screenshot) ClipError.SCREENSHOT_READ_FAILED else ClipError.MEDIA_UNREADABLE)
+            }
             enqueue(discard = { owned.close() }) {
                 owned.use {
                     if (!listening()) return@use
@@ -114,17 +132,18 @@ class SyncForegroundService : Service() {
                             return@use
                         }
                         val size = it.verifyReadable(mime)
-                        if (!ClipboardAdmission.accepts(mime, true, size, current) || !listening()) return@use
+                        if (!ClipboardAdmission.accepts(mime, true, size, current) || !canSubmitMedia()) return@use
                         val file = ClipboardAdmission.fileName(name)
                         val ok = if (ClipboardAdmission.image(mime)) {
                             Capabilities.update { snapshot -> snapshot.copy(canReadImages = true) }
                             Native.submitClipboardFd(it.detachFd(), mime, file)
-                        } else if (Native.status()?.let(::JSONObject)?.isNull("pause_reason") == true) {
+                        } else {
                             Native.submitFd(it.detachFd(), mime, file)
-                        } else return@use
-                        if (!ok) failed(ClipError.INVALID_MEDIA)
+                        }
+                        // The environment may have paused the engine during the import.
+                        if (!ok && canSubmitMedia()) failed(ClipError.INVALID_MEDIA)
                     } catch (e: Exception) {
-                        failed(if (screenshot) ClipError.SCREENSHOT_FAILED else ClipError.read(e, true))
+                        failed(if (screenshot) ClipError.SCREENSHOT_READ_FAILED else ClipError.read(e, true))
                     }
                 }
             }
@@ -136,9 +155,8 @@ class SyncForegroundService : Service() {
 
         override fun failed(code: ClipError) {
             if (!listening()) return
-            Capabilities.error(code)
-            if (code == ClipError.SCREENSHOT_FAILED) enqueue {
-                if (listening()) startScreenshots(false)
+            reportCaptureFailure(code, Capabilities::error) {
+                enqueue { if (listening()) startScreenshots(false) }
             }
         }
 
@@ -172,6 +190,7 @@ class SyncForegroundService : Service() {
 
     private fun closeBackend() {
         val old = backend
+        attached = false
         backend = null
         try { old?.close() }
         catch (_: Exception) { Capabilities.error(ClipError.DISCONNECTED) }
@@ -208,6 +227,7 @@ class SyncForegroundService : Service() {
                 false
             }
             if (connected && active()) {
+                attached = true
                 val manual = candidate is StandardListener && Build.VERSION.SDK_INT >= 29
                 Capabilities.update { it.copy(backendName = candidate.name,
                     canReadText = !manual, canReadImages = !manual && prefs.backgroundImages) }
@@ -273,10 +293,12 @@ class SyncForegroundService : Service() {
         Capabilities.update { it.copy(running = true, summary = "正在连接") }
         connectivity = getSystemService(ConnectivityManager::class.java)
         connectivity.registerDefaultNetworkCallback(network)
-        registerReceiver(power, IntentFilter(Intent.ACTION_SCREEN_ON).apply {
+        val powerFilter = IntentFilter(Intent.ACTION_SCREEN_ON).apply {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
-        })
+        }
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(power, powerFilter, Context.RECEIVER_NOT_EXPORTED)
+        else registerReceiver(power, powerFilter)
         enqueue {
             val owner = try { Engine.acquire(applicationContext) }
             catch (_: Exception) { null }

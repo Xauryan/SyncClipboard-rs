@@ -93,8 +93,35 @@ class ClipboardAdmissionTest {
         assertFalse(RemoteAdmission.write(image, 6, true, true))
         assertFalse(RemoteAdmission.save(image, true))
         assertFalse(RemoteAdmission.save(image.copy(kind = "file"), true))
+        assertFalse(RemoteAdmission.write(image.copy(kind = "file"), 5, true, true))
+        assertTrue(RemoteAdmission.write(image.copy(kind = "file", encrypted = false), 5, false, false))
         assertTrue(RemoteAdmission.write(image.copy(kind = "text", text = "example"), 5, true, false))
         assertFalse(RemoteAdmission.write(image.copy(kind = "text"), 5, true, false))
         assertFalse(RemoteAdmission.write(image.copy(kind = "tree"), 5, true, true))
+    }
+
+    @Test fun unsupportedNameProjectionFallsBackButPermissionDenialsPropagate() {
+        val fallback = "document.pdf"
+        assertEquals("report.pdf", ClipboardAdmission.displayName(fallback) { "report.pdf" })
+        assertEquals(fallback, ClipboardAdmission.displayName(fallback) { null })
+        assertEquals(fallback, ClipboardAdmission.displayName(fallback) { throw UnsupportedOperationException() })
+        assertEquals(fallback, ClipboardAdmission.displayName(fallback) {
+            throw java.lang.reflect.InvocationTargetException(IllegalArgumentException())
+        })
+        assertThrows(SecurityException::class.java) {
+            ClipboardAdmission.displayName(fallback) { throw SecurityException() }
+        }
+        assertThrows(SecurityException::class.java) {
+            ClipboardAdmission.displayName(fallback) {
+                throw java.lang.reflect.InvocationTargetException(SecurityException())
+            }
+        }
+    }
+
+    @Test fun screenOffAloneAllowsClipboardMedia() {
+        for (reason in listOf("manual", "battery_saver", "metered"))
+            assertTrue(ClipboardAdmission.paused(reason))
+        assertFalse(ClipboardAdmission.paused("screen_off"))
+        assertFalse(ClipboardAdmission.paused(null))
     }
 }

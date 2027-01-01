@@ -30,8 +30,8 @@ class OtpNotificationListenerService : NotificationListenerService() {
             val flags = notification.flags
             if (flags and (Notification.FLAG_ONGOING_EVENT or Notification.FLAG_GROUP_SUMMARY) != 0) return
             val extras = notification.extras
-            val body = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)
-                ?: extras.getCharSequence(Notification.EXTRA_TEXT)
+            val body = OtpExtractor.notificationBody(extras.getCharSequence(Notification.EXTRA_BIG_TEXT),
+                extras.getCharSequence(Notification.EXTRA_TEXT))
                 ?: extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)?.lastOrNull()
             val text = listOfNotNull(extras.getCharSequence(Notification.EXTRA_TITLE), body).joinToString(" ")
             OtpExtractor.extract(text)?.let { OtpSync.receive(applicationContext, it) }
@@ -44,6 +44,12 @@ class OtpNotificationListenerService : NotificationListenerService() {
 /** Kotlin-side gate for work which outlives a callback or an engine owner. */
 internal object OtpDelivery {
     enum class Decision { DROP, CONNECT_ONCE, SUBMIT }
+
+    // Every JNI reference, including status(), stays behind the persisted policy check.
+    fun withEngine(allowed: Boolean, running: () -> Boolean, use: (cold: Boolean) -> Boolean): Boolean {
+        if (!allowed) return false
+        return use(!running())
+    }
 
     fun decide(active: Boolean, paused: Boolean, online: Boolean, cold: Boolean, available: Boolean): Decision =
         when {
@@ -63,12 +69,15 @@ internal object OtpSync {
     private val deduper = OtpDeduper()
 
     /** Ordinary clipboard text retains the clipboard submission contract. */
-    fun clipboard(text: String, enabled: Boolean): Boolean {
+    fun clipboard(text: String, enabled: Boolean, submit: (String) -> Boolean = { Native.submitText(it) }): Boolean {
         val code = if (enabled) OtpExtractor.clipboardCode(text) else null
-        if (code != null && !deduper.admit(code)) return true
-        val ok = Native.submitText(text)
-        if (!ok && code != null) deduper.forget(code)
-        return ok
+        if (code == null) return submit(text)
+        val ticket = deduper.reserve(code, OtpDeduper.Source.CLIPBOARD) ?: return true
+        var sent = false
+        try {
+            sent = submit(text)
+            return sent
+        } finally { deduper.finish(ticket, sent) }
     }
 
     fun receive(context: Context, code: String, finish: () -> Unit = {}) {
@@ -77,33 +86,46 @@ internal object OtpSync {
             try {
                 if (SystemClock.elapsedRealtime() - received > 8000) return@execute
                 val prefs = FeaturePrefs.load(context)
-                if (!prefs.otpEnabled || !deduper.admit(code)) return@execute
+                if (!prefs.otpEnabled) return@execute
+                val ticket = deduper.reserve(code, OtpDeduper.Source.AUTOMATIC) ?: return@execute
                 var sent = false
+                var copied = false
                 try {
                     if (prefs.otpCopyLocal) {
-                        try { StandardBackend(context).write(code, sensitive = true) }
-                        catch (_: Exception) { Capabilities.error(ClipError.WRITE_FAILED) }
+                        try {
+                            StandardBackend(context).write(code, sensitive = true)
+                            copied = true
+                        } catch (_: Exception) { Capabilities.error(ClipError.WRITE_FAILED) }
                     }
-                    val cold = Native.status()?.let(::JSONObject)?.optBoolean("running") != true
-                    Engine.acquire(context)?.use { lease ->
-                        val state = connected(context, lease, cold) ?: return@use
+                    withConnection(context) { lease, state ->
                         val before = if (prefs.otpAutoPurgeSecs > 0 && !state.getBoolean("encrypted"))
                             Native.quickSnapshot(32) else null
                         sent = lease.isActive() && FeaturePrefs.load(context).otpEnabled && Native.submitOtp(code)
+                        if (sent) deduper.finish(ticket, true)
                         if (sent && before != null && !before.getBoolean("encrypted") && lease.isActive()) {
                             schedulePurge(context, lease, code, before, prefs.otpAutoPurgeSecs)
                         }
+                        if (!sent) failed()
                     }
                 } finally {
-                    if (!sent) {
-                        deduper.forget(code)
-                        failed()
-                    }
+                    if (!sent) deduper.finish(ticket, false, copied)
                 }
             } catch (_: Exception) {
                 failed()
             } finally { finish() }
         }
+    }
+
+    private fun withConnection(context: Context, block: (EngineLifecycle.Lease, JSONObject) -> Unit) {
+        val ready = OtpDelivery.withEngine(MobilePolicy.canSyncOnce(context),
+            { Native.status()?.let(::JSONObject)?.optBoolean("running") == true }) { cold ->
+            Engine.acquire(context)?.use { lease ->
+                val state = connected(context, lease, cold) ?: return@use false
+                block(lease, state)
+                true
+            } ?: false
+        }
+        if (!ready) DiagLog.record(DiagLog.Module.OTP, DiagLog.Level.INFO, DiagLog.Event.SKIPPED)
     }
 
     // A cold notification can be the first owner. Give its new connection one
@@ -161,20 +183,18 @@ internal object OtpSync {
     private fun purge(context: Context, home: String, server: String, id: String, rev: Long) {
         try {
             if (ProfileStore(context).active().home.absolutePath != home) return
-            val cold = Native.status()?.let(::JSONObject)?.optBoolean("running") != true
-            Engine.acquire(context)?.use { lease ->
-                val state = connected(context, lease, cold) ?: return failed()
+            withConnection(context) { lease, state ->
                 if (!OtpDelivery.canPurge(home, server, lease.home, Engine.serverId(),
-                        state.getBoolean("encrypted"), lease.isActive())) return
+                        state.getBoolean("encrypted"), lease.isActive())) return@withConnection
                 val ids = JSONArray().put(JSONArray(id.chunked(2).map { it.toInt(16) }))
                 val patch = JSONObject().put("item_ids", ids).put("record_revs", JSONArray().put(rev))
                     .put("patch", JSONObject().put("deleted", true))
-                if (!lease.isActive()) return
+                if (!lease.isActive()) return@withConnection
                 val result = Native.control(JSONObject().put("BatchPatch", patch).toString())
-                if (result == null || JSONObject(result).optInt("BatchUpdated") != 1) return failed()
+                if (result == null || JSONObject(result).optInt("BatchUpdated") != 1) return@withConnection failed()
                 // Non-admins may move to trash but lack permission to purge.
                 if (lease.isActive() && Native.control(JSONObject().put("PurgeItems", ids).toString()) == null) failed()
-            } ?: failed()
+            }
         } catch (_: Exception) { failed() }
     }
 }

@@ -78,7 +78,7 @@ internal class ClipWire(private val socket: LocalSocket) {
             }.decodeToString(throwOnInvalidSequence = true)
             rights.firstOrNull()?.let(ParcelFileDescriptor::dup).use { handle(type, meta, it) }
         } finally {
-            rights.forEach { Os.close(it) }
+            rights.forEach { runCatching { Os.close(it) } }
         }
     }
 

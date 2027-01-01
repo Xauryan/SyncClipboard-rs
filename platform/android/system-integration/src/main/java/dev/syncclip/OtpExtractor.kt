@@ -5,7 +5,7 @@ import java.text.Normalizer
 /** Only short, isolated ASCII codes. Never log the input, candidates or matched code. */
 internal object OtpExtractor {
     private val noise = Regex(
-        """(?i)\b(?:zip|postal|error|status|area|promo(?:tional)?|coupon)[\s-]*code\b|快递|运单|订单号|尾号|余额|消费"""
+        """(?i)\b(?:zip|postal|error|status|area|promo(?:tional)?|coupon|discount|exit|http|build)[\s-]*code\b|快递|运单|订单号|尾号|余额|消费"""
     )
     private val google = Regex("""(?<![a-zA-Z0-9])G-(\d{6})(?![a-zA-Z0-9])""")
     private val keyword = Regex(
@@ -20,6 +20,7 @@ internal object OtpExtractor {
     )
     private val unit = Regex("""(?i)^\s*(?:年|月|日|时|点|分|秒|元|分钟|minutes?\b|seconds?\b|hours?\b|days?\b)""")
     private val year = Regex("""(?:19|20)\d\d""")
+    private val numberPrefix = Regex("""[#$¥]\s*$""")
     private val service = Regex("""(?:100(?:00|10|86)|95\d{3,6}|123(?:06|45))""")
 
     fun extract(
@@ -42,7 +43,7 @@ internal object OtpExtractor {
             if (code.none { it.isDigit() } || year.matches(code) || service.matches(code)) continue
             val left = text.substring(maxOf(0, match.range.first - 32), match.range.first)
             val right = text.substring(match.range.last + 1, minOf(text.length, match.range.last + 33))
-            if (unrelated.containsMatchIn(left) || unit.containsMatchIn(right) ||
+            if (numberPrefix.containsMatchIn(left) || unrelated.containsMatchIn(left) || unit.containsMatchIn(right) ||
                 left.takeLast(2).matches(Regex("""\d[-/:.]""")) ||
                 right.take(2).matches(Regex("""[-/:.]\d"""))) continue
             for (key in keys) {
@@ -65,8 +66,12 @@ internal object OtpExtractor {
     }
 
     fun clipboardCode(text: String): String? {
-        val raw = text.trim()
+        if (text.length > 8192) return null
+        val raw = Normalizer.normalize(text, Normalizer.Form.NFKC).trim()
         if (token.matches(raw) && raw.any(Char::isDigit)) return raw.replace("-", "")
         return extract(raw)
     }
+
+    fun notificationBody(big: CharSequence?, plain: CharSequence?): CharSequence? =
+        big?.takeIf { it.isNotBlank() } ?: plain?.takeIf { it.isNotBlank() }
 }

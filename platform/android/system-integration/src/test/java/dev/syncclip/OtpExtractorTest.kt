@@ -2,8 +2,16 @@ package dev.syncclip
 
 import org.junit.Assert.*
 import org.junit.Test
+import dev.syncclip.OtpDeduper.Source.AUTOMATIC
+import dev.syncclip.OtpDeduper.Source.CLIPBOARD
 
 class OtpExtractorTest {
+    private fun OtpDeduper.submit(code: String, source: OtpDeduper.Source = AUTOMATIC): Boolean {
+        val ticket = reserve(code, source) ?: return false
+        finish(ticket, true)
+        return true
+    }
+
     @Test fun bilingualAndBidirectional() {
         for ((text, code) in listOf(
             "【服务】您的验证码是：012345，5分钟内有效。" to "012345",
@@ -24,8 +32,13 @@ class OtpExtractorTest {
     }
 
     @Test fun rejectsUnrelatedCodesAndMessages() {
-        for (noise in listOf("zip", "postal", "error", "status", "area", "promo", "coupon"))
+        for (noise in listOf("zip", "postal", "error", "status", "area", "promo", "coupon",
+                "discount", "exit", "HTTP", "build"))
             assertNull(noise, OtpExtractor.extract("Your $noise code is 123456"))
+        for (prefix in listOf("#", "$", "¥", "＃", "＄", "￥")) {
+            assertNull(OtpExtractor.extract("Code: ${prefix}123456"))
+            assertNull(OtpExtractor.extract("$prefix 123456 is your code"))
+        }
         for (noise in listOf("快递", "运单", "订单号", "尾号", "余额", "消费"))
             assertNull(noise, OtpExtractor.extract("$noise 验证码 123456"))
         for (text in listOf("456123", "Call 123456", "G-12345", "G-1234567", "verification code ABCDEF",
@@ -47,22 +60,69 @@ class OtpExtractorTest {
     @Test fun allSourcesUseSameWindowFromFirstAdmission() {
         var now = 0L
         val seen = OtpDeduper { now }
-        assertTrue(seen.admit(OtpExtractor.extract("验证码 123-456")!!))
+        assertTrue(seen.submit(OtpExtractor.extract("验证码 123-456")!!))
         now = 1000
-        assertFalse(seen.admit(OtpExtractor.extract("G-123456")!!))
+        assertFalse(seen.submit(OtpExtractor.extract("G-123456")!!))
         now = 119999
-        assertFalse(seen.admit(OtpExtractor.clipboardCode("123456")!!))
+        assertFalse(seen.submit(OtpExtractor.clipboardCode("１２３４５６")!!, CLIPBOARD))
         now = 120000
-        assertTrue(seen.admit("123456"))
-        seen.forget("123456")
-        assertTrue(seen.admit("123456"))
+        assertTrue(seen.submit("123456", CLIPBOARD))
+        assertFalse(seen.submit("123456", AUTOMATIC))
     }
 
     @Test fun onlyLastSixteenDigestsAreKept() {
         val seen = OtpDeduper { 0 }
-        repeat(17) { assertTrue(seen.admit((230000 + it).toString())) }
-        assertFalse(seen.admit("230001"))
-        assertTrue(seen.admit("230000"))
+        repeat(17) { assertTrue(seen.submit((230000 + it).toString())) }
+        assertFalse(seen.submit("230001"))
+        assertTrue(seen.submit("230000"))
+    }
+
+    @Test fun explicitShortCopiesRepeatButSuppressLateAutomaticDeliveries() {
+        var now = 0L
+        val seen = OtpDeduper { now }
+        val first = OtpExtractor.clipboardCode("８０８０")!!
+        assertEquals("8080", first)
+        assertEquals("123456", OtpExtractor.clipboardCode("１２３－４５６"))
+        assertTrue(seen.submit(first, CLIPBOARD))
+        assertTrue(seen.submit("9000", CLIPBOARD))
+        now = 20_000
+        assertTrue(seen.submit("8080", CLIPBOARD))
+        now = 120_000
+        assertFalse(seen.submit("8080", AUTOMATIC))
+        now = 140_000
+        assertTrue(seen.submit("8080", AUTOMATIC))
+        assertFalse(seen.submit("8080", CLIPBOARD))
+    }
+
+    @Test fun clipboardPathActuallySubmitsBothCopiesAroundOtherText() {
+        val submitted = mutableListOf<String>()
+        val copies = listOf("8080", "其他", "8080")
+        for (text in copies) assertTrue(OtpSync.clipboard(text, enabled = true, submit = submitted::add))
+        assertEquals(copies, submitted)
+    }
+
+    @Test fun anOfflineLocalCopyPreventsRewritingOnRefreshButAllowsExplicitCopies() {
+        val seen = OtpDeduper { 0 }
+        val ticket = seen.reserve("882244", AUTOMATIC)!!
+        assertNull(seen.reserve("882244", AUTOMATIC))
+        seen.finish(ticket, submitted = false, copiedLocally = true)
+        assertNull(seen.reserve("882244", AUTOMATIC))
+        assertTrue(seen.submit("882244", CLIPBOARD))
+        val failed = seen.reserve("990011", AUTOMATIC)!!
+        seen.finish(failed, submitted = false)
+        assertTrue(seen.submit("990011", AUTOMATIC))
+    }
+
+    @Test fun policyBlocksBothStatusAndAcquisitionBeforeAnyNativeCall() {
+        assertFalse(OtpDelivery.withEngine(false, { error("status called") }) { error("engine acquired") })
+        assertTrue(OtpDelivery.withEngine(true, { false }) { cold -> cold })
+        assertTrue(OtpDelivery.withEngine(true, { true }) { cold -> !cold })
+    }
+
+    @Test fun blankExpandedBodyFallsBackToNormalNotificationText() {
+        assertEquals("OTP 123456", OtpExtractor.notificationBody("   \n", "OTP 123456"))
+        assertEquals("OTP 123456", OtpExtractor.notificationBody("OTP 123456", "truncated"))
+        assertNull(OtpExtractor.notificationBody(null, "  "))
     }
 
     @Test fun aColdStartMayConnectOnceButOfflineEventsNeverQueue() {
