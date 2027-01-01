@@ -19,7 +19,7 @@
   <img src="https://img.shields.io/badge/TLS%201.3-SPKI%20Pinning-0969da" alt="TLS 1.3">
   <img src="https://img.shields.io/badge/E2EE-HPKE%20%2B%20XChaCha20-d73a49" alt="E2EE">
   <img src="https://img.shields.io/badge/Storage-SQLite%20WAL%20%2B%20BLAKE3-003B57?logo=sqlite&logoColor=white" alt="Storage">
-  <img src="https://img.shields.io/badge/UI-Win32%20%7C%20AppKit%20%7C%20GTK4%20%7C%20Compose-6f42c1" alt="Native UI">
+  <img src="https://img.shields.io/badge/UI-Win32%20%7C%20AppKit%20%7C%20GTK4%20%7C%20MIUIX-6f42c1" alt="Native UI">
 </p>
 
 </div>
@@ -28,11 +28,11 @@
 
 ## 核心特性
 
-- **原生轻量** — Windows（Win32/Direct2D）、macOS（Swift/AppKit）、Linux（GTK4）与 Android（Jetpack Compose）全原生客户端，Rust 后台常驻约 10 MiB。
-- **开箱即用** — 首次启动引导向导支持一键建服或扫码配对，提供局域网 mDNS 发现、系统托盘控制与开机自启。
-- **富媒体与历史管理** — 实时同步文本、HTML、图片、文件与文件夹；支持类型筛选、图片网格、全文搜索、跨页多选批量操作与 50%–200% 缩放。
-- **端到端加密（E2EE）** — 可选独立加密空间，基于 Ed25519、RFC 9180 HPKE 密钥轮换、单条独立密钥与 XChaCha20-Poly1305 流式加密，支持系统钥匙串与口令双槽解锁。
-- **断点续传与去重** — 基于 BLAKE3 内容寻址存储，支持 2 MiB 分块续传、HTTP `Range` 续下与对象去重。
+- **原生轻量** — Windows（Win32/Direct2D + Win11 原生深色模式）、macOS（Swift/AppKit 毛玻璃 + SF Symbols）、Linux（GTK4）与 Android（Kotlin/MIUIX）全原生客户端，Rust 后台常驻约 10 MiB。
+- **开箱即用** — 首次启动引导向导支持一键建服或扫码配对，提供局域网 mDNS 发现、Android 多服务器档案一键切换、系统托盘控制与开机自启。
+- **顺手高频工作流** — 实时同步文本、HTML、图片、文件与文件夹；桌面端支持悬停快捷操作与 `Alt`/`⌘` + `1–9` 键帽秒贴，Android 端支持下拉半屏浮窗磁贴、截屏自动上传与可选验证码自动同步。
+- **端到端加密（E2EE）** — 可选独立加密空间，基于 Ed25519、RFC 9180 HPKE 密钥轮换、单条独立密钥与 64 KiB 流式 XChaCha20-Poly1305 加密，支持系统钥匙串与口令双槽解锁。
+- **断点续传与流量/缓存治理** — 基于 BLAKE3 内容寻址存储，支持 2 MiB 分块续传、HTTP `Range` 续下、真实字节进度与取消、大媒体自动下载上限及本地 CAS LRU 磁盘配额。
 - **多账号自托管** — `10.7 MiB` 静态 Docker 镜像，内置账号/实例双层存储配额、保留策略、可选嵌入式 Web 管理台与可选自托管 Android 唤醒推送。
 
 ## 快速开始
@@ -63,11 +63,12 @@
 
 | 功能 | Windows | macOS | Linux | Android | iOS 快捷指令 |
 | --- | :---: | :---: | :---: | :---: | :---: |
-| 原生界面、向导与扫码配对 | Win32 / D2D | Swift / AppKit | GTK4 | Compose M3 | — |
-| 文本、HTML 与图片 | ✅ | ✅ | X11 / Wayland | ✅ | 明文空间 |
-| 文件与目录自动同步（按需开启） | ✅ | ✅ | ✅ | 单文件分享/导出 | 单文件读取 |
-| 历史面板激活后自动粘贴 | ✅ | 复制 | 可选 X11 | — | — |
-| 系统托盘与开机自启 | ✅ | ✅ | ✅ | Root / Shizuku 服务 | — |
+| 原生界面、向导与扫码配对 | Win32 / D2D | Swift / AppKit | GTK4 | Kotlin / MIUIX | — |
+| 文本、HTML 与图片 | ✅ | ✅ | X11 / Wayland | ✅（含 Root/Shizuku 后台） | 明文空间 |
+| 文件与目录自动同步（按需开启） | ✅ | ✅ | ✅ | 单文件（分享/导出/可选后台） | 单文件读取 |
+| 极速粘贴与快捷入口 | 自动粘贴 + `Alt+1–9` | 复制 + `⌘+1–9` | 可选 X11 + `Alt+1–9` | 半屏浮窗与暂停磁贴 | — |
+| 截屏与验证码同步（按需开启） | — | — | — | MediaStore/Root + 通知监听 | — |
+| 系统托盘 / 后台与多档案 | 托盘 + HKCU Run | `NSMenu` + `SMAppService` | `dbusmenu` + `systemd`/XDG | Root/Shizuku + 多服务器档案 | — |
 | 局域网发现（mDNS） | ✅ | ✅ | ✅ | ✅ | — |
 | 图形化 E2EE 与系统钥匙串 | DPAPI / CredMan | Keychain | Secret Service | AndroidKeyStore | — |
 | 可选 Doze 推送唤醒 | — | — | — | 自托管 FCM | — |
@@ -128,14 +129,14 @@ docker run --rm \
 
 ## 资源占用与性能
 
-基于 `v1.1.0` Release 构建实测（Ubuntu x86_64，真实 TLS 1.3 / WSS / HTTP/2 回环）：
+基于 `v1.2.0` Release 构建实测（Ubuntu x86_64，真实 TLS 1.3 / WSS / HTTP/2 回环）：
 
 | 指标 | 实测值 |
 | --- | ---: |
 | `scd` 空载常驻内存（明文 / E2EE） | **9.7 MiB** / **10.1 MiB** |
 | `sc-server` 空载常驻内存（明文 / E2EE） | **8.0 MiB** / **7.9 MiB** |
-| 桌面 UI 二进制（`sc-ui-win.exe` / `sc-ui-linux`） | **783 KiB** |
-| Android arm64 正式签名 APK | **9.88 MiB** |
+| 桌面 UI 二进制（`sc-ui-win.exe` / `sc-ui-linux`） | **838.5 KiB** / **863.3 KiB** |
+| Android arm64 R8 发布 APK | **11.22 MiB** |
 | `sc-server` Docker 镜像 | **10.7 MiB** |
 | 嵌入式 WebUI（gzip） | **12.9 KiB** |
 | 同步延迟 P50（文本 / 4K PNG / 8 MiB 加密文件） | **~1 ms** / **44.7 ms** / **181.9 ms** |

@@ -19,7 +19,7 @@
   <img src="https://img.shields.io/badge/TLS%201.3-SPKI%20Pinning-0969da" alt="TLS 1.3">
   <img src="https://img.shields.io/badge/E2EE-HPKE%20%2B%20XChaCha20-d73a49" alt="E2EE">
   <img src="https://img.shields.io/badge/Storage-SQLite%20WAL%20%2B%20BLAKE3-003B57?logo=sqlite&logoColor=white" alt="Storage">
-  <img src="https://img.shields.io/badge/UI-Win32%20%7C%20AppKit%20%7C%20GTK4%20%7C%20Compose-6f42c1" alt="Native UI">
+  <img src="https://img.shields.io/badge/UI-Win32%20%7C%20AppKit%20%7C%20GTK4%20%7C%20MIUIX-6f42c1" alt="Native UI">
 </p>
 
 </div>
@@ -28,11 +28,11 @@
 
 ## Features
 
-- **Native & lightweight** — Win32/Direct2D on Windows, Swift/AppKit on macOS, GTK4 on Linux, and Jetpack Compose on Android, backed by a ~10 MiB Rust daemon.
-- **Ready out of the box** — First-run setup wizard creates a built-in server or pairs via QR code, with optional LAN discovery (mDNS) and native system trays & login auto-start.
-- **Rich clipboard & history** — Real-time sync for text, HTML, images, files, and folders; type filters, image grid view, full-text search, cross-page batch actions, and 50%–200% zoom.
-- **End-to-end encryption** — Optional encrypted spaces using Ed25519, RFC 9180 HPKE key rotation, per-item keys, and XChaCha20-Poly1305 streaming encryption, unlocked via OS Keystore or passphrase.
-- **Resumable transfers** — Content-addressed BLAKE3 storage with 2 MiB chunked uploads, HTTP `Range` downloads, and deduplication.
+- **Native & lightweight** — Win32/Direct2D on Windows (with native Win11 dark mode), Swift/AppKit on macOS (vibrancy & SF Symbols), GTK4 on Linux, and Kotlin/MIUIX on Android, backed by a ~10 MiB Rust daemon.
+- **Ready out of the box** — First-run setup wizard creates a built-in server or pairs via QR code, with optional LAN discovery (mDNS), multi-server profiles on Android, native system trays, and login auto-start.
+- **Fast daily workflow** — Real-time sync for text, HTML, images, files, and folders; hover quick actions, `Alt`/`⌘` + `1–9` instant paste on desktop, pull-down Quick Sheet tile, opt-in screenshot auto-upload, and optional OTP sync on Android.
+- **End-to-end encryption** — Optional encrypted spaces using Ed25519, RFC 9180 HPKE key rotation, per-item keys, and 64 KiB streaming XChaCha20-Poly1305 encryption, unlocked via OS Keystore or passphrase.
+- **Resumable & metered-aware transfers** — Content-addressed BLAKE3 storage with 2 MiB chunked uploads, HTTP `Range` downloads, real byte progress & cancellation, auto-download size caps, and automatic CAS LRU cache limits.
 - **Multi-account self-hosting** — Single-binary static Docker image (`10.7 MiB`), per-account and instance storage quotas, retention policies, optional embedded admin WebUI, and optional self-hosted Android push wake-up.
 
 ## Quick Start
@@ -63,11 +63,12 @@ All desktop trays provide quick access to history, manual upload/pull, pause tim
 
 | Feature | Windows | macOS | Linux | Android | iOS Shortcuts |
 | --- | :---: | :---: | :---: | :---: | :---: |
-| Native UI, setup wizard & QR pairing | Win32 / D2D | Swift / AppKit | GTK4 | Compose M3 | — |
-| Text, HTML & images | ✅ | ✅ | X11 / Wayland | ✅ | Plain space |
-| File & folder clipboard sync (opt-in) | ✅ | ✅ | ✅ | Files (share/export) | Single file |
-| Auto-paste from history panel | ✅ | Copy | Opt-in X11 | — | — |
-| System tray & auto-start | ✅ | ✅ | ✅ | Root / Shizuku service | — |
+| Native UI, setup wizard & QR pairing | Win32 / D2D | Swift / AppKit | GTK4 | Kotlin / MIUIX | — |
+| Text, HTML & images | ✅ | ✅ | X11 / Wayland | ✅ (incl. background Root/Shizuku) | Plain space |
+| File & folder clipboard sync (opt-in) | ✅ | ✅ | ✅ | Files (share / export / bg opt-in) | Single file |
+| Quick paste & tiles | Auto-paste + `Alt+1–9` | Copy + `⌘+1–9` | Opt-in X11 + `Alt+1–9` | Quick Sheet & Pause tiles | — |
+| Screenshot & OTP sync (opt-in) | — | — | — | MediaStore / Root + Notification | — |
+| System tray / background & profiles | Tray + HKCU Run | `NSMenu` + `SMAppService` | `dbusmenu` + `systemd`/XDG | Root / Shizuku + Multi-Profile | — |
 | LAN discovery (mDNS) | ✅ | ✅ | ✅ | ✅ | — |
 | E2EE GUI & OS Keystore | DPAPI / CredMan | Keychain | Secret Service | AndroidKeyStore | — |
 | Optional Doze push wake-up | — | — | — | Self-hosted FCM | — |
@@ -128,14 +129,14 @@ See [packaging/docker/deploy.md](packaging/docker/deploy.md) for full configurat
 
 ## Footprint & Performance
 
-Measured on `v1.1.0` release builds (Ubuntu x86_64 loopback over TLS 1.3 / WSS / HTTP/2):
+Measured on `v1.2.0` release builds (Ubuntu x86_64 loopback over TLS 1.3 / WSS / HTTP/2):
 
 | Metric | Measurement |
 | --- | ---: |
 | `scd` idle RSS (plain / E2EE) | **9.7 MiB** / **10.1 MiB** |
 | `sc-server` idle RSS (plain / E2EE) | **8.0 MiB** / **7.9 MiB** |
-| Desktop UI binary (`sc-ui-win.exe` / `sc-ui-linux`) | **783 KiB** |
-| Android arm64 APK (signed release) | **9.88 MiB** |
+| Desktop UI binary (`sc-ui-win.exe` / `sc-ui-linux`) | **838.5 KiB** / **863.3 KiB** |
+| Android arm64 APK (R8 release) | **11.22 MiB** |
 | `sc-server` Docker image | **10.7 MiB** |
 | Embedded WebUI (gzipped) | **12.9 KiB** |
 | Sync latency P50 (text / 4K PNG / 8 MiB E2EE file) | **~1 ms** / **44.7 ms** / **181.9 ms** |

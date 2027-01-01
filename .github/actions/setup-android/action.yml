@@ -18,11 +18,12 @@ runs:
       run: echo "home=${ANDROID_HOME:?}" >> "$GITHUB_OUTPUT"
     - uses: actions/cache@v4
       with:
-        key: android-${{ runner.os }}-${{ runner.arch }}-sdk36-tools36.0.0-ndk28.2.13676358-v2
+        key: android-${{ runner.os }}-${{ runner.arch }}-sdk36-37.0-tools36.0.0-ndk28.2.13676358-v3
         path: |
           ${{ steps.sdk.outputs.home }}/licenses
           ${{ steps.sdk.outputs.home }}/ndk/28.2.13676358
           ${{ steps.sdk.outputs.home }}/platforms/android-36
+          ${{ steps.sdk.outputs.home }}/platforms/android-37.0
           ${{ steps.sdk.outputs.home }}/build-tools/36.0.0
     - name: Check SDK components and build JNI
       shell: bash
@@ -32,11 +33,12 @@ runs:
         bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
         tools="$ANDROID_HOME/build-tools/36.0.0"
         if [[ ! -s "$ANDROID_HOME/platforms/android-36/android.jar" ||
+              ! -s "$ANDROID_HOME/platforms/android-37.0/android.jar" ||
               ! -x "$tools/apksigner" || ! -x "$tools/zipalign" || ! -x "$tools/aapt2" ||
               ! -x "$bin/aarch64-linux-android28-clang" || ! -x "$bin/llvm-ar" || ! -x "$bin/llvm-readelf" ]]; then
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           (yes || true) | "$SDKMANAGER" --licenses >/dev/null
-          "$SDKMANAGER" 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
+          "$SDKMANAGER" 'platforms;android-36' 'platforms;android-37.0' 'build-tools;36.0.0' 'ndk;28.2.13676358'
         fi
         rustup target add aarch64-linux-android
         bash .github/scripts/android-native.sh
