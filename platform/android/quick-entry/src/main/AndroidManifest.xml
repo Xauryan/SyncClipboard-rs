@@ -1,5 +1,16 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <application>
+        <service android:name="dev.syncclip.QuickSheetTileService" android:label="远端剪贴板"
+            android:icon="@drawable/ic_quick_sheet" android:exported="true"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter><action android:name="android.service.quicksettings.action.QS_TILE" /></intent-filter>
+        </service>
+        <service android:name="dev.syncclip.PauseSyncTileService" android:label="暂停同步"
+            android:icon="@drawable/ic_pause_sync" android:exported="true"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter><action android:name="android.service.quicksettings.action.QS_TILE" /></intent-filter>
+            <meta-data android:name="android.service.quicksettings.TOGGLEABLE_TILE" android:value="true" />
+        </service>
         <service android:name="dev.syncclip.UploadTileService" android:label="上传剪贴板"
             android:icon="@android:drawable/ic_menu_upload" android:exported="true"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">

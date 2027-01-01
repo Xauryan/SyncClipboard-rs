@@ -9,15 +9,18 @@ android {
 dependencies {
     testImplementation("junit:junit:4.13.2")
     implementation(project(":rust-bridge"))
-    implementation(project(":system-integration"))
 }
 tasks.register("verifyNoCompose") {
     doLast {
-        val runtime = configurations.getByName("releaseRuntimeClasspath")
-        check(runtime.incoming.resolutionResult.allComponents.none {
-            it.moduleVersion?.group?.startsWith("androidx.compose") == true ||
-                it.moduleVersion?.name?.endsWith("-compose") == true ||
-                it.moduleVersion?.name in setOf("push-fcm", "firebase-messaging")
-        }) { "UI or messaging dependency leaked into quick-entry" }
+        for (variant in listOf("debug", "release")) for (scope in listOf("Compile", "Runtime")) {
+            val path = configurations.getByName("${variant}${scope}Classpath")
+            path.incoming.resolutionResult.allComponents.forEach {
+                val id = it.moduleVersion ?: return@forEach
+                check(!id.group.startsWith("androidx.compose") && !id.name.endsWith("-compose") &&
+                    !id.group.startsWith("top.yukonga.miuix") &&
+                    id.name !in setOf("ui-main", "push-fcm", "firebase-messaging")
+                ) { "Unexpected dependency in quick-entry ${path.name}: $id" }
+            }
+        }
     }
 }
