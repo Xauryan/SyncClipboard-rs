@@ -73,3 +73,34 @@ pub fn sweep_limited(db: &mut Connection, cas: &Cas, limit: usize) -> Result<usi
     }
     Ok(count)
 }
+
+/// Count actual CAS bytes by database identity. Temporary downloads and
+/// already missing files do not contribute to the published cache.
+pub fn cached_blobs(db: &Connection, cas: &Cas) -> Result<Vec<(BlobId, u64)>> {
+    let mut result = Vec::new();
+    let mut stmt = db.prepare("SELECT blob_id FROM blobs WHERE state=1")?;
+    for row in stmt.query_map([], |r| Ok(BlobId(r.get(0)?)))? {
+        let id = row?;
+        match cas.path(id).metadata() {
+            Ok(m) if m.is_file() => result.push((id, m.len())),
+            Ok(_) => return Err(crate::Error::State),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(result)
+}
+
+/// Detach only independent blobs. Keep shared graph nodes, active upload
+/// leases and roots retained by a snapshot. The caller owns the writer lock
+/// and checks every owner, then runs mark_in before committing.
+pub fn detach_cached(tx: &rusqlite::Transaction<'_>, id: BlobId, now: i64) -> Result<bool> {
+    Ok(tx.execute(
+        "DELETE FROM blob_roots WHERE blob_id=?1
+         AND EXISTS(SELECT 1 FROM blobs WHERE blob_id=?1 AND state=1 AND lease_expires_at<=?2)
+         AND NOT EXISTS(SELECT 1 FROM blob_edges WHERE child_id=?1 OR parent_id=?1)
+         AND NOT EXISTS(SELECT 1 FROM blob_roots WHERE blob_id=?1 AND removed_seq IS NOT NULL)
+         AND NOT EXISTS(SELECT 1 FROM snapshot_leases WHERE expires_at>?2)",
+        rusqlite::params![id.0, now],
+    )? != 0)
+}

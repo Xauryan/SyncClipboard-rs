@@ -310,3 +310,213 @@ fn retry_receipt_after_purge_snapshot_does_not_resurrect_outbox_copy() -> Result
     assert!(c.head()?.is_none());
     Ok(())
 }
+
+#[test]
+fn online_only_has_no_local_fence_history_placeholder_or_outbox() -> Result<()> {
+    use sc_core::{CaptureOrigin, files};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("profile");
+    let open = || SyncCoordinator::open(&root, SpaceId([3; 16]), Default::default(), 0);
+    let mut c = open()?;
+    let data = b"GIF89a\x01\0\x01\0content";
+    let item = files::store_bytes(&c.cas, Mime::Gif, data)?;
+    assert!(
+        c.online_only(CaptureOrigin::Screenshot, item.clone(), None, 10)
+            .is_err()
+    );
+    c.welcome(c.state()?, 10, 10, 10)?;
+    let sent = c.online_only(CaptureOrigin::Screenshot, item.clone(), None, 11)?;
+    assert!(c.history()?.is_empty());
+    assert_eq!(c.pending_count()?, 0);
+    let head = Some(sent.item_id);
+    let changes = Msg::Changes {
+        events: vec![Change {
+            encrypted: None,
+            item: Some(item),
+            item_id: sent.item_id,
+            op_id: Some(sent.op),
+            event_seq: EventSeq::try_from(1i64)?,
+            meta: Default::default(),
+        }],
+        head_rev: HeadRev(1),
+        head_item_id: head,
+        has_more: false,
+        mutation_ack: false,
+    };
+    c.changes_during(&changes, Some(&sent))?;
+    assert_eq!(c.wanted()?, None);
+    c.acknowledge_online(
+        &sent,
+        &Msg::AppendAck {
+            op_id: sent.op,
+            head_rev: HeadRev(1),
+            head_item_id: head,
+            became_head: true,
+            event_seq: EventSeq::try_from(1i64)?,
+        },
+    )?;
+    // Lose the OTP connection before its acknowledgement.
+    let Msg::Changes { mut events, .. } = event(2, "012345")? else {
+        unreachable!()
+    };
+    c.online_only(
+        CaptureOrigin::Otp,
+        events.remove(0).item.expect("text item"),
+        None,
+        12,
+    )?;
+    drop(c);
+    let mut c = open()?;
+    assert_eq!(c.pending_count()?, 0);
+    assert_eq!(c.wanted()?, None);
+    c.changes(&event(2, "fresh remote")?)?;
+    assert_eq!(c.wanted()?, c.head()?);
+    assert!(c.wanted()?.is_some());
+    Ok(())
+}
+
+#[test]
+fn lru_keeps_live_leases_shared_pending_and_head_and_recent_ignores_pins() -> Result<()> {
+    use sc_core::files;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("profile");
+    let mut c = SyncCoordinator::open(&root, SpaceId([3; 16]), Default::default(), 0)?;
+    let mut ids = Vec::new();
+    let mut items = Vec::new();
+    for n in 1..=5i64 {
+        let bytes = [n as u8; 100];
+        let item = files::store_bytes(&c.cas, Mime::File, &bytes)?;
+        let id = item.item_id();
+        let blob = BlobId::digest(&bytes);
+        c.changes(&Msg::Changes {
+            events: vec![Change {
+                item: Some(item.clone()),
+                item_id: id,
+                encrypted: None,
+                event_seq: EventSeq::try_from(n)?,
+                op_id: None,
+                meta: RecordMeta {
+                    accessed_at_ms: n,
+                    pinned: n == 1,
+                    ..Default::default()
+                },
+            }],
+            head_rev: HeadRev(n as u64),
+            head_item_id: Some(id),
+            has_more: false,
+            mutation_ack: false,
+        })?;
+        c.begin_download(blob, if n == 1 { 2_000_000 } else { 0 })?;
+        c.downloaded(id, blob)?;
+        ids.push(blob);
+        items.push(item);
+    }
+    c.queue(items[1].clone(), 0)?;
+    assert_eq!(
+        c.query(&Default::default())?.rows[0].item_id,
+        items[0].item_id()
+    );
+    let mut q = HistoryQuery {
+        recent_first: true,
+        limit: 2,
+        ..Default::default()
+    };
+    let mut seen = vec![];
+    loop {
+        let page = c.query(&q)?;
+        seen.extend(page.rows.iter().map(|r| r.accessed_at_ms));
+        q.after = page.next;
+        if q.after.is_none() {
+            break;
+        }
+    }
+    assert_eq!(seen, [5, 4, 3, 2, 1]);
+    assert_eq!(c.trim_cache(400, 2_000_000)?.bytes, 400);
+    assert!(!c.cas.path(ids[2]).exists());
+    assert_eq!(c.trim_cache(0, 2_000_000)?.bytes, 300);
+    for n in [0, 1, 4] {
+        assert!(c.cas.path(ids[n]).is_file());
+    }
+    assert_eq!(c.pending_count()?, 1);
+    assert_eq!(c.item(items[2].item_id())?, items[2]);
+    assert_eq!(c.history()?.len(), 5);
+    assert!(c.begin_download(ids[2], 2_000_000)?);
+    c.cas.put(ids[2], &[3u8; 100][..])?;
+    c.downloaded(items[2].item_id(), ids[2])?;
+    assert_eq!(c.cache_stats()?.bytes, 400);
+    Ok(())
+}
+
+#[test]
+fn provider_checks_once_before_publication_and_hashes_plaintext_even_when_sealed() -> Result<()> {
+    use sc_core::files;
+    use std::io::{Seek, Write};
+    let tmp = tempfile::tempdir()?;
+    let cas = sc_storage::Cas::new(tmp.path())?;
+    let source = |bytes: &[u8]| -> Result<std::fs::File> {
+        let mut f = tempfile::tempfile()?;
+        f.write_all(bytes)?;
+        f.rewind()?;
+        Ok(f)
+    };
+    for (kind, bytes) in [
+        ("image/png", b"".as_slice()),
+        ("application/octet-stream", b""),
+        ("image/png", b"corrupt"),
+        ("image/gif", b"GIF89a\0\0\x01\0invalid"),
+        ("image/jpeg", b"\xff\xd8\xff\xc0"),
+        ("image/webp", b"RIFF"),
+    ] {
+        for vault in [None, Some((SpaceId([1; 16]), 1))] {
+            assert!(
+                files::import_provider(&cas, source(bytes)?, kind, "test", vault, |_| panic!(
+                    "admitted invalid data"
+                ))
+                .is_err()
+            );
+        }
+    }
+    assert_eq!(std::fs::read_dir(tmp.path().join("blobs"))?.count(), 0);
+    for (kind, header) in [
+        (Mime::Png, &include_bytes!("../../../tests/4k.png")[..32]),
+        (Mime::Gif, b"GIF89a\x01\0\x02\0"),
+        (
+            Mime::Jpeg,
+            b"\xff\xd8\xff\xc0\0\x0b\x08\0\x01\0\x01\x01\x01\x11\0",
+        ),
+        (Mime::Webp, b"RIFF\0\0\0\0WEBPVP8L\x05\0\0\0\x2f\0\0\0\0"),
+    ] {
+        let bytes = [header, &b"never-store-this-plaintext".repeat(11000)].concat();
+        let digest = BlobId::digest(&bytes);
+        let mut checks = 0;
+        let (item, key) = files::import_provider(
+            &cas,
+            source(&bytes)?,
+            kind.as_str(),
+            "test",
+            Some((SpaceId([1; 16]), 1)),
+            |h| {
+                checks += 1;
+                assert_eq!(h, digest.0);
+                true
+            },
+        )?
+        .expect("valid image");
+        assert_eq!(checks, 1);
+        assert_eq!(item.representations[0].mime, kind);
+        let Payload::BlobRef { id, size } = item.representations[0].payload else {
+            panic!("expected blob")
+        };
+        assert_ne!(id, digest);
+        assert!(!cas.path(digest).exists());
+        assert!(
+            !std::fs::read(cas.path(id))?
+                .windows(12)
+                .any(|w| w == b"never-store-")
+        );
+        let mut plain = Vec::new();
+        key.expect("key").decrypt(cas.open(id)?, &mut plain, size)?;
+        assert_eq!(plain, bytes);
+    }
+    Ok(())
+}

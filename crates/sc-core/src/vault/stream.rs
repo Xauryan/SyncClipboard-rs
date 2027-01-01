@@ -107,6 +107,9 @@ struct Encrypt<'a, R> {
 
 impl<R: Read> Read for Encrypt<'_, R> {
     fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
         if self.pos == self.end {
             if self.last {
                 return Ok(0);

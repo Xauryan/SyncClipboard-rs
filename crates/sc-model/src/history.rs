@@ -52,6 +52,9 @@ pub struct HistoryQuery {
     pub filter: HistoryFilter,
     pub after: Option<HistoryCursor>,
     pub limit: u16,
+    /// Ignore pin priority, including when resuming from a cursor.
+    #[serde(default)]
+    pub recent_first: bool,
 }
 
 impl Default for HistoryQuery {
@@ -61,6 +64,7 @@ impl Default for HistoryQuery {
             filter: HistoryFilter::default(),
             after: None,
             limit: 50,
+            recent_first: false,
         }
     }
 }

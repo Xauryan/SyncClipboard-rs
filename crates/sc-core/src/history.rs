@@ -278,9 +278,13 @@ impl SyncCoordinator {
         let mut sql=String::from("SELECT i.item_id,i.record_rev,i.kind,i.preview,i.title,i.starred,i.pinned,i.deleted,i.accessed_at_ms,i.rowid,i.is_link,i.is_tree,i.size_bytes
             FROM client_items i WHERE i.space_id=? AND i.deleted=?");
         if let Some(c) = q.after {
-            sql.push_str(" AND (i.pinned,i.accessed_at_ms,i.item_id)<(?,?,?)");
+            if q.recent_first {
+                sql.push_str(" AND (i.accessed_at_ms,i.item_id)<(?,?)");
+            } else {
+                sql.push_str(" AND (i.pinned,i.accessed_at_ms,i.item_id)<(?,?,?)");
+                args.push(Value::Integer(c.pinned.into()));
+            }
             args.extend([
-                Value::Integer(c.pinned.into()),
                 Value::Integer(c.accessed_at_ms),
                 Value::Blob(c.item_id.0.to_vec()),
             ]);
@@ -305,7 +309,11 @@ impl SyncCoordinator {
             args.push(Value::Text(format!("\"{}\"", term.replace('"', "\"\""))));
             args.push(Value::Text(term.clone()));
         }
-        sql.push_str(" ORDER BY i.pinned DESC,i.accessed_at_ms DESC,i.item_id DESC LIMIT ?");
+        sql.push_str(if q.recent_first {
+            " ORDER BY i.accessed_at_ms DESC,i.item_id DESC LIMIT ?"
+        } else {
+            " ORDER BY i.pinned DESC,i.accessed_at_ms DESC,i.item_id DESC LIMIT ?"
+        });
         let budget = if short { 512 } else { usize::from(q.limit) };
         args.push(Value::Integer(budget as i64 + 1));
         let mut stmt = self.db.prepare_cached(&sql)?;
@@ -395,6 +403,7 @@ impl SyncCoordinator {
         }
         let item = self.item(owner)?;
         if !matches!(text_blob(&item),Some((id,_)) if id==blob) {
+            self.db.execute("UPDATE client_space_state SET history_revision=history_revision+1 WHERE space_id=?",[self.space.0])?;
             return Ok(());
         }
         let text = text(&item, &self.cas);

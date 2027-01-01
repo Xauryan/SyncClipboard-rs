@@ -1,5 +1,7 @@
 //! Single writer for local copies, durable cursors and clipboard write decisions.
 //! Clocks and the transport are supplied by the runtime.
+mod cache;
+pub use cache::{ANDROID_CAS_MAX_BYTES, CacheStats, DESKTOP_CAS_MAX_BYTES};
 pub mod files;
 mod history;
 pub mod tree;
@@ -123,12 +125,37 @@ pub enum Notice {
     LostHead,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CaptureOrigin {
+    Clipboard,
+    Share,
+    Screenshot,
+    Otp,
+    ManualUpload,
+}
+
+impl CaptureOrigin {
+    pub fn online_only(self) -> bool {
+        matches!(self, Self::Screenshot | Self::Otp)
+    }
+}
+
+/// Owned by the live connection only. There is deliberately no outbox row,
+/// durable history placeholder, or local clipboard fence to recover.
+pub struct OnlineOnly {
+    pub op: OpId,
+    pub item_id: ItemId,
+    pub blob: Option<BlobId>,
+    pub message: Msg,
+}
+
 pub struct SyncCoordinator {
     db: Connection,
     pub vault: Option<vault::Vault>,
     pub cas: Cas,
     pub space: SpaceId,
     pub policy: ContentPolicy,
+    pub cas_max_bytes: u64,
     local_fence: Option<OpId>,
     receipt: Option<(u64, BlobId)>,
     writes: u64,
@@ -197,6 +224,7 @@ impl SyncCoordinator {
             cas,
             space,
             policy,
+            cas_max_bytes: DESKTOP_CAS_MAX_BYTES,
             local_fence,
             receipt: None,
             writes: 0,
@@ -357,6 +385,99 @@ impl SyncCoordinator {
                 .last()
                 .ok_or_else(|| anyhow::anyhow!("empty graph"))?,
         )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn online_only(
+        &mut self,
+        origin: CaptureOrigin,
+        item: ClipItem,
+        stream: Option<vault::StreamKey>,
+        now: i64,
+    ) -> Result<OnlineOnly> {
+        ensure!(self.offline_since.is_none(), "online connection required");
+        let blob = match (origin, item.representations.as_slice()) {
+            (
+                CaptureOrigin::Screenshot,
+                [
+                    Representation {
+                        mime,
+                        payload: Payload::BlobRef { id, size },
+                    },
+                ],
+            ) if mime.compressed_media() && (1..=20 * 1024 * 1024).contains(size) => Some(*id),
+            (
+                CaptureOrigin::Otp,
+                [
+                    Representation {
+                        mime: Mime::Text,
+                        payload: Payload::Inline(bytes),
+                    },
+                ],
+            ) if bytes.len() <= INLINE_LIMIT
+                && self.policy.allows(std::str::from_utf8(bytes)?, false) =>
+            {
+                None
+            }
+            _ => anyhow::bail!("unexpected transient capture"),
+        };
+        let mut op = OpId([0; 16]);
+        getrandom::fill(&mut op.0)?;
+        let client_ts_ms = now.saturating_add(self.clock_delta);
+        let (item_id, message) = if let Some(v) = &self.vault {
+            let envelope = v.encrypt(op, &item, stream.as_ref())?;
+            (
+                envelope.item_id(),
+                Msg::AppendEncrypted {
+                    envelope,
+                    client_ts_ms,
+                    is_live: true,
+                },
+            )
+        } else {
+            (
+                item.item_id(),
+                Msg::AppendClip {
+                    op_id: op,
+                    item,
+                    client_ts_ms,
+                    is_live: true,
+                },
+            )
+        };
+        message.encode()?;
+        if let Some(id) = blob {
+            // Unacknowledged ciphertext is collectible after the upload lease.
+            let tx = self.db.transaction()?;
+            sc_storage::begin_upload(&tx, id, now / 1000)?;
+            sc_storage::seal_in(&tx, id, &[])?;
+            tx.commit()?;
+        }
+        Ok(OnlineOnly {
+            op,
+            item_id,
+            blob,
+            message,
+        })
+    }
+
+    pub fn acknowledge_online(&mut self, sent: &OnlineOnly, ack: &Msg) -> Result<()> {
+        let Msg::AppendAck {
+            op_id,
+            head_rev,
+            head_item_id,
+            ..
+        } = ack
+        else {
+            anyhow::bail!("expected AppendAck")
+        };
+        ensure!(*op_id == sent.op, "unexpected online receipt");
+        let tx = self.db.transaction()?;
+        if let Some(id) = sent.blob {
+            sc_storage::add_root(&tx, &sent.item_id.0, id)?;
+        }
+        set_head(&tx, self.space, *head_rev, *head_item_id, false)?;
         tx.commit()?;
         Ok(())
     }
@@ -577,6 +698,10 @@ impl SyncCoordinator {
     }
 
     pub fn changes(&mut self, message: &Msg) -> Result<()> {
+        self.changes_during(message, None)
+    }
+
+    pub fn changes_during(&mut self, message: &Msg, online: Option<&OnlineOnly>) -> Result<()> {
         let Msg::Changes {
             events,
             head_rev,
@@ -615,7 +740,11 @@ impl SyncCoordinator {
                 self.space,
                 *head_rev,
                 *head_item_id,
-                self.local_fence.is_none(),
+                self.local_fence.is_none()
+                    && !online.is_some_and(|sent| {
+                        Some(sent.item_id) == *head_item_id
+                            && events.iter().any(|e| e.op_id == Some(sent.op))
+                    }),
             )?;
         }
         tx.commit()?;
@@ -772,5 +901,9 @@ pub fn collect(path: &Path, cas: &Cas, now: i64) -> Result<()> {
     tx.commit()?;
     sc_storage::sweep_limited(&mut db, cas, 500)?;
     Ok(())
+}
+pub fn collect_with_quota(path: &Path, cas: &Cas, now: i64, cas_max_bytes: u64) -> Result<()> {
+    let mut db = sc_storage::open(path)?;
+    cache::trim(&mut db, cas, cas_max_bytes, now)
 }
 pub mod cf_html;

@@ -193,31 +193,92 @@ pub fn save_file(
 
 /// Import a detached provider stream, including pipes without a known length.
 pub fn import_stream(cas: &Cas, file: File, mime: &str, name: &str) -> Result<ClipItem> {
-    check_name(name)?;
-    let mime = mime
-        .parse::<Mime>()
-        .ok()
-        .filter(|m| m.compressed_media())
-        .unwrap_or(Mime::File);
-    let mut input = ProviderStream {
-        file,
-        mime,
-        size: 0,
-        header: Vec::new(),
-    };
-    let id = cas.import(&mut input)?;
-    Ok(blob_item(mime, id, input.size, Some(name.into())))
+    Ok(import_provider(cas, file, mime, name, None, |_| true)?
+        .context("provider rejected")?
+        .0)
 }
 
-struct ProviderStream {
+/// Admission is decided at verified EOF, before CAS publication. A duplicate
+/// drops the private part, including when encryption used a fresh random DEK.
+pub fn import_provider(
+    cas: &Cas,
+    file: File,
+    mime: &str,
+    name: &str,
+    vault: Option<(sc_model::SpaceId, u32)>,
+    mut admit: impl FnMut([u8; 32]) -> bool,
+) -> Result<Option<(ClipItem, Option<crate::vault::StreamKey>)>> {
+    check_name(name)?;
+    let mut input = ProviderStream::new(file, mime, true, &mut admit)?;
+    let result = match vault {
+        Some((space, epoch)) => crate::vault::StreamKey::import(space, epoch, cas, &mut input)
+            .map(|(key, id, _)| (id, Some(key))),
+        None => cas
+            .import(&mut input)
+            .map(|id| (id, None))
+            .map_err(Into::into),
+    };
+    if input.duplicate {
+        return Ok(None);
+    }
+    let (id, key) = result?;
+    Ok(Some((
+        blob_item(input.mime, id, input.size, Some(name.into())),
+        key,
+    )))
+}
+
+struct ProviderStream<'a> {
     file: File,
     mime: Mime,
     size: u64,
-    header: Vec<u8>,
+    reject_empty: bool,
+    header: zeroize::Zeroizing<Vec<u8>>,
+    digest: blake3::Hasher,
+    admit: &'a mut dyn FnMut([u8; 32]) -> bool,
+    duplicate: bool,
 }
 
-impl Read for ProviderStream {
+impl<'a> ProviderStream<'a> {
+    fn new(
+        file: File,
+        mime: &str,
+        reject_empty: bool,
+        admit: &'a mut dyn FnMut([u8; 32]) -> bool,
+    ) -> Result<Self> {
+        let kind = mime
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let mime = kind
+            .parse::<Mime>()
+            .ok()
+            .filter(|m| m.compressed_media())
+            .unwrap_or(Mime::File);
+        ensure!(
+            !kind.starts_with("image/") || mime.compressed_media(),
+            "unsupported image type"
+        );
+        Ok(Self {
+            file,
+            mime,
+            size: 0,
+            reject_empty,
+            header: Default::default(),
+            digest: blake3::Hasher::new(),
+            admit,
+            duplicate: false,
+        })
+    }
+}
+
+impl Read for ProviderStream<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         let n = self.file.read(buf)?;
         self.size += n as u64;
         let media = self.mime.compressed_media();
@@ -230,16 +291,29 @@ impl Read for ProviderStream {
         {
             return Err(io::ErrorKind::FileTooLarge.into());
         }
+        if n == 0 && self.reject_empty && self.size == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "empty provider",
+            ));
+        }
         if media {
             let cap = if self.mime == Mime::Jpeg {
                 sc_model::JPEG_HEADER_LIMIT
             } else {
                 32
             };
-            self.header
-                .extend_from_slice(&buf[..n.min(cap - self.header.len())]);
-            if n == 0 && image_size(self.mime, &self.header).is_none() {
+            let remaining = cap - self.header.len();
+            self.header.extend_from_slice(&buf[..n.min(remaining)]);
+            if (n == 0 || (remaining != 0 && self.header.len() == cap))
+                && image_size(self.mime, &self.header).is_none()
+            {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid image"));
+            }
+            self.digest.update(&buf[..n]);
+            if n == 0 && !(self.admit)(self.digest.finalize().into()) {
+                self.duplicate = true;
+                return Err(io::ErrorKind::AlreadyExists.into());
             }
         }
         Ok(n)
