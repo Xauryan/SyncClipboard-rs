@@ -4,12 +4,12 @@ mod database;
 mod gc;
 mod lease;
 
-pub use cas::{Cas, Transfer};
+pub use cas::{BlobLease, Cas, Transfer};
 pub use database::{
-    UPLOAD_TTL_SECS, Upload, add_root, begin_upload, open, remove_root, remove_roots, seal,
-    seal_in, seal_manifest_in,
+    UPLOAD_TTL_SECS, Upload, add_root, begin_upload, open, release_root_upload, remove_root,
+    remove_roots, seal, seal_in, seal_manifest_in,
 };
-pub use gc::{cached_blobs, detach_cached, mark, mark_in, sweep, sweep_limited};
+pub use gc::{cached_blobs, detach_cached, mark, mark_client_in, mark_in, sweep, sweep_limited};
 pub use lease::SnapshotLease;
 
 pub type Result<T> = std::result::Result<T, Error>;

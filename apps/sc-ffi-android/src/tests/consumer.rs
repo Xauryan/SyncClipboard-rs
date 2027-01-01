@@ -392,13 +392,43 @@ fn controls_batch_pause_and_one_shot() -> Result<()> {
             .is_err()
     );
     sync::once(5000, None)?;
+    submit_text("surviving row".into())?;
+    await_pending()?;
+    sync::once(5000, None)?;
+    let engine = active()?;
+    let stale = engine
+        .runtime
+        .block_on(engine.client.query(Default::default()))?;
+    assert_eq!(stale.rows.len(), 3);
     request(json!({"BatchPatch":{"item_ids":ids,"patch":{"deleted":true}}}))?;
     assert_eq!(rows(json!({"deleted":true}))?.len(), 2);
     request(json!({"PurgeItems":ids}))?;
+    let recent = engine
+        .runtime
+        .block_on(ui::recent_snapshot(&engine, stale))?;
+    assert_eq!(
+        recent["RecentItems"]
+            .as_array()
+            .expect("surviving row")
+            .len(),
+        1
+    );
+    assert_eq!(recent["RecentItems"][0]["preview"], "surviving row");
+    drop(engine);
     assert!(rows(json!({"deleted":true}))?.is_empty());
     command(Command::Network(false))?;
     submit_text("durable".into())?;
+    command(Command::Screen(false))?;
     stop()?;
+    assert!(!ENGINE.lock().expect("engine").environment.screen_on);
+    assert!(
+        sync::once(500, None).is_err(),
+        "legacy network signal must survive stop"
+    );
+    sync::environment(sync::EnvState {
+        screen_on: false,
+        ..Default::default()
+    })?;
     sync::once(5000, None)?;
     assert!(active().is_err());
     let transport = sc_client::Transport::new(other)?;
@@ -741,5 +771,144 @@ fn cancelled_fetch_jobs_release_only_the_last_http_consumer() -> Result<()> {
     })?;
     assert!(!sc_android_cancel_media_fetch(second));
     stop()?;
+    rt.block_on(server.shutdown())
+}
+
+#[test]
+fn user_media_actions_bypass_environment_gates_but_not_manual_pause() -> Result<()> {
+    use std::io::Seek;
+    let _serial = ENGINE_TEST.lock().expect("engine");
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let rt = runtime()?;
+    let server = rt.block_on(sc_server::run_server(
+        dir.join("server"),
+        "127.0.0.1:0".parse()?,
+    ))?;
+    let pair = || rt.block_on(server.pairing_uri(&server.address.to_string()));
+    init(dir.join("android").display().to_string(), pair()?)?;
+    request(json!({"UpdateMobilePolicy":{"auto_download_max_bytes":0,"pause_on_metered":true}}))?;
+    start()?;
+    let engine = active()?;
+    let credentials = rt.block_on(sc_client::pair(&pair()?, "sender"))?;
+    let sender = {
+        let _guard = rt.enter();
+        Client::start(&dir.join("sender"), credentials, Default::default())?
+    };
+    wait(|| engine.client.status.borrow().online && sender.status.borrow().online)?;
+    let share = |bytes: &[u8]| -> Result<()> {
+        let mut f = tempfile::tempfile()?;
+        f.write_all(bytes)?;
+        f.rewind()?;
+        submit_fd(f, "image/heic".into(), "shared.heic".into())
+    };
+    for (metered, saver) in [(false, true), (true, false)] {
+        let before = engine.client.status.borrow().cursor.get();
+        let bytes = if saver {
+            b"GIF89a\x02\0\x02\0battery".as_slice()
+        } else {
+            b"GIF89a\x02\0\x02\0metered"
+        };
+        rt.block_on(sender.request(Command::Image(sc_core::Image {
+            mime: Mime::Gif,
+            bytes: bytes.into(),
+        })))?;
+        wait(|| engine.client.status.borrow().cursor.get() == before + 1)?;
+        let row = request(json!({"RecentItems":1}))?["RecentItems"][0].clone();
+        assert_eq!(row["cached"], false);
+        let id = row["item_id"].as_str().context("image id")?;
+        rt.block_on(sender.request(Command::Push("foreground read".into())))?;
+        wait(|| engine.client.status.borrow().cursor.get() == before + 2)?;
+        let text_id = hex::encode(engine.client.status.borrow().head.context("text")?.0);
+        assert!(sc_android_on_environment_changed(
+            true, metered, true, saver
+        ));
+        wait(|| !engine.client.status.borrow().online)?;
+        assert!(sync::once(500, None).is_err());
+        assert!(submit_otp("012345".into()).is_err());
+        assert_eq!(
+            request(json!({"ReadItemText":text_id}))?["Text"],
+            "foreground read"
+        );
+        assert_eq!(request(json!("PullAndApply"))?["Text"], "foreground read");
+        let job = fetch::start(id)?;
+        let done: Value = serde_json::from_str(&fetch::wait(job, 3000)?)?;
+        assert_eq!(done["state"], "complete");
+        assert_eq!(&**image_bytes(id)?, bytes);
+        assert_fd_export(id, bytes)?;
+        assert!(!engine.client.status.borrow().online);
+        request(json!({"Pause":i64::MAX}))?;
+        assert!(fetch::start(id).is_err());
+        assert!(image_bytes(id).is_err());
+        assert!(media::image_share(id).is_err());
+        assert!(media::export_blob_to_fd(tempfile::tempfile()?, id).is_err());
+        assert!(export_blob_to_path(id.into(), dir.join("paused").display().to_string()).is_err());
+        assert!(request(json!({"ReadItemText":text_id})).is_err());
+        assert!(request(json!("PullAndApply")).is_err());
+        assert!(pull_text().is_err());
+        assert!(share(bytes).is_err());
+        assert_eq!(engine.client.status.borrow().pending, 0);
+        request(json!("Resume"))?;
+        share(bytes)?;
+        wait(|| sender.status.borrow().cursor.get() == before + 3)?;
+        wait(|| {
+            engine.client.status.borrow().pending == 0 && !engine.client.status.borrow().online
+        })?;
+        assert!(sync::once(500, None).is_err());
+        assert!(sc_android_on_environment_changed(true, false, true, false));
+        wait(|| {
+            engine.client.status.borrow().online
+                && engine.client.status.borrow().cursor.get() == before + 3
+        })?;
+    }
+    stop()?;
+    rt.block_on(server.shutdown())
+}
+
+#[test]
+fn cold_wake_has_no_persistent_socket_or_screen_timer() -> Result<()> {
+    let _serial = ENGINE_TEST.lock().expect("engine");
+    let tmp = tempfile::tempdir()?;
+    let rt = runtime()?;
+    let server = rt.block_on(sc_server::run_server(
+        tmp.path().join("server"),
+        "127.0.0.1:0".parse()?,
+    ))?;
+    let home = tmp.path().join("profile");
+    init(
+        home.display().to_string(),
+        rt.block_on(server.pairing_uri(&server.address.to_string()))?,
+    )?;
+    sync::environment(sync::EnvState {
+        screen_on: false,
+        metered: true,
+        ..Default::default()
+    })?;
+    request(json!({"UpdateMobilePolicy":{"cas_max_bytes":1000,"screen_off_disconnect_secs":30}}))?;
+    let borrowed = Running::load(None, Startup::Borrowed)?;
+    assert!(borrowed.timer.lock().expect("timer").is_none());
+    assert_eq!(
+        borrowed
+            .runtime
+            .block_on(borrowed.client.cache_stats())?
+            .cas_max_bytes,
+        1000
+    );
+    assert!(!borrowed.client.status.borrow().online);
+    borrowed
+        .runtime
+        .block_on(borrowed.client.sync_once(Duration::from_secs(3)))?;
+    let mut status = borrowed.client.status.clone();
+    borrowed.runtime.block_on(async {
+        drop(tokio::time::timeout(Duration::from_secs(2), status.wait_for(|s| !s.online)).await??);
+        Ok::<_, anyhow::Error>(())
+    })?;
+    assert!(borrowed.timer.lock().expect("timer").is_none());
+    borrowed.retire();
+    assert!(*borrowed.stopped.borrow());
+    assert!(status.has_changed().is_err());
+    drop(borrowed);
+    sync::once(3000, None)?;
+    assert!(active().is_err());
     rt.block_on(server.shutdown())
 }

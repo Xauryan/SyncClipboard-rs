@@ -106,8 +106,12 @@ impl Gate {
         })
     }
 
+    pub fn manual(&self) -> bool {
+        self.until > now()
+    }
+
     pub fn reason(&self) -> Option<&'static str> {
-        if self.until > now() {
+        if self.manual() {
             Some("manual")
         } else if self.env.battery_saver && self.policy.pause_on_battery_saver {
             Some("battery_saver")
@@ -145,17 +149,21 @@ impl Gate {
         }
     }
 
+    pub fn mobile(&self, network: bool, screen: bool) -> Command {
+        Command::Mobile {
+            policy: sc_client::MediaPolicy {
+                max_auto_download_bytes: if self.paused() { 0 } else { self.auto_limit() },
+            },
+            e2ee_auto_write_images: self.policy.e2ee_auto_write_images,
+            network,
+            screen,
+            cas_max_bytes: self.policy.cas_max_bytes,
+        }
+    }
+
     async fn apply(&self, client: &Client) -> Result<()> {
         client
-            .request(Command::Mobile {
-                policy: sc_client::MediaPolicy {
-                    max_auto_download_bytes: self.auto_limit(),
-                },
-                e2ee_auto_write_images: self.policy.e2ee_auto_write_images,
-                network: self.can_sync(),
-                screen: self.screen_delay() != Some(Duration::ZERO),
-                cas_max_bytes: self.policy.cas_max_bytes,
-            })
+            .request(self.mobile(self.can_sync(), self.screen_delay() != Some(Duration::ZERO)))
             .await?;
         Ok(())
     }
@@ -174,15 +182,13 @@ impl Gate {
 pub(super) fn environment(env: EnvState) -> Result<()> {
     let running = {
         let mut state = ENGINE.lock().expect("engine");
-        state.environment = env;
-        state.running.clone()
+        let Some(engine) = state.running.clone() else {
+            state.environment = env;
+            return Ok(());
+        };
+        engine
     };
-    if let Some(engine) = running {
-        let mut gate = engine.gate.blocking_lock();
-        gate.set_environment(env);
-        engine.apply_gate(&gate)?;
-    }
-    Ok(())
+    running.update_environment(|value| *value = env)
 }
 
 pub(super) fn update_policy(value: &Value) -> Result<()> {
@@ -201,6 +207,32 @@ pub(super) fn update_policy(value: &Value) -> Result<()> {
 }
 
 impl Running {
+    pub fn check_foreground(&self) -> Result<()> {
+        ensure!(!self.gate.blocking_lock().manual(), "manually paused");
+        ensure!(!*self.stopped.borrow(), "engine stopped");
+        Ok(())
+    }
+
+    // Legacy one-field notifications and the combined API update the same
+    // process snapshot so a subsequent cold wake sees the latest environment.
+    fn update_environment(&self, update: impl FnOnce(&mut EnvState)) -> Result<()> {
+        let mut gate = self.gate.blocking_lock();
+        let env = {
+            let mut state = ENGINE.lock().expect("engine");
+            ensure!(
+                state
+                    .running
+                    .as_deref()
+                    .is_some_and(|engine| std::ptr::eq(engine, self)),
+                "engine stopped"
+            );
+            update(&mut state.environment);
+            state.environment
+        };
+        gate.set_environment(env);
+        self.apply_gate(&gate)
+    }
+
     pub fn pause_until(&self) -> i64 {
         let until = self.gate.blocking_lock().until;
         if until > now() { until } else { 0 }
@@ -212,6 +244,9 @@ impl Running {
         ensure!(!*self.stopped.borrow(), "engine stopped");
         atomic_write(&self.home, "pause", until.to_string().as_bytes())?;
         gate.until = until;
+        if gate.manual() {
+            self.fetch_jobs.lock().expect("fetch jobs").clear();
+        }
         self.apply_gate(&gate)
     }
 
@@ -219,11 +254,12 @@ impl Running {
     // cannot restart screen-off grace or overwrite the durable manual pause.
     pub fn apply_gate(&self, state: &Gate) -> Result<()> {
         ensure!(!*self.stopped.borrow(), "engine stopped");
-        let mut timer = self.timer.lock().expect("gate timer");
-        if let Some(old) = timer.take() {
+        if let Some(old) = self.timer.lock().expect("gate timer").take() {
             old.abort();
         }
         self.runtime.block_on(state.apply(&self.client))?;
+        let mut timer = self.timer.lock().expect("gate timer");
+        ensure!(!*self.stopped.borrow(), "engine stopped");
         if let Some(mut delay) = state.timer() {
             let gate = self.gate.clone();
             let client = self.client.clone();
@@ -264,21 +300,26 @@ impl Running {
         let gate = self.gate.blocking_lock();
         self.runtime
             .block_on(self.client.request(Command::Network(false)))?;
-        let mut state = ENGINE.lock().expect("engine");
-        ensure!(
-            state
-                .running
-                .as_deref()
-                .is_some_and(|current| std::ptr::eq(current, self)),
-            "engine stopped during recovery"
-        );
-        state.running = Some(Arc::new(Self::from_client(
+        let next = Arc::new(Self::from_client(
             self.home.clone(),
             self.unlocked.clone(),
             client,
             gate.clone(),
             runtime,
-        )?));
+            Startup::Persistent,
+        )?);
+        {
+            let mut state = ENGINE.lock().expect("engine");
+            ensure!(
+                state
+                    .running
+                    .as_deref()
+                    .is_some_and(|current| std::ptr::eq(current, self)),
+                "engine stopped during recovery"
+            );
+            state.running = Some(next);
+        }
+        drop(gate);
         self.retire();
         Ok(())
     }
@@ -291,20 +332,40 @@ impl Running {
     }
 
     pub fn run(&self, command: Command) -> Result<String> {
-        let mut gate = self.gate.blocking_lock();
-        ensure!(!*self.stopped.borrow(), "engine stopped");
-        let mut env = gate.env;
         match command {
-            Command::Network(on) => env.net_available = on,
-            Command::Screen(on) => env.screen_on = on,
+            Command::Network(on) => self.update_environment(|env| env.net_available = on)?,
+            Command::Screen(on) => self.update_environment(|env| env.screen_on = on)?,
+            Command::SubmitFile(..)
+            | Command::SubmitProvider(
+                _,
+                _,
+                _,
+                sc_core::CaptureOrigin::Share | sc_core::CaptureOrigin::ManualUpload,
+            ) => {
+                self.check_foreground()?;
+                let result = self.runtime.block_on(self.client.request(command))?;
+                // Share acknowledges the durable outbox immediately. A user
+                // action may borrow a connection while background sync sleeps.
+                let gate = self.gate.clone();
+                let client = self.client.clone();
+                self.runtime.spawn(async move {
+                    let state = gate.lock().await;
+                    if state.env.net_available && !state.manual() && state.reason().is_some() {
+                        drop(state);
+                        let _ = client.sync_once(Duration::from_secs(30)).await;
+                    }
+                });
+                return Ok(result);
+            }
             _ => {
-                ensure!(!gate.paused(), "synchronization paused");
-                drop(gate);
+                ensure!(!*self.stopped.borrow(), "engine stopped");
+                ensure!(
+                    !self.gate.blocking_lock().paused(),
+                    "synchronization paused"
+                );
                 return self.runtime.block_on(self.client.request(command));
             }
         }
-        gate.set_environment(env);
-        self.apply_gate(&gate)?;
         Ok(String::new())
     }
 
@@ -328,8 +389,9 @@ pub(super) fn once(timeout_ms: i32, os: Option<&dyn OsKeystore>) -> Result<()> {
         return engine.catch_up(budget);
     }
     ensure!(Gate::load(&home()?)?.can_sync(), "paused or offline");
-    let engine = Running::load(os)?;
+    let engine = Running::load(os, Startup::Borrowed)?;
     let result = engine.catch_up(budget.saturating_sub(start.elapsed()));
+    engine.retire();
     engine
         .runtime
         .shutdown_timeout(budget.saturating_sub(start.elapsed()));

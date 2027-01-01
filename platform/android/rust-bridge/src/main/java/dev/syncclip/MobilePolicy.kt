@@ -74,8 +74,16 @@ data class MobilePolicy(
             return if (file.exists()) file.readText().trim().toLong() else 0
         }
 
+        internal fun canSyncOnce(home: File, allowed: (Long) -> Boolean): Boolean {
+            if (File(home, "locked").exists()) return false
+            if (!File(home, "device").isFile && !File(home, "vault").isFile) return false
+            return allowed(pauseUntilMs(home))
+        }
+
         fun canSyncOnce(context: Context): Boolean = runCatching {
-            load(context).allowsSyncOnce(EnvState.current(context), pauseUntilMs(ProfileStore(context).active().home))
+            canSyncOnce(ProfileStore(context).active().home) { until ->
+                load(context).allowsSyncOnce(EnvState.current(context), until)
+            }
         }.getOrDefault(false)
     }
 }

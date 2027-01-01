@@ -23,18 +23,21 @@ impl Drop for Job {
 }
 
 pub(super) fn start(item: &str) -> Result<i64> {
-    let engine = active()?;
+    let engine = foreground()?;
     let owner = media::owner(&engine, item)?;
-    ensure!(!engine.gate.blocking_lock().paused(), "paused");
+    let fetch = engine
+        .runtime
+        .block_on(engine.client.start_media_fetch(owner))?;
+    // Gate -> jobs is also the order used by manual pause. Never retain
+    // the registry lock while waiting for the client actor.
+    let gate = engine.gate.blocking_lock();
+    ensure!(!gate.manual(), "manually paused");
     let mut jobs = engine.fetch_jobs.lock().expect("fetch jobs");
     ensure!(!*engine.stopped.borrow(), "engine stopped");
     if jobs.len() >= 64 {
         jobs.retain(|_, job| !job.task.is_finished());
     }
     ensure!(jobs.len() < 64, "too many transfers");
-    let fetch = engine
-        .runtime
-        .block_on(engine.client.start_media_fetch(owner))?;
     let (send, state) = watch::channel("running");
     let progress = fetch.progress.clone();
     let total = fetch.total;

@@ -147,6 +147,7 @@ pub struct OnlineOnly {
     pub item_id: ItemId,
     pub blob: Option<BlobId>,
     pub message: Msg,
+    _lease: Option<sc_storage::BlobLease>,
 }
 
 pub struct SyncCoordinator {
@@ -157,6 +158,9 @@ pub struct SyncCoordinator {
     pub policy: ContentPolicy,
     pub cas_max_bytes: u64,
     local_fence: Option<OpId>,
+    // An early replay page can carry the local operation while a later
+    // page supplies the authoritative Head. Never restore this on restart.
+    replay_online: Option<(OpId, ItemId)>,
     receipt: Option<(u64, BlobId)>,
     writes: u64,
     offline_since: Option<i64>,
@@ -226,6 +230,7 @@ impl SyncCoordinator {
             policy,
             cas_max_bytes: DESKTOP_CAS_MAX_BYTES,
             local_fence,
+            replay_online: None,
             receipt: None,
             writes: 0,
             offline_since: Some(now),
@@ -275,6 +280,7 @@ impl SyncCoordinator {
     }
 
     pub fn disconnected(&mut self, now: i64) {
+        self.replay_online = None;
         self.offline_since.get_or_insert(now);
     }
 
@@ -459,6 +465,7 @@ impl SyncCoordinator {
             item_id,
             blob,
             message,
+            _lease: blob.map(|id| self.cas.read_lease(id)),
         })
     }
 
@@ -467,6 +474,7 @@ impl SyncCoordinator {
             op_id,
             head_rev,
             head_item_id,
+            became_head,
             ..
         } = ack
         else {
@@ -476,9 +484,18 @@ impl SyncCoordinator {
         let tx = self.db.transaction()?;
         if let Some(id) = sent.blob {
             sc_storage::add_root(&tx, &sent.item_id.0, id)?;
+            sc_storage::release_root_upload(&tx, &sent.item_id.0)?;
         }
-        set_head(&tx, self.space, *head_rev, *head_item_id, false)?;
+        // A losing receipt names another device's Head. Only Changes can
+        // install that item and request the corresponding clipboard write.
+        let own_head = *became_head && *head_item_id == Some(sent.item_id);
+        if own_head {
+            set_head(&tx, self.space, *head_rev, *head_item_id, false)?;
+        }
         tx.commit()?;
+        if !own_head && self.replay_online.is_some_and(|(op, _)| op == sent.op) {
+            self.replay_online = None;
+        }
         Ok(())
     }
 
@@ -670,6 +687,7 @@ impl SyncCoordinator {
             params![self.space.0, op_id.0],
             |r| Ok((r.get::<_, bool>(0)?, ItemId(r.get(1)?))),
         )?;
+        sc_storage::release_root_upload(&tx, &id.0)?;
         // A lost acknowledgement can be retried after a snapshot that no
         // longer contains the purged copy. Discard only its outbox placeholder.
         if self.vault.is_none()
@@ -734,20 +752,27 @@ impl SyncCoordinator {
             "UPDATE client_space_state SET history_revision=history_revision+(event_seq<>?1),event_seq=?1 WHERE space_id=?2",
             params![cursor.get(), self.space.0],
         )?;
+        let seen = online
+            .filter(|sent| {
+                events
+                    .iter()
+                    .any(|e| e.op_id == Some(sent.op) && e.item_id == sent.item_id)
+            })
+            .map(|sent| (sent.op, sent.item_id))
+            .or(self.replay_online);
         if !has_more {
+            let own_head = online.is_some_and(|sent| Some(sent.item_id) == *head_item_id)
+                || seen.is_some_and(|(_, id)| Some(id) == *head_item_id);
             set_head(
                 &tx,
                 self.space,
                 *head_rev,
                 *head_item_id,
-                self.local_fence.is_none()
-                    && !online.is_some_and(|sent| {
-                        Some(sent.item_id) == *head_item_id
-                            && events.iter().any(|e| e.op_id == Some(sent.op))
-                    }),
+                self.local_fence.is_none() && !own_head,
             )?;
         }
         tx.commit()?;
+        self.replay_online = if *has_more { seen } else { None };
         Ok(())
     }
 
@@ -789,13 +814,30 @@ impl SyncCoordinator {
     }
 
     pub fn begin_download(&self, id: BlobId, now: i64) -> Result<bool> {
+        // A cached fetch can be cancelled before downloaded(). Its live
+        // guard is enough; do not re-arm the 30 minute upload grace period.
+        if self.cas.is_leased(id)
+            && self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM blobs b JOIN blob_roots r USING(blob_id)
+             WHERE b.blob_id=? AND b.state=1 AND r.removed_seq IS NULL)",
+                [id.0],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Ok(false);
+        }
         Ok(sc_storage::begin_upload(&self.db, id, now / 1000)? == sc_storage::Upload::Pending)
     }
 
     pub fn downloaded(&mut self, owner: ItemId, id: BlobId) -> Result<()> {
         self.record_rev(owner)?;
-        sc_storage::seal(&mut self.db, id, &[])?;
-        sc_storage::add_root(&self.db, &owner.0, id)?;
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        sc_storage::seal_in(&tx, id, &[])?;
+        sc_storage::add_root(&tx, &owner.0, id)?;
+        sc_storage::release_root_upload(&tx, &owner.0)?;
+        tx.commit()?;
         self.index_download(owner, id)?;
         Ok(())
     }
@@ -919,7 +961,7 @@ pub fn collect_and_measure(path: &Path, cas: &Cas, now: i64, limit: u64) -> Resu
     let mut db = sc_storage::open(path)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     release_orphans(&tx)?;
-    sc_storage::mark_in(&tx, now / 1000)?;
+    sc_storage::mark_client_in(&tx, cas, now / 1000)?;
     tx.commit()?;
     sc_storage::sweep_limited(&mut db, cas, 500)?;
     Ok(limit != u64::MAX

@@ -442,8 +442,17 @@ async fn provider_admission_transient_origins_and_lru_refetch() -> Result<()> {
     wait(&mut b, |s| s.cursor.get() == 2).await?;
     assert!(a.writes.borrow().is_none());
     assert_eq!(b.request(Command::Pull).await?, "017283");
-    let db = rusqlite::Connection::open(root.join("b/client.db"))?;
-    db.execute("UPDATE blobs SET lease_expires_at=0", [])?;
+    assert_eq!(a.trim_cache(0).await?.bytes, 0, "acknowledged screenshot");
+    // A cancelled cache hit must not renew the old upload grace period.
+    drop(b.start_media_fetch(id).await?);
+    let one = b.open_media(id, blob).await?;
+    let two = b.open_media(id, blob).await?;
+    assert_eq!(b.trim_cache(0).await?.bytes, bytes.len() as u64);
+    drop(one);
+    assert_eq!(b.trim_cache(0).await?.bytes, bytes.len() as u64);
+    let mut exported = Vec::new();
+    two.copy_to(&mut exported)?;
+    assert_eq!(exported, bytes);
     assert_eq!(b.trim_cache(0).await?.bytes, 0);
     assert!(!b.cas.path(blob).exists());
     assert_eq!(b.describe(id).await?.representations[0].mime, Mime::Gif);
@@ -454,7 +463,6 @@ async fn provider_admission_transient_origins_and_lru_refetch() -> Result<()> {
         b.cache_stats().await?.cas_max_bytes,
         sc_core::DESKTOP_CAS_MAX_BYTES
     );
-    db.execute("UPDATE blobs SET lease_expires_at=0", [])?;
     let revision = b.status.borrow().history_revision;
     b.set_cas_max_bytes(0).await?;
     wait(&mut b, |s| s.history_revision > revision).await?;
@@ -476,5 +484,161 @@ async fn provider_admission_transient_origins_and_lru_refetch() -> Result<()> {
     a.ignore_saved_image(blob.0);
     a.request(submit(bytes, CaptureOrigin::Clipboard)?).await?;
     assert_eq!(a.status.borrow().pending, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn desktop_offers_and_delivers_media_above_the_mobile_cap() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let server = run_server(root.join("server"), "127.0.0.1:0".parse()?).await?;
+    let mut a = Client::start(
+        &root.join("sender"),
+        device(&server).await?,
+        Default::default(),
+    )?;
+    let mut b = Client::start(
+        &root.join("desktop"),
+        device(&server).await?,
+        Default::default(),
+    )?;
+    b.configure_files(Some(Limits {
+        max_file_bytes: 16 * 1024 * 1024,
+        ..Default::default()
+    }));
+    wait(&mut a, |s| s.online).await?;
+    wait(&mut b, |s| s.online).await?;
+    let path = root.join("large.bin");
+    let size = 5 * 1024 * 1024 + 1;
+    std::fs::File::create(&path)?.set_len(size)?;
+    a.request(Command::PushFile(path)).await?;
+    wait(&mut b, |s| s.cursor.get() == 1).await?;
+    let offer = timeout(Duration::from_secs(3), b.writes.wait_for(|v| v.is_some()))
+        .await??
+        .as_ref()
+        .and_then(|write| write.file.clone())
+        .context("desktop offer")?;
+    assert_eq!(offer.path, PathBuf::from("large.bin"));
+    assert_eq!(b.transport.get_count.load(Ordering::Acquire), 0);
+    let mut bytes = include_bytes!("../../../../tests/4k.png").to_vec();
+    bytes.resize(size as usize, 42);
+    a.request(Command::Image(Image {
+        mime: Mime::Png,
+        bytes: bytes.clone().into(),
+    }))
+    .await?;
+    let write = timeout(
+        Duration::from_secs(6),
+        b.writes
+            .wait_for(|w| w.as_ref().is_some_and(|w| w.image.is_some())),
+    )
+    .await??;
+    let image = write
+        .as_ref()
+        .and_then(|w| w.image.as_ref())
+        .context("desktop image")?;
+    assert_eq!(image.bytes.as_ref(), bytes);
+    drop(write);
+    assert_eq!(b.transport.get_count.load(Ordering::Acquire), 1);
+    b.set_media_policy(MediaPolicy {
+        max_auto_download_bytes: 0,
+    })
+    .await?;
+    let path = root.join("still-offered.bin");
+    std::fs::File::create(&path)?.set_len(size + 1)?;
+    a.request(Command::PushFile(path)).await?;
+    let _offer = timeout(
+        Duration::from_secs(5),
+        b.writes
+            .wait_for(|w| w.as_ref().is_some_and(|w| w.file.is_some())),
+    )
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn online_upload_serializes_otp_and_drops_the_queue_on_disconnect() -> Result<()> {
+    use std::io::{Seek, Write};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let server = run_server(root.join("server"), "127.0.0.1:0".parse()?).await?;
+    let mut sender = Client::start(
+        &root.join("sender"),
+        device(&server).await?,
+        Default::default(),
+    )?;
+    let mut receiver = Client::start(
+        &root.join("receiver"),
+        device(&server).await?,
+        Default::default(),
+    )?;
+    wait(&mut sender, |s| s.online).await?;
+    wait(&mut receiver, |s| s.online).await?;
+    for disconnect in [false, true] {
+        let mut file = tempfile::tempfile()?;
+        file.write_all(b"GIF89a\x01\0\x01\0")?;
+        file.write_all(&[u8::from(disconnect)])?;
+        file.set_len(6 * 1024 * 1024)?;
+        file.rewind()?;
+        let completing = server.complete_upload().arm();
+        let a = sender.clone();
+        let shot = tokio::spawn(async move {
+            a.request(Command::SubmitProvider(
+                file,
+                "image/gif".into(),
+                "shot.gif".into(),
+                CaptureOrigin::Screenshot,
+            ))
+            .await
+        });
+        let resume = timeout(Duration::from_secs(6), completing).await??;
+        let b = sender.clone();
+        let otp = b.request(Command::SubmitOtp("107321".into()));
+        tokio::pin!(otp);
+        assert!(futures_util::poll!(&mut otp).is_pending());
+        sender.request(Command::History).await?;
+        assert!(
+            futures_util::poll!(&mut otp).is_pending(),
+            "OTP must wait for screenshot"
+        );
+        assert_eq!(sender.status.borrow().pending, 0);
+        if disconnect {
+            // One upload and seven OTPs fill the connection-local queue.
+            let mut rest = Vec::new();
+            for n in 0..6 {
+                let mut queued = Box::pin(b.request(Command::SubmitOtp(format!("00345{n}"))));
+                assert!(futures_util::poll!(queued.as_mut()).is_pending());
+                rest.push(queued);
+            }
+            assert!(
+                timeout(
+                    Duration::from_secs(2),
+                    b.request(Command::SubmitOtp("000000".into()))
+                )
+                .await?
+                .is_err()
+            );
+            sender.request(Command::Network(false)).await?;
+            assert!(timeout(Duration::from_secs(3), shot).await??.is_err());
+            assert!(timeout(Duration::from_secs(3), otp).await?.is_err());
+            for queued in rest {
+                assert!(timeout(Duration::from_secs(2), queued).await?.is_err());
+            }
+            drop(resume);
+            sender.request(Command::Network(true)).await?;
+            wait(&mut sender, |s| s.online).await?;
+            sender.sync_once(Duration::from_secs(3)).await?;
+            assert_eq!(sender.status.borrow().cursor.get(), 2);
+        } else {
+            drop(resume);
+            timeout(Duration::from_secs(6), shot).await???;
+            timeout(Duration::from_secs(6), otp).await??;
+            wait(&mut receiver, |s| s.cursor.get() == 2).await?;
+            assert_eq!(receiver.request(Command::Pull).await?, "107321");
+            wait(&mut sender, |s| s.cursor.get() == 2).await?;
+            assert!(sender.writes.borrow().is_none());
+        }
+    }
+    assert_eq!(sender.status.borrow().pending, 0);
     Ok(())
 }

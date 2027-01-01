@@ -91,6 +91,7 @@ pub struct MediaSource {
     file: std::fs::File,
     key: Option<StreamKey>,
     size: u64,
+    _lease: sc_storage::BlobLease,
 }
 
 impl MediaSource {
@@ -100,14 +101,19 @@ impl MediaSource {
             anyhow::bail!("missing blob")
         };
         ensure!(id == blob, "changed media selection");
-        core.begin_download(id, now())?;
+        let lease = core.cas.read_lease(id);
         let file = core.cas.open(id)?;
         let key = core.stream_key(owner)?;
         ensure!(
             file.metadata()?.len() == if key.is_some() { wire_len(size) } else { size },
             "wrong blob length"
         );
-        Ok(Self { file, key, size })
+        Ok(Self {
+            file,
+            key,
+            size,
+            _lease: lease,
+        })
     }
 
     pub fn copy_to(mut self, mut out: impl std::io::Write) -> Result<()> {
@@ -130,14 +136,14 @@ impl MediaSource {
 pub struct MediaFetch {
     pub progress: Arc<AtomicU64>,
     pub total: u64,
-    download: Option<(crate::Download, BlobId)>,
+    download: Option<(crate::Download, BlobId, sc_storage::BlobLease)>,
     client: Client,
     item: ItemId,
 }
 
 impl MediaFetch {
     pub async fn wait(self) -> Result<()> {
-        if let Some((download, id)) = self.download {
+        if let Some((download, id, _lease)) = self.download {
             let mut status = self.client.status.clone();
             tokio::select! {
                 _ = status.wait_for(|_|false) => anyhow::bail!("engine stopped"),
@@ -181,7 +187,33 @@ impl Client {
         }
     }
 
+    /// Compatibility export for the plain-space API that also accepts a
+    /// local blob ID. Use the engine CAS and pin it before opening.
+    pub fn cached_plain_media(
+        &self,
+        id: BlobId,
+        expected: Option<u64>,
+    ) -> Result<Option<MediaSource>> {
+        ensure!(!self.encrypted(), "plaintext source unavailable");
+        let lease = self.cas.read_lease(id);
+        let file = match self.cas.open(id) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let size = file.metadata()?.len();
+        ensure!(expected.is_none_or(|n| n == size), "wrong blob length");
+        Ok(Some(MediaSource {
+            file,
+            key: None,
+            size,
+            _lease: lease,
+        }))
+    }
+
     pub async fn open_media(&self, owner: ItemId, blob: BlobId) -> Result<MediaSource> {
+        // Keep the cache entry pinned across the two actor requests.
+        let _lease = self.cas.read_lease(blob);
         if !self.cas.path(blob).is_file() {
             self.start_media_fetch(owner).await?.wait().await?;
         }
@@ -206,10 +238,11 @@ impl Client {
                 } else {
                     *size
                 };
+                let lease = self.cas.read_lease(*id);
                 self.request(Command::BeginDownload(*id)).await?;
                 let download = self.transport.download(self.cas.clone(), *id, total)?;
                 let progress = download.progress();
-                (Some((download, *id)), progress, total)
+                (Some((download, *id, lease)), progress, total)
             }
         };
         Ok(MediaFetch {

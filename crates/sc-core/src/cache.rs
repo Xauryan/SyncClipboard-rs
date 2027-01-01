@@ -77,6 +77,9 @@ fn trim(
             if bytes <= target {
                 break;
             }
+            if cas.is_leased(id) {
+                continue;
+            }
             if let Some(vault) = vault {
                 // Keep the type private even in the quota index. Large text
                 // may have a stream too and is not an evictable media blob.
@@ -104,7 +107,7 @@ fn trim(
             )?;
         }
     }
-    sc_storage::mark_in(&tx, now)?;
+    sc_storage::mark_client_in(&tx, cas, now)?;
     tx.commit()?;
     sc_storage::sweep(db, cas)?;
     Ok(())

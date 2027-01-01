@@ -1,5 +1,4 @@
 use super::*;
-use sc_core::SyncCoordinator;
 use sc_model::{IMAGE_LIMIT, ItemId, Representation};
 use zeroize::Zeroizing;
 
@@ -38,7 +37,7 @@ fn read_content(
 }
 
 pub(super) fn image_bytes(item: &str) -> Result<Zeroizing<Vec<u8>>> {
-    let engine = active()?;
+    let engine = foreground()?;
     let id = owner(&engine, item)?;
     let rep = representation(&engine, id)?;
     let size = match &rep.payload {
@@ -62,7 +61,7 @@ pub(super) fn image_bytes(item: &str) -> Result<Zeroizing<Vec<u8>>> {
 // Pin a changing Head before handing an image to a FileProvider pipe.
 // The receiving app gets a short-lived opaque URI, never a CAS path.
 pub(super) fn image_share(item: &str) -> Result<String> {
-    let engine = active()?;
+    let engine = foreground()?;
 
     let id = owner(&engine, item)?;
     let rep = representation(&engine, id)?;
@@ -88,7 +87,7 @@ pub(super) fn image_share(item: &str) -> Result<String> {
 // Standard spaces also allow a local blob ID. Encrypted exports always
 // require the history item's authenticated metadata and the active vault.
 pub(super) fn export_blob_to_path(item: String, path: String) -> Result<()> {
-    let engine = active()?;
+    let engine = foreground()?;
     let id = owner(&engine, &item)?;
     let dest = Path::new(&path);
     ensure!(!dest.try_exists()?, "destination already exists");
@@ -99,19 +98,17 @@ pub(super) fn export_blob_to_path(item: String, path: String) -> Result<()> {
         ensure!(!rep.mime.compressed_media(), "use an in-memory image pipe");
         read_content(&engine, id, rep.payload, &mut out)?;
     } else {
-        let cas = sc_storage::Cas::new(SyncCoordinator::cas_dir(&engine.home))?;
-        let local = BlobId(id.0);
         if !item.is_empty()
-            && let Ok(file) = cas.open(local)
+            && let Some(source) = engine.client.cached_plain_media(BlobId(id.0), None)?
         {
-            copy_blob(&cas, local, file.metadata()?.len(), &mut out)?;
+            source.copy_to(&mut out)?;
         } else {
             match representation(&engine, id)?.payload {
                 Payload::Inline(data) => out.write_all(&data)?,
                 Payload::BlobRef { id, size } => {
                     ensure!(size <= sc_protocol::MAX_FILE_SIZE, "file too large");
-                    if cas.path(id).is_file() {
-                        copy_blob(&cas, id, size, &mut out)?;
+                    if let Some(source) = engine.client.cached_plain_media(id, Some(size))? {
+                        source.copy_to(&mut out)?;
                     } else {
                         engine.runtime.block_on(engine.client.transport.export(
                             out.reopen()?,
@@ -126,14 +123,6 @@ pub(super) fn export_blob_to_path(item: String, path: String) -> Result<()> {
     ensure!(!*engine.stopped.borrow(), "engine stopped");
     out.as_file().sync_all()?;
     out.persist_noclobber(dest)?;
-    Ok(())
-}
-
-fn copy_blob(cas: &sc_storage::Cas, id: BlobId, size: u64, out: &mut impl Write) -> Result<()> {
-    ensure!(
-        std::io::copy(&mut cas.open(id)?, out)? == size,
-        "wrong blob length"
-    );
     Ok(())
 }
 
@@ -155,7 +144,7 @@ impl Write for LiveWriter<'_> {
 }
 
 pub(super) fn export_blob_to_fd(file: File, item: &str) -> Result<()> {
-    let engine = active()?;
+    let engine = foreground()?;
     let id = owner(&engine, item)?;
     let rep = representation(&engine, id)?;
     ensure!(

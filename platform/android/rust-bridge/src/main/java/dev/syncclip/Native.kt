@@ -91,24 +91,26 @@ class EngineLifecycle(
 ) {
     private val owners = mutableSetOf<Lease>()
     private var activeHome: String? = null
-    private var reader: Thread? = null
+    @Volatile private var reader: Thread? = null
     @Volatile private var listener: Pair<Lease, (RemoteWrite) -> Unit>? = null
-    @Volatile private var stopping = false
+    private var retiring = false
 
     inner class Lease internal constructor(val home: String) : Closeable {
         override fun close() = release(this)
         fun listen(callback: (String) -> Unit) = attach(this) { it.text?.let(callback) }
         fun listenRemote(callback: (RemoteWrite) -> Unit) = attach(this, callback)
-        fun isActive(): Boolean = synchronized(this@EngineLifecycle) { this in owners }
+        @Volatile private var active = true
+        fun isActive(): Boolean = active
+        internal fun invalidate() { active = false }
     }
 
     @Synchronized fun acquire(
         home: String, invitation: String = "", unlock: ((String) -> Boolean)? = null
     ): Lease? {
+        if (retiring) return null
         if (owners.isEmpty()) {
             if (!(unlock?.invoke(home) ?: start(home, invitation))) return null
             activeHome = home
-            stopping = false
         } else if (activeHome != home || invitation.isNotEmpty() || unlock != null) return null
         return Lease(home).also { owners.add(it) }
     }
@@ -117,52 +119,103 @@ class EngineLifecycle(
         if (owners.isEmpty()) acquire(home, invitation) { boot() } else acquire(home, invitation)
 
     @Synchronized fun syncOnce(home: String, timeoutMs: Int, prepare: () -> Boolean = { Native.init(home, "") }): Boolean {
+        if (retiring) return false
         if (owners.isEmpty()) {
             if (!prepare()) return false
         } else if (activeHome != home) return false
         return Native.syncOnce(timeoutMs)
     }
 
-    @Synchronized fun lock(): Boolean {
-        if (owners.isEmpty() || !Native.lockVault()) return false
-        retire(alreadyStopped = true)
-        return true
+    fun lock(): Boolean {
+        val previous = synchronized(this) {
+            if (retiring || owners.isEmpty() || !Native.lockVault()) return false
+            retireLocked(alreadyStopped = true)
+        }
+        return finishRetirement(previous) { true }
     }
 
-    @Synchronized fun retire() = retire(alreadyStopped = false)
+    fun retire() {
+        val previous = synchronized(this) {
+            if (retiring) return
+            retireLocked()
+        }
+        finishRetirement(previous) {}
+    }
 
-    private fun retire(alreadyStopped: Boolean) {
-        stopping = true
+    internal fun switchProfile(
+        profiles: ProfileStore, id: String, purge: () -> Boolean, open: () -> Lease?
+    ): Lease? {
+        val previous = synchronized(this) {
+            if (retiring) return null
+            require(profiles.list().any { it.id == id })
+            if (profiles.active().id == id) return open()
+            retireLocked()
+        }
+        return finishRetirement(previous) {
+            check(purge())
+            profiles.switchTo(id)
+            open()
+        }
+    }
+
+    private fun retireLocked(alreadyStopped: Boolean = false): Thread? {
+        retiring = true
+        val previous = reader
+        reader = null
         listener = null
+        owners.forEach { it.invalidate() }
         owners.clear()
         if (activeHome != null && !alreadyStopped) stop()
         activeHome = null
-        if (reader !== Thread.currentThread()) reader?.join()
-        reader = null
+        return previous
+    }
+
+    // Never join under the lifecycle monitor. A callback can check or close
+    // its lease while the releasing thread waits for it. New acquisitions
+    // cannot start another engine until the old reader has drained.
+    private fun <T> finishRetirement(previous: Thread?, after: () -> T): T {
+        var interrupted = false
+        if (previous != null && previous !== Thread.currentThread()) {
+            while (previous.isAlive) {
+                try { previous.join() } catch (_: InterruptedException) { interrupted = true }
+            }
+        }
+        if (interrupted) Thread.currentThread().interrupt()
+        return synchronized(this) {
+            retiring = false
+            after()
+        }
     }
 
     @Synchronized private fun attach(owner: Lease, callback: (RemoteWrite) -> Unit) {
         if (owner !in owners) return
         listener = owner to callback
         if (reader?.isAlive == true) return
-        reader = thread(isDaemon = true, name = "remote-clipboard") {
-            while (!stopping) {
+        val next = thread(start = false, isDaemon = true, name = "remote-clipboard") {
+            while (reader === Thread.currentThread()) {
                 val write = if (waitForRemote != null) waitForRemote() else waitForText()?.let {
                     RemoteWrite("text", "", "text/plain", 0, it, null, false, 0)
                 }
-                if (write == null || stopping) break
-                listener?.second?.invoke(write)
+                if (write == null || reader !== Thread.currentThread()) break
+                listener?.let { (lease, notify) -> if (lease.isActive()) notify(write) }
             }
         }
+        reader = next
+        next.start()
     }
 
-    @Synchronized private fun release(owner: Lease) {
-        if (!owners.remove(owner)) return
-        if (listener?.first === owner) {
-            listener = null
-            if (owners.isNotEmpty()) detachMonitor()
+    private fun release(owner: Lease) {
+        val previous = synchronized(this) {
+            if (!owners.remove(owner)) return
+            owner.invalidate()
+            if (listener?.first === owner) {
+                listener = null
+                if (owners.isNotEmpty()) detachMonitor()
+            }
+            if (owners.isNotEmpty()) return
+            retireLocked()
         }
-        if (owners.isEmpty()) retire()
+        finishRetirement(previous) {}
     }
 }
 
@@ -204,16 +257,10 @@ object Engine {
 
     /** Stop the host service and retire any old push binding first. A locked
      * or unpaired selection stays active and returns null for the sign-in UI. */
-    fun switchProfile(context: Context, id: String): EngineLifecycle.Lease? = synchronized(lifecycle) {
-        val profiles = ProfileStore(context)
-        require(profiles.list().any { it.id == id })
-        if (profiles.active().id != id) {
-            lifecycle.retire()
-            check(ExportProvider.purgeAll(context))
-            profiles.switchTo(id)
+    fun switchProfile(context: Context, id: String): EngineLifecycle.Lease? =
+        lifecycle.switchProfile(ProfileStore(context), id, { ExportProvider.purgeAll(context) }) {
+            acquire(context)
         }
-        acquire(context)
-    }
 
     fun updateMobilePolicy(context: Context, policy: MobilePolicy) = synchronized(lifecycle) {
         policy.save(context) && Native.updateMobilePolicy(policy)

@@ -127,13 +127,23 @@ pub(super) fn pair(
         rt.block_on(session.rotate(None))?;
     }
     drop(session);
-    launch(Running::open(home, Some(unlocked), rt)?)
+    launch(Running::open(
+        home,
+        Some(unlocked),
+        rt,
+        Startup::Persistent,
+    )?)
 }
 
 pub(super) fn unlock(pass: &[u8], os: &dyn OsKeystore) -> Result<()> {
     let root = home()?;
     let unlocked = Unlocked::load(&root, pass, Some(os))?;
-    let running = Running::open(root.clone(), Some(unlocked), runtime()?)?;
+    let running = Running::open(
+        root.clone(),
+        Some(unlocked),
+        runtime()?,
+        Startup::Persistent,
+    )?;
     let marker = root.join("locked");
     if marker.try_exists()? {
         std::fs::remove_file(marker)?;

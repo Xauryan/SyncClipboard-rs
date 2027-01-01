@@ -1,9 +1,11 @@
 use crate::{Error, Result};
 use sc_model::BlobId;
 use std::{
+    collections::HashMap,
     fs::{self, File},
     io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 use tempfile::{Builder, TempPath};
 
@@ -11,6 +13,26 @@ use tempfile::{Builder, TempPath};
 pub struct Cas {
     pub(crate) root: PathBuf,
     link_limit: u64,
+    readers: Arc<Mutex<HashMap<BlobId, usize>>>,
+}
+
+/// Client exports are live only until the last reader closes. Cloned CAS
+/// handles in the same engine share these pins, with no persisted deadline.
+#[must_use]
+pub struct BlobLease {
+    readers: Arc<Mutex<HashMap<BlobId, usize>>>,
+    id: BlobId,
+}
+
+impl Drop for BlobLease {
+    fn drop(&mut self) {
+        let mut readers = self.readers.lock().expect("CAS readers");
+        let count = readers.get_mut(&self.id).expect("active reader");
+        *count -= 1;
+        if *count == 0 {
+            readers.remove(&self.id);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +49,7 @@ impl Cas {
         Ok(Self {
             root,
             link_limit: u64::MAX,
+            readers: Default::default(),
         })
     }
 
@@ -36,6 +59,32 @@ impl Cas {
             .join(&hex[..2])
             .join(&hex[2..4])
             .join(hex.as_str())
+    }
+
+    pub fn read_lease(&self, id: BlobId) -> BlobLease {
+        *self
+            .readers
+            .lock()
+            .expect("CAS readers")
+            .entry(id)
+            .or_default() += 1;
+        BlobLease {
+            readers: self.readers.clone(),
+            id,
+        }
+    }
+
+    pub(crate) fn active_readers(&self) -> Vec<BlobId> {
+        self.readers
+            .lock()
+            .expect("CAS readers")
+            .keys()
+            .copied()
+            .collect()
+    }
+
+    pub fn is_leased(&self, id: BlobId) -> bool {
+        self.readers.lock().expect("CAS readers").contains_key(&id)
     }
 
     pub fn open(&self, id: BlobId) -> io::Result<File> {
@@ -135,6 +184,7 @@ impl Cas {
         Self {
             root: root.join("blobs"),
             link_limit,
+            readers: Default::default(),
         }
     }
 

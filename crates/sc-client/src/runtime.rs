@@ -30,6 +30,7 @@ use std::sync::{
     atomic::{AtomicU32, AtomicU64, Ordering},
 };
 use std::{
+    collections::VecDeque,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -325,7 +326,11 @@ impl Client {
                 rx,
                 writes,
                 remote_writes,
-                media_policy: MediaPolicy::default(),
+                // Desktop file offers have their own opt-in limits. Android
+                // installs its explicit Wi-Fi/metered cap before connecting.
+                media_policy: MediaPolicy {
+                    max_auto_download_bytes: u64::MAX,
+                },
                 mobile: None,
                 quota,
                 trim,
@@ -906,7 +911,13 @@ impl Actor {
                 .and_then(|head| self.core.item(head.context("no head")?));
             let cas = self.core.cas.clone();
             let policy = self.core.policy;
+            let lease = item
+                .as_ref()
+                .ok()
+                .and_then(|item| files::descriptor(item).ok())
+                .map(|(id, _)| cas.read_lease(id));
             tokio::task::spawn_blocking(move || {
+                let _lease = lease;
                 let result = item.and_then(|item| match command {
                     Command::PullDir(dir) => {
                         materialize_tree(&cas, tree::descriptor(&item)?.0, &dir)
@@ -1165,7 +1176,9 @@ impl Actor {
     }
 
     fn metadata_only(&self, rep: &Representation) -> bool {
-        if !self.applies.is_empty() || !(rep.mime.compressed_media() || rep.mime == Mime::File) {
+        if !self.applies.is_empty()
+            || !(rep.mime.compressed_media() || (self.mobile.is_some() && rep.mime == Mime::File))
+        {
             return false;
         }
         let cap = self.media_policy.max_auto_download_bytes;
@@ -1376,7 +1389,8 @@ impl Actor {
             sync_target: EventSeq::ZERO,
             sync_in_flight: None,
             in_flight: None,
-            transient: None,
+            transient: VecDeque::new(),
+            transient_sent: false,
             mutation: None,
             downloading: false,
             failed_repair: None,
@@ -1399,6 +1413,8 @@ enum SessionEnd {
     Snapshot,
 }
 
+const ONLINE_QUEUE_LIMIT: usize = 8;
+
 struct Session {
     socket: Socket,
     sent: i64,
@@ -1409,7 +1425,10 @@ struct Session {
     // while that request is still in flight.
     sync_in_flight: Option<EventSeq>,
     in_flight: Option<OpId>,
-    transient: Option<(OnlineOnly, Reply)>,
+    // Lives for exactly one WSS session. Only the front can be uploading
+    // or awaiting an ACK. Dropping the session also drops all reply senders.
+    transient: VecDeque<(OnlineOnly, Reply)>,
+    transient_sent: bool,
     mutation: Option<(Reply, bool, bool)>,
     uploading: bool,
     uploaded: bool,
@@ -1432,6 +1451,7 @@ impl Session {
             if !self.syncing {
                 self.advance(actor).await?;
                 if actor.once.is_some()
+                    && self.transient.is_empty()
                     && !self.downloading
                     && actor.core.pending_count()? == 0
                     && let Some((_, reply)) = actor.once.take()
@@ -1522,11 +1542,13 @@ impl Session {
                     match result?? {
                         Transfer::FailedPull => {}
                         Transfer::TransientUploaded => {
-                            let (sent,reply) = self.transient.as_ref().context("missing online submission")?;
+                            let (sent,reply) = self.transient.front().context("missing online submission")?;
                             if reply.is_closed() {
-                                self.transient = None;
+                                self.transient.pop_front();
+                                self.start_next_online(actor).await?;
                             } else {
                                 send(&mut self.socket,sent.message.clone()).await?;
+                                self.transient_sent=true;
                             }
                         }
                         Transfer::RepairFailed(revision, error) => {
@@ -1559,7 +1581,9 @@ impl Session {
                             actor.update()?;
                             let key=actor.core.stream_key(owner)?;
                             let cas = actor.core.cas.clone();
+                            let lease=cas.read_lease(blob);
                             tokio::task::spawn_blocking(move || {
+                                let _lease=lease;
                                 let result = materialize_file(&cas,&item,&dir,key);
                                 let _ = reply.send(result);
                             });
@@ -1597,7 +1621,9 @@ impl Session {
     async fn submit_online(&mut self, actor: &mut Actor, request: Request) -> Result<()> {
         let result = (|| {
             ensure!(
-                self.welcomed && actor.status.borrow().online && self.transient.is_none(),
+                self.welcomed
+                    && actor.status.borrow().online
+                    && self.transient.len() < ONLINE_QUEUE_LIMIT,
                 "online submission unavailable"
             );
             let Command::Snapshot(item) = request.command else {
@@ -1614,6 +1640,25 @@ impl Session {
                 return Ok(());
             }
         };
+        self.transient.push_back((sent, request.reply));
+        if self.transient.len() == 1 {
+            self.start_next_online(actor).await?;
+        }
+        Ok(())
+    }
+
+    async fn start_next_online(&mut self, actor: &mut Actor) -> Result<()> {
+        self.transient_sent = false;
+        while self
+            .transient
+            .front()
+            .is_some_and(|(_, reply)| reply.is_closed())
+        {
+            self.transient.pop_front();
+        }
+        let Some((sent, _)) = self.transient.front() else {
+            return Ok(());
+        };
         if let Some(id) = sent.blob {
             let data = actor.transport.clone();
             let cas = actor.core.cas.clone();
@@ -1625,8 +1670,8 @@ impl Session {
             });
         } else {
             send(&mut self.socket, sent.message.clone()).await?;
+            self.transient_sent = true;
         }
-        self.transient = Some((sent, request.reply));
         Ok(())
     }
 
@@ -1980,9 +2025,13 @@ impl Session {
                     // Replay the gap from the durable cursor, including the skipped broadcast.
                     self.syncing = true;
                 } else {
-                    actor
-                        .core
-                        .changes_during(&msg, self.transient.as_ref().map(|v| &v.0))?;
+                    actor.core.changes_during(
+                        &msg,
+                        self.transient
+                            .front()
+                            .filter(|_| self.transient_sent)
+                            .map(|v| &v.0),
+                    )?;
                     let cursor = actor.core.state()?.event_seq;
                     // A single broadcast also carries has_more=false. It cannot
                     // complete a replay that was requested for a later sequence.
@@ -2021,8 +2070,10 @@ impl Session {
             }
             Msg::AppendAck {
                 op_id, event_seq, ..
-            } if self.transient.as_ref().is_some_and(|v| v.0.op == *op_id) => {
-                let (sent, reply) = self.transient.take().context("missing transient")?;
+            } if self.transient_sent
+                && self.transient.front().is_some_and(|v| v.0.op == *op_id) =>
+            {
+                let (sent, reply) = self.transient.pop_front().context("missing transient")?;
                 actor.core.acknowledge_online(&sent, &msg)?;
                 if sent.blob.is_some() {
                     actor.quota.send_modify(|_| {});
@@ -2030,6 +2081,7 @@ impl Session {
                 self.sync_target = self.sync_target.max(*event_seq);
                 self.syncing = true;
                 let _ = reply.send(Ok(String::new()));
+                self.start_next_online(actor).await?;
             }
             Msg::AppendAck {
                 op_id, event_seq, ..

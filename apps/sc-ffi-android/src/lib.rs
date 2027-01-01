@@ -35,6 +35,12 @@ struct Engine {
 }
 static ENGINE: std::sync::LazyLock<Mutex<Engine>> = std::sync::LazyLock::new(Mutex::default);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Startup {
+    Persistent,
+    Borrowed,
+}
+
 struct Running {
     client: Client,
     unlocked: Option<Arc<vault::Unlocked>>,
@@ -98,7 +104,7 @@ fn atomic_write(home: &Path, name: &str, data: &[u8]) -> Result<()> {
 }
 
 impl Running {
-    fn load(os: Option<&dyn OsKeystore>) -> Result<Self> {
+    fn load(os: Option<&dyn OsKeystore>, startup: Startup) -> Result<Self> {
         let home = home()?;
         let unlocked = if home.join("vault").try_exists()? {
             ensure!(!home.join("locked").try_exists()?, "manually locked");
@@ -106,13 +112,14 @@ impl Running {
         } else {
             None
         };
-        Self::open(home, unlocked, runtime()?)
+        Self::open(home, unlocked, runtime()?, startup)
     }
 
     fn open(
         home: PathBuf,
         mut unlocked: Option<vault::Unlocked>,
         runtime: Runtime,
+        startup: Startup,
     ) -> Result<Self> {
         let gate = sync::Gate::load(&home)?;
         // Install caps and connectivity together before opening any socket.
@@ -133,7 +140,7 @@ impl Running {
                 )?
             }
         };
-        Self::from_client(home, unlocked.map(Arc::new), client, gate, runtime)
+        Self::from_client(home, unlocked.map(Arc::new), client, gate, runtime, startup)
     }
 
     fn from_client(
@@ -142,6 +149,7 @@ impl Running {
         client: Client,
         gate: sync::Gate,
         runtime: Runtime,
+        startup: Startup,
     ) -> Result<Self> {
         let engine = Self {
             writes: tokio::sync::Mutex::new(client.remote_writes.clone()),
@@ -155,7 +163,19 @@ impl Running {
             stopped: watch::channel(false).0,
             runtime,
         };
-        engine.apply_gate(&engine.gate.blocking_lock())?;
+        {
+            let gate = engine.gate.blocking_lock();
+            match startup {
+                Startup::Persistent => engine.apply_gate(&gate)?,
+                Startup::Borrowed => {
+                    // FCM owns a single bounded SyncOnce. Do not arm the
+                    // foreground timer or open the persistent socket.
+                    engine
+                        .runtime
+                        .block_on(engine.client.request(gate.mobile(false, false)))?;
+                }
+            }
+        }
         Ok(engine)
     }
 
@@ -187,7 +207,7 @@ fn start_with(os: Option<&dyn OsKeystore>) -> Result<()> {
     if active().is_ok() {
         return Ok(());
     }
-    launch(Running::load(os)?)
+    launch(Running::load(os, Startup::Persistent)?)
 }
 
 fn start() -> Result<()> {
@@ -213,6 +233,12 @@ fn active() -> Result<Arc<Running>> {
         .running
         .clone()
         .context("engine stopped")
+}
+
+fn foreground() -> Result<Arc<Running>> {
+    let engine = active()?;
+    engine.check_foreground()?;
+    Ok(engine)
 }
 
 fn command(cmd: Command) -> Result<String> {
@@ -261,8 +287,11 @@ fn submit_text(text: String) -> Result<()> {
 /// A tile can cold-start the process. Wait for the first replay if there
 /// is no local head yet, but keep cached data usable without a network.
 fn pull_text() -> Result<String> {
-    let running = active()?;
-    ensure!(running.pause_until() == 0, "synchronization paused");
+    let running = foreground()?;
+    if running.gate.blocking_lock().paused() {
+        let id = media::owner(&running, "")?;
+        return running.runtime.block_on(running.client.read_item_text(id));
+    }
     let mut status = running.client.status.clone();
     if status.borrow().head.is_none() {
         running.runtime.block_on(async {
@@ -386,7 +415,10 @@ fn ui_send_action(json: String) -> Result<()> {
     }
     if ui.is_none() {
         let _guard = engine.runtime.enter();
-        *ui = Some(Arc::new(ui::session(engine.client.clone())?));
+        *ui = Some(Arc::new(ui::session(
+            engine.client.clone(),
+            engine.gate.clone(),
+        )?));
     }
     ui.as_ref().context("no UI")?.send(action)?;
     Ok(())

@@ -1,6 +1,10 @@
 package dev.syncclip
 
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
 import java.nio.file.Files
 import java.nio.file.attribute.PosixFilePermissions
 import org.junit.Assert.*
@@ -80,6 +84,67 @@ class WaveOneTest {
         current.close()
         assertEquals(2, stops)
         assertEquals(listOf("one", "two"), starts)
+    }
+
+    @Test fun retirementDoesNotJoinAReaderWhileHoldingTheLifecycleMonitor() {
+        for (switch in listOf(false, true)) {
+            val store = ProfileStore(temp.newFolder())
+            val one = store.active()
+            val two = store.create("next")
+            val entered = CountDownLatch(1)
+            val stopping = CountDownLatch(1)
+            val callbackDone = CountDownLatch(1)
+            val inactive = AtomicBoolean()
+            val lifecycle = EngineLifecycle({ _, _ -> true }, { stopping.countDown() },
+                waitForRemote = { RemoteWrite("text", "", "text/plain", 1, "x", null, false, 0) })
+            val owner = checkNotNull(lifecycle.acquire(one.home.absolutePath))
+            owner.listenRemote {
+                entered.countDown()
+                if (stopping.await(3, TimeUnit.SECONDS)) {
+                    inactive.set(!owner.isActive())
+                    // Also re-enter a synchronized operation from this callback.
+                    owner.close()
+                    callbackDone.countDown()
+                }
+            }
+            assertTrue(entered.await(3, TimeUnit.SECONDS))
+            var next: EngineLifecycle.Lease? = null
+            val closer = thread(isDaemon = true) {
+                if (switch) {
+                    next = lifecycle.switchProfile(store, two.id, { true }) {
+                        lifecycle.acquire(store.active().home.absolutePath)
+                    }
+                } else owner.close()
+            }
+            assertTrue(callbackDone.await(3, TimeUnit.SECONDS))
+            closer.join(3000)
+            assertFalse(closer.isAlive)
+            assertTrue(inactive.get())
+            if (switch) {
+                assertEquals(two.home.absolutePath, next?.home)
+                assertTrue(next?.isActive() == true)
+                next?.close()
+            }
+        }
+    }
+
+    @Test fun coldWakeRejectsUnpairedAndLockedProfilesBeforeCheckingTheEnvironment() {
+        val home = temp.newFolder()
+        for (file in listOf("device", "vault")) {
+            assertFalse(MobilePolicy.canSyncOnce(home) { error("unpaired") })
+            val credentials = File(home,file).apply { writeText("fixture") }
+            assertTrue(MobilePolicy.canSyncOnce(home) { it == 0L })
+            val lock = File(home,"locked").apply { writeText("1") }
+            assertFalse(MobilePolicy.canSyncOnce(home) { error("locked") })
+            lock.delete()
+            credentials.delete()
+        }
+    }
+
+    @Test fun onlyTheBitmapDecoderIsSerialized() {
+        val methods = ImageDecode::class.java.declaredMethods.associateBy { it.name }
+        assertFalse(java.lang.reflect.Modifier.isSynchronized(methods.getValue("decode").modifiers))
+        assertTrue(java.lang.reflect.Modifier.isSynchronized(methods.getValue("decodeBytes").modifiers))
     }
 
     @Test fun diagnosticsOnlyAcceptEnumsAndDiscardTheOldest() {

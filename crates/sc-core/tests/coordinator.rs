@@ -406,12 +406,20 @@ fn lru_keeps_live_leases_shared_pending_and_head_and_recent_ignores_pins() -> Re
             has_more: false,
             mutation_ack: false,
         })?;
-        c.begin_download(blob, if n == 1 { 2_000_000 } else { 0 })?;
+        c.begin_download(blob, n)?;
         c.downloaded(id, blob)?;
         ids.push(blob);
         items.push(item);
     }
-    c.queue(items[1].clone(), 0)?;
+    let live = c.cas.read_lease(ids[0]);
+    let Capture::Queued(pending) = c.queue(items[1].clone(), 6)? else {
+        unreachable!()
+    };
+    let in_flight = BlobId::digest(b"unfinished");
+    assert!(c.begin_download(in_flight, 6)?);
+    let mut part = c.cas.download_part(in_flight)?;
+    std::io::Write::write_all(&mut part, b"unf")?;
+    drop(part);
     assert_eq!(
         c.query(&Default::default())?.rows[0].item_id,
         items[0].item_id()
@@ -431,19 +439,59 @@ fn lru_keeps_live_leases_shared_pending_and_head_and_recent_ignores_pins() -> Re
         }
     }
     assert_eq!(seen, [5, 4, 3, 2, 1]);
-    assert_eq!(c.trim_cache(400, 2_000_000)?.bytes, 400);
+    assert_eq!(c.trim_cache(400, 7)?.bytes, 400);
     assert!(!c.cas.path(ids[2]).exists());
-    assert_eq!(c.trim_cache(0, 2_000_000)?.bytes, 300);
+    assert_eq!(c.trim_cache(0, 7)?.bytes, 300);
     for n in [0, 1, 4] {
         assert!(c.cas.path(ids[n]).is_file());
     }
     assert_eq!(c.pending_count()?, 1);
     assert_eq!(c.item(items[2].item_id())?, items[2]);
     assert_eq!(c.history()?.len(), 5);
-    assert!(c.begin_download(ids[2], 2_000_000)?);
+    assert_eq!(
+        std::fs::read(c.cas.path(in_flight).with_extension("part"))?,
+        b"unf"
+    );
+    assert!(c.begin_download(ids[2], 8)?);
     c.cas.put(ids[2], &[3u8; 100][..])?;
     c.downloaded(items[2].item_id(), ids[2])?;
     assert_eq!(c.cache_stats()?.bytes, 400);
+    drop(live);
+    c.acknowledge(&Msg::AppendAck {
+        op_id: pending,
+        became_head: false,
+        head_item_id: Some(items[4].item_id()),
+        head_rev: HeadRev(5),
+        event_seq: EventSeq::try_from(6_i64)?,
+    })?;
+    assert_eq!(c.trim_cache(0, 9)?.bytes, 100);
+    assert!(c.cas.path(ids[4]).is_file());
+    assert!(!c.cas.path(ids[1]).exists());
+    let export = c.cas.read_lease(ids[4]);
+    c.changes(&Msg::Changes {
+        events: vec![Change {
+            event_seq: EventSeq::try_from(6_i64)?,
+            item_id: items[4].item_id(),
+            item: None,
+            encrypted: None,
+            op_id: None,
+            meta: Default::default(),
+        }],
+        head_rev: HeadRev(6),
+        head_item_id: None,
+        has_more: false,
+        mutation_ack: false,
+    })?;
+    sc_core::collect(&root.join("client.db"), &c.cas, 10)?;
+    assert_eq!(c.trim_cache(0, 10)?.bytes, 100);
+    drop(export);
+    assert_eq!(c.trim_cache(0, 11)?.bytes, 0);
+    let db = rusqlite::Connection::open(root.join("client.db"))?;
+    assert!(db.query_row(
+        "SELECT state=0 AND lease_expires_at>0 FROM blobs WHERE blob_id=?",
+        [in_flight.0],
+        |r| r.get::<_, bool>(0)
+    )?);
     Ok(())
 }
 
@@ -524,6 +572,150 @@ fn provider_checks_once_before_publication_and_hashes_plaintext_even_when_sealed
         let mut plain = Vec::new();
         key.expect("key").decrypt(cas.open(id)?, &mut plain, size)?;
         assert_eq!(plain, bytes);
+    }
+    Ok(())
+}
+
+#[test]
+fn losing_online_receipt_leaves_the_remote_head_for_replay() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut c = SyncCoordinator::open(
+        &dir.path().join("profile"),
+        SpaceId([1; 16]),
+        Default::default(),
+        0,
+    )?;
+    c.welcome(c.state()?, 0, 0, 0)?;
+    let Msg::Changes { mut events, .. } = event(1, "123456")? else {
+        unreachable!()
+    };
+    let sent = c.online_only(
+        sc_core::CaptureOrigin::Otp,
+        events.remove(0).item.expect("otp"),
+        None,
+        1,
+    )?;
+    let remote = event(1, "remote winner")?;
+    let Msg::Changes {
+        head_item_id,
+        head_rev,
+        ..
+    } = &remote
+    else {
+        unreachable!()
+    };
+    c.acknowledge_online(
+        &sent,
+        &Msg::AppendAck {
+            op_id: sent.op,
+            became_head: false,
+            head_item_id: *head_item_id,
+            head_rev: *head_rev,
+            event_seq: EventSeq::try_from(2_i64)?,
+        },
+    )?;
+    assert_eq!(c.state()?.head_rev, HeadRev(0));
+    c.changes(&remote)?;
+    let id = head_item_id.expect("remote");
+    assert_eq!(c.wanted()?, Some(id));
+    assert_eq!(c.take_write(id)?.expect("copy").text, "remote winner");
+    assert!(c.take_write(id)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn online_echo_on_an_earlier_page_never_writes_the_local_clipboard() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut c = SyncCoordinator::open(
+        &dir.path().join("profile"),
+        SpaceId([1; 16]),
+        Default::default(),
+        0,
+    )?;
+    c.welcome(c.state()?, 0, 0, 0)?;
+    let mut first = event(1, "123456")?;
+    let Msg::Changes {
+        events, has_more, ..
+    } = &mut first
+    else {
+        unreachable!()
+    };
+    let sent = c.online_only(
+        sc_core::CaptureOrigin::Otp,
+        events[0].item.clone().expect("otp"),
+        None,
+        1,
+    )?;
+    events[0].op_id = Some(sent.op);
+    *has_more = true;
+    c.changes_during(&first, Some(&sent))?;
+    let mut tail = event(2, "history only")?;
+    let Msg::Changes {
+        head_item_id,
+        head_rev,
+        ..
+    } = &mut tail
+    else {
+        unreachable!()
+    };
+    *head_item_id = Some(sent.item_id);
+    *head_rev = HeadRev(1);
+    c.changes_during(&tail, Some(&sent))?;
+    assert_eq!(c.head()?, Some(sent.item_id));
+    assert!(c.wanted()?.is_none());
+    c.acknowledge_online(
+        &sent,
+        &Msg::AppendAck {
+            op_id: sent.op,
+            became_head: true,
+            head_item_id: Some(sent.item_id),
+            head_rev: HeadRev(1),
+            event_seq: EventSeq::try_from(1_i64)?,
+        },
+    )?;
+    assert!(c.wanted()?.is_none());
+    c.changes(&event(3, "later remote")?)?;
+    assert!(c.wanted()?.is_some());
+    Ok(())
+}
+
+#[test]
+fn provider_mime_aliases_and_opaque_share_fallback_are_origin_aware() -> Result<()> {
+    use sc_core::CaptureOrigin::{Clipboard, Screenshot, Share};
+    use std::io::{Seek, Write};
+    let tmp = tempfile::tempdir()?;
+    let cas = sc_storage::Cas::new(tmp.path())?;
+    let import = |origin, mime: &str, bytes: &[u8]| -> Result<ClipItem> {
+        let mut file = tempfile::tempfile()?;
+        file.write_all(bytes)?;
+        file.rewind()?;
+        Ok(
+            sc_core::files::import_provider(&cas, file, mime, "photo", None, origin, |_| true)?
+                .expect("admitted")
+                .0,
+        )
+    };
+    for mime in [
+        "image/heic",
+        "image/avif",
+        "image/bmp",
+        "image/svg+xml",
+        "image/tiff",
+    ] {
+        let item = import(Share, mime, b"opaque bytes")?;
+        assert_eq!(item.representations[0].mime, Mime::File);
+        assert_eq!(item.title.as_deref(), Some("photo"));
+        for origin in [Screenshot, Clipboard] {
+            assert!(import(origin, mime, b"opaque bytes").is_err());
+        }
+    }
+    let jpeg = b"\xff\xd8\xff\xc0\0\x0b\x08\0\x01\0\x01\x01\x01\x11\0";
+    for origin in [Share, Clipboard, Screenshot] {
+        assert_eq!(
+            import(origin, " IMAGE/JPG; q=1 ", jpeg)?.representations[0].mime,
+            Mime::Jpeg
+        );
+        assert!(import(origin, "image/jpg", b"not jpeg").is_err());
     }
     Ok(())
 }

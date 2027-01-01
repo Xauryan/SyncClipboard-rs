@@ -10,19 +10,34 @@ use std::sync::{
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::time::{Instant, timeout_at};
 
-// The map is deliberately weak. Only real consumers keep an HTTP transfer
-// alive, even if it is shared by preview, background delivery and manual save.
-static DOWNLOADS: Mutex<BTreeMap<PathBuf, Weak<Flight>>> = Mutex::new(BTreeMap::new());
+// Consumers share one Flight. A path outlives a cancelled Flight until
+// all of its I/O (including blocking open/commit) has released the writer.
+// Concurrent retries can therefore share a fresh Flight immediately.
+static DOWNLOADS: Mutex<BTreeMap<PathBuf, Weak<DownloadPath>>> = Mutex::new(BTreeMap::new());
 
-struct Flight {
+struct DownloadPath {
     path: PathBuf,
-    size: u64,
-    bytes: Arc<AtomicU64>,
-    result: watch::Receiver<Option<Result<(), Arc<anyhow::Error>>>>,
-    task: tokio::task::AbortHandle,
+    current: Mutex<Weak<Flight>>,
+    writer: Arc<tokio::sync::Mutex<()>>,
 }
 
-impl Drop for Flight {
+impl DownloadPath {
+    fn get(path: PathBuf) -> Arc<Self> {
+        let mut registry = DOWNLOADS.lock().expect("downloads");
+        if let Some(slot) = registry.get(&path).and_then(Weak::upgrade) {
+            return slot;
+        }
+        let slot = Arc::new(Self {
+            path,
+            current: Mutex::default(),
+            writer: Default::default(),
+        });
+        registry.insert(slot.path.clone(), Arc::downgrade(&slot));
+        slot
+    }
+}
+
+impl Drop for DownloadPath {
     fn drop(&mut self) {
         let mut registry = DOWNLOADS.lock().expect("downloads");
         if registry
@@ -31,6 +46,18 @@ impl Drop for Flight {
         {
             registry.remove(&self.path);
         }
+    }
+}
+
+struct Flight {
+    size: u64,
+    bytes: Arc<AtomicU64>,
+    result: watch::Receiver<Option<Result<(), Arc<anyhow::Error>>>>,
+    task: tokio::task::AbortHandle,
+}
+
+impl Drop for Flight {
+    fn drop(&mut self) {
         self.task.abort();
     }
 }
@@ -66,6 +93,15 @@ impl Drop for CancelPart {
             let _ = fs::remove_file(path);
         }
     }
+}
+
+// Rust drops fields in declaration order. Unlink while the file is
+// locked, close the handle, then let the next writer open this path.
+struct Part {
+    cancel: CancelPart,
+    file: tokio::fs::File,
+    writer: tokio::sync::OwnedMutexGuard<()>,
+    slot: Arc<DownloadPath>,
 }
 
 fn scan(cas: &Cas, id: BlobId) -> Result<UploadRequest> {
@@ -248,10 +284,9 @@ impl Transport {
 
     pub fn download(&self, cas: Cas, id: BlobId, size: u64) -> Result<Download> {
         ensure!(size <= MAX_FILE_SIZE, "file too large");
-        let path = cas.path(id);
-        let mut registry = DOWNLOADS.lock().expect("downloads");
-        if let Some(flight) = registry.get(&path).and_then(Weak::upgrade) {
-            drop(registry);
+        let slot = DownloadPath::get(cas.path(id));
+        let mut current = slot.current.lock().expect("download consumers");
+        if let Some(flight) = current.upgrade() {
             ensure!(flight.size == size, "conflicting blob sizes");
             return Ok(Download(flight));
         }
@@ -259,9 +294,10 @@ impl Transport {
         let bytes = Arc::new(AtomicU64::new(0));
         let progress = bytes.clone();
         let transport = self.clone();
+        let owner = slot.clone();
         let task = tokio::spawn(async move {
             let outcome = transport
-                .get_once(cas, id, size, &progress)
+                .get_once(owner, cas, id, size, &progress)
                 .await
                 .map_err(Arc::new);
             if outcome.is_ok() {
@@ -271,60 +307,66 @@ impl Transport {
         })
         .abort_handle();
         let flight = Arc::new(Flight {
-            path: path.clone(),
             size,
             bytes,
             result,
             task,
         });
-        registry.insert(path, Arc::downgrade(&flight));
+        *current = Arc::downgrade(&flight);
         Ok(Download(flight))
     }
 
-    async fn get_once(&self, cas: Cas, id: BlobId, size: u64, progress: &AtomicU64) -> Result<()> {
+    async fn get_once(
+        &self,
+        slot: Arc<DownloadPath>,
+        cas: Cas,
+        id: BlobId,
+        size: u64,
+        progress: &AtomicU64,
+    ) -> Result<()> {
+        let writer = slot.writer.clone().lock_owned().await;
         let store = cas.clone();
-        let file = tokio::task::spawn_blocking(move || {
-            // A previous owner could have published between the fast path
-            // and registration. Never replace the non-blocking OS lock.
-            match store.path(id).metadata() {
+        let part = tokio::task::spawn_blocking(move || {
+            // Re-check after any preceding writer has finished publishing.
+            match slot.path.metadata() {
                 Ok(m) if m.is_file() && m.len() == size => Ok(None),
                 Ok(_) => Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "wrong local blob size",
                 )),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    store.download_part(id).map(|file| {
-                        Some((
-                            file,
-                            CancelPart(Some(store.path(id).with_extension("part"))),
-                        ))
-                    })
+                    let file = store.download_part(id)?;
+                    Ok(Some(Part {
+                        cancel: CancelPart(Some(slot.path.with_extension("part"))),
+                        file: tokio::fs::File::from_std(file),
+                        writer,
+                        slot,
+                    }))
                 }
                 Err(e) => Err(e),
             }
         })
         .await??;
-        let Some((file, mut cancel)) = file else {
-            return Ok(());
-        };
-        let mut file = tokio::fs::File::from_std(file);
+        let Some(mut part) = part else { return Ok(()) };
         let mut discard = false;
         let result = self
-            .download_into(&mut file, id, size, &mut discard, progress)
+            .download_into(&mut part.file, id, size, &mut discard, progress)
             .await;
-        match finish_io(file, result).await {
-            Ok(file) => {
-                cancel.0 = None;
-                tokio::task::spawn_blocking(move || cas.finish_download(id, file, size)).await??;
-                Ok(())
+        let flushed = part.file.flush().await;
+        if let Err(error) = flushed.map_err(anyhow::Error::from).and(result) {
+            if !discard {
+                part.cancel.0 = None;
             }
-            Err(error) => {
-                if !discard {
-                    cancel.0 = None;
-                }
-                Err(error)
-            }
+            return Err(error);
         }
+        let file = part.file.into_std().await;
+        part.cancel.0 = None;
+        tokio::task::spawn_blocking(move || {
+            let _access = (part.writer, part.slot);
+            cas.finish_download(id, file, size)
+        })
+        .await??;
+        Ok(())
     }
 
     async fn download_into(

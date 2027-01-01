@@ -14,6 +14,20 @@ pub fn mark(db: &mut Connection, now: i64) -> Result<usize> {
 
 /// Let the server pin active upload manifests under this same writer lock.
 pub fn mark_in(tx: &rusqlite::Transaction<'_>, now: i64) -> Result<usize> {
+    mark_with_readers(tx, now, &[])
+}
+
+/// A purge can retire the last durable root while an export is still
+/// reading. Include the client's live readers in the same reachability pass.
+pub fn mark_client_in(tx: &rusqlite::Transaction<'_>, cas: &Cas, now: i64) -> Result<usize> {
+    mark_with_readers(tx, now, &cas.active_readers())
+}
+
+fn mark_with_readers(
+    tx: &rusqlite::Transaction<'_>,
+    now: i64,
+    readers: &[BlobId],
+) -> Result<usize> {
     tx.execute("DELETE FROM snapshot_leases WHERE expires_at<=?1", [now])?;
     // A 48-byte server owner starts with its space. Local owners share
     // the NULL lease scope, including stores created before spaces existed.
@@ -23,14 +37,28 @@ pub fn mark_in(tx: &rusqlite::Transaction<'_>, now: i64) -> Result<usize> {
         CASE WHEN length(owner)=48 THEN substr(owner,1,16) END AND cut_seq<removed_seq)",
         [],
     )?;
+    let pinned = if readers.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " OR blob_id IN ({})",
+            std::iter::repeat_n("?", readers.len())
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    };
+    let args = std::iter::once(&now as &dyn rusqlite::ToSql)
+        .chain(readers.iter().map(|id| &id.0 as &dyn rusqlite::ToSql));
     let count = tx.execute(
-        "WITH RECURSIVE live(id) AS (
+        &format!(
+            "WITH RECURSIVE live(id) AS (
              SELECT blob_id FROM blob_roots
-             UNION SELECT blob_id FROM blobs WHERE lease_expires_at>?1 AND state<>2
+             UNION SELECT blob_id FROM blobs WHERE (lease_expires_at>?1{pinned}) AND state<>2
              UNION SELECT child_id FROM blob_edges JOIN live ON parent_id=live.id
          )
-         UPDATE blobs SET state=2 WHERE state<>2 AND blob_id NOT IN (SELECT id FROM live)",
-        [now],
+         UPDATE blobs SET state=2 WHERE state<>2 AND blob_id NOT IN (SELECT id FROM live)"
+        ),
+        rusqlite::params_from_iter(args),
     )?;
     Ok(count)
 }

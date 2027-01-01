@@ -16,13 +16,13 @@
 
 | 接口 | 契约 |
 | --- | --- |
-| `submitClipboardFd(fd, mime, filename)` | 真实剪贴板复制，可离线排队。空流、无效图片头或尺寸返回失败。 |
-| `submitFd(fd, mime, filename)` | 保留分享入口，使用同样的流式校验和加密。 |
+| `submitClipboardFd(fd, mime, filename)` | 剪贴板图片可离线排队。只接受 PNG、JPEG、GIF、WebP，空流、无效图片头或尺寸返回失败。 |
+| `submitFd(fd, mime, filename)` | 前台分享。将 `image/jpg` 归一化成 JPEG，支持的图片按原格式流式校验和加密。HEIC、AVIF、BMP、SVG、TIFF 等其他格式按普通文件原样传输。 |
 | `submitScreenshotFd(fd, mime, filename)` | 在线图片，最多 20 MiB。 |
 | `submitOtp(code)` | 在线文本，由来源模块负责提取和 OTP 跨来源去重。 |
 | `lease.listenRemote { write -> … }` | 前台服务唯一写回消费者，旧的 `lease.listen { text -> … }` 只传递文本。 |
 
-截屏和验证码等待服务器确认，不写本地待发队列，不写回本机剪贴板。30 秒内的重复图片按成功忽略处理。锁库和档案切换清空去重状态。原始图片、明文摘要、验证码和凭据均不可写诊断日志。
+截屏和验证码共用每条连接独立的内存队列，按顺序等待服务器确认。在途和排队合计最多 8 条，满时拒绝新提交，断连时丢弃未完成项，不写本地待发队列，不写回本机剪贴板。30 秒内的重复图片按成功忽略处理。锁库和档案切换清空去重状态。原始图片、明文摘要、验证码和凭据均不可写诊断日志。
 
 `waitRemoteWrite()` 阻塞到写回事件或引擎停止。返回值含 `kind`（`text`、`image`、`file`）、`item_id`、`mime`、`size`、`text`、`name`、`encrypted`、`generation`。媒体仅携带元数据。它和兼容的 `waitText()` 消费同一通道，使用租约监听时无需另开读线程。异步写回前复核 `generation` 与 `status().local_clipboard_generation`。
 
@@ -43,7 +43,7 @@
 
 ## 传输、预览和保存
 
-- `startMediaFetch(itemId)` 返回正数任务 ID，失败返回 0。使用 `waitMediaFetch(jobId, timeoutMs)` 等待或采样。返回 JSON 含 `job_id`、`state`、`received_bytes` 和 `total_bytes`。字节数按传输对象计算，密文含认证帧。状态为 `running`、`complete`、`failed` 或等待中被取消的 `cancelled`。读取终态即释放任务。主动调用 `cancelMediaFetch(jobId)` 后不再复用该 ID。仅最后一个消费者取消才中止共享 HTTP 请求并删除临时文件。网络中断可保留可续传前缀。
+- `startMediaFetch(itemId)` 返回正数任务 ID，失败返回 0。使用 `waitMediaFetch(jobId, timeoutMs)` 等待或采样。返回 JSON 含 `job_id`、`state`、`received_bytes` 和 `total_bytes`。字节数按传输对象计算，密文含认证帧。状态为 `running`、`complete`、`failed` 或等待中被取消的 `cancelled`。读取终态即释放任务。主动调用 `cancelMediaFetch(jobId)` 后不再复用该 ID。仅最后一个消费者取消才中止共享 HTTP 请求并删除临时文件。可以立即重试，同一路径的新下载会等待前一次清理完成。网络中断可保留可续传前缀。
 - `imageShare(itemId)` 兼容旧名，可获取可导出条目的固定 `item`、`mime`、`size` 和 `encrypted`。仅明文图片提供 `blake3_hex`。使用 `exportBlobToFd(itemId, fd)` 流式导出。导出失败时调用方负责丢弃部分结果。
 - `ExportProvider.export(context, itemId)` 返回短期只读 URI。通过 `ExportProvider.clipboardData` 构造剪贴板数据，或对敏感文本使用 `markSensitive`。E2EE 图片后台写回默认关闭，开启后仍带敏感标志。
 - `MediaStoreSaver.save(context, itemId, displayName, automatic)` 仅适用于 API 29 及以上。自动保存必须显式传入 `automatic = true`，加密档案一律拒绝自动保存。监听器检查 `MediaStoreSaver.ignoreMediaIds` 并排除本应用的图片目录。
@@ -51,6 +51,14 @@
 
 ## 电源、流量和诊断
 
-`MobilePolicy.canSyncOnce(context)` 可在加载 JNI 之前检查持久化的手动暂停和实时系统条件。前台服务通过 `Native.environment(EnvState.current(context))` 或 `onEnvironmentChanged(netAvailable, metered, screenOn, batterySaver)` 上报环境。手动暂停优先，其次是省电、计量网络和熄屏。对应 `pause_reason` 为 `manual`、`battery_saver`、`metered`、`screen_off`，未暂停时为空。仅熄屏断连时仍允许 `Engine.syncOnce` 短暂追平。默认熄屏宽限 30 秒，自动下载上限为非计量 5 MiB、计量 0，客户端缓存默认 256 MiB。
+`MobilePolicy.canSyncOnce(context)` 在加载 JNI 前检查档案配对、锁库标记、持久化手动暂停和实时系统条件。锁库或尚未配对时返回 `false`。冷启动只使用有截止时间的短连接，结束后释放引擎，不启动常驻连接或熄屏计时器。前台服务通过 `Native.environment(EnvState.current(context))` 或 `onEnvironmentChanged(netAvailable, metered, screenOn, batterySaver)` 上报环境。手动暂停优先，其次是省电、计量网络和熄屏。对应 `pause_reason` 为 `manual`、`battery_saver`、`metered`、`screen_off`，未暂停时为空。仅熄屏断连时仍允许 `Engine.syncOnce` 短暂追平。默认熄屏宽限 30 秒，自动下载上限为非计量 5 MiB、计量 0，客户端缓存默认 256 MiB。
+
+| 暂停原因 | 后台自动同步和 FCM | 用户主动操作 |
+| --- | --- | --- |
+| `manual` | 停止，取消已有下载任务 | 拒绝新提交、拉取、下载、正文读取、预览和导出，包括缓存命中。历史列表、状态和缓存运维仍可用。 |
+| `battery_saver`、`metered` | 停止，拒绝 FCM 唤醒 | 允许 `submitFd`、`startMediaFetch`、`readItemText`、`imageBytes` 和 FD 或路径导出。主动分享可借用短连接发送待发内容，不恢复常驻连接。 |
+| `screen_off` | 关闭常驻连接，允许限时 FCM 追平 | 允许主动访问。 |
+
+客户端在下载入根或收到提交确认后释放临时上传租期。导出期间用内存租约保护数据，最后一个读者关闭后，非 Head、无待发引用且可从服务端恢复的媒体可以立即回收。`trimCache(0)` 不删除历史记录。
 
 `DiagLog.record(module, level, event)` 仅接受枚举。最多保留 500 条，`snapshot` 和 `export` 可按模块与级别过滤。不向外部日志转发原始 JSON、异常对象或剪贴板内容。

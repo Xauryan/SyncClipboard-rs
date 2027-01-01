@@ -4,7 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import org.json.JSONObject
 
-/** Background calls share one decoder, including admission of encoded bytes.
+/** Fetches can overlap. Only bitmap decoding occupies the shared decoder.
  * No bitmap cache survives a profile change or lock. */
 object ImageDecode {
     const val THUMBNAIL = 1024
@@ -19,7 +19,7 @@ object ImageDecode {
         return sample
     }
 
-    @Synchronized fun decode(itemId: String, bound: Int = THUMBNAIL): Bitmap? {
+    fun decode(itemId: String, bound: Int = THUMBNAIL): Bitmap? {
         val epoch = ExportProvider.epoch
         val info = Native.imageShare(itemId)?.let(::JSONObject) ?: return null
         if (!info.getString("mime").startsWith("image/") || info.getLong("size") !in 1L..MAX_BYTES.toLong()) return null

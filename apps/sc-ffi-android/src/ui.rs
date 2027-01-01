@@ -13,7 +13,7 @@ fn revision(s: &sc_client::Status) -> IpcEvent {
     }
 }
 
-pub fn session(mut client: Client) -> Result<Session> {
+pub fn session(mut client: Client, gate: Arc<tokio::sync::Mutex<sync::Gate>>) -> Result<Session> {
     let (send, mut requests) = mpsc::channel::<UiRequest>(16);
     let (events, rx) = watch::channel(revision(&client.status.borrow()));
     tokio::spawn(async move {
@@ -24,7 +24,7 @@ pub fn session(mut client: Client) -> Result<Session> {
                 }
                 next=requests.recv()=>{
                     let Some((req,reply))=next else{break};
-                    let response=dispatch(&client,req).await.map_err(std::io::Error::other);
+                    let response=dispatch(&client,&gate,req).await.map_err(std::io::Error::other);
                     let _=reply.send(response);
                 }
             }
@@ -33,7 +33,11 @@ pub fn session(mut client: Client) -> Result<Session> {
     Ok(Session::embedded(send, rx)?)
 }
 
-async fn dispatch(client: &Client, req: Request) -> Result<Response> {
+async fn dispatch(
+    client: &Client,
+    gate: &tokio::sync::Mutex<sync::Gate>,
+    req: Request,
+) -> Result<Response> {
     let cmd = match req {
         Request::Capabilities => {
             return Ok(Response::Capabilities(
@@ -86,6 +90,7 @@ async fn dispatch(client: &Client, req: Request) -> Result<Response> {
             plain_text_only,
         },
         Request::Thumbnail(id) => {
+            ensure!(!gate.lock().await.manual(), "manually paused");
             let (_, path) = client.image_source(id).await?;
             return Ok(Response::Thumbnail {
                 item_id: id,
@@ -175,8 +180,20 @@ pub(super) fn control(json: &str) -> Result<String> {
             engine.vault_edit(vault::Edit::Rotate(Some(id)))?;
             Response::Ok
         }
+        Request::PullAndApply if engine.gate.blocking_lock().paused() => {
+            // An explicit read is still possible while background WSS is
+            // sleeping. The caller applies the returned content itself.
+            engine.check_foreground()?;
+            let id = media::owner(&engine, "")?;
+            let item = engine.runtime.block_on(engine.client.describe(id))?;
+            if item.representations.iter().any(|r| r.mime == Mime::Text) {
+                Response::Text(engine.runtime.block_on(engine.client.read_item_text(id))?)
+            } else {
+                Response::Head(Some(id))
+            }
+        }
         Request::PullAndApply => {
-            ensure!(engine.pause_until() == 0, "sync paused");
+            engine.check_foreground()?;
             let mut writes = engine.client.writes.clone();
             writes.borrow_and_update();
             engine.run(Command::PullAndApply)?;
@@ -192,7 +209,9 @@ pub(super) fn control(json: &str) -> Result<String> {
         Request::BatchPatch { item_ids, patch } if revisions.is_some() => engine
             .runtime
             .block_on(batch(&engine.client, item_ids, patch, revisions))?,
-        req => engine.runtime.block_on(dispatch(&engine.client, req))?,
+        req => engine
+            .runtime
+            .block_on(dispatch(&engine.client, &engine.gate, req))?,
     };
     Ok(if response == Response::Ok {
         json!({"Ok":true}).to_string()
@@ -275,31 +294,18 @@ fn mobile_control(engine: &Running, input: &Value) -> Result<Option<Value>> {
     if let Some(limit) = field("RecentItems", "limit") {
         let limit = limit.as_u64().context("expected limit")?.clamp(1, 200) as u16;
         return engine.runtime.block_on(async {
-            let page = client.query(sc_model::HistoryQuery { recent_first:true,limit,..Default::default() }).await?;
-            let mut seen = std::collections::HashSet::new();
-            let mut items = Vec::new();
-            for row in page.rows {
-                if !seen.insert(row.item_id) {continue;}
-                let item = client.describe(row.item_id).await?;
-                let rep = item.representations.iter().find(|r|r.mime!=Mime::Html).context("missing content")?;
-                let kind = match row.kind {
-                    sc_model::HistoryKind::Text => "text",
-                    sc_model::HistoryKind::Image => "image",
-                    sc_model::HistoryKind::File => "file",
-                };
-                items.push(json!({
-                    "item_id":hex::encode(row.item_id.0), "kind":kind, "mime":rep.mime.as_str(),
-                    "size_bytes":row.size_bytes,"cached":client.cached(rep),"preview":row.preview,
-                    "title":row.title,"name":item.title,"accessed_at_ms":row.accessed_at_ms,
-                    "record_rev":row.record_rev,"is_tree":row.is_tree,"pinned":row.pinned,
-                }));
-            }
-            ensure!(!*engine.stopped.borrow(),"engine stopped");
-            Ok(Some(json!({"RecentItems":items,"revision":page.revision,"head_rev":page.head_rev,
-                "head":client.status.borrow().head.map(|v|hex::encode(v.0)),"encrypted":client.encrypted()})))
+            let page = client
+                .query(sc_model::HistoryQuery {
+                    recent_first: true,
+                    limit,
+                    ..Default::default()
+                })
+                .await?;
+            recent_snapshot(engine, page).await.map(Some)
         });
     }
     if let Some(item) = field("ReadItemText", "item_id") {
+        engine.check_foreground()?;
         let id = media::owner(engine, item.as_str().context("expected item id")?)?;
         let text = engine.runtime.block_on(client.read_item_text(id))?;
         ensure!(!*engine.stopped.borrow(), "engine stopped");
@@ -340,4 +346,46 @@ fn mobile_control(engine: &Running, input: &Value) -> Result<Option<Value>> {
     Ok(Some(
         json!({"CacheStats":{"bytes":stats.bytes,"blobs":stats.blobs,"cas_max_bytes":stats.cas_max_bytes}}),
     ))
+}
+
+pub(super) async fn recent_snapshot(
+    engine: &Running,
+    page: sc_model::HistoryPage,
+) -> Result<Value> {
+    let client = &engine.client;
+    let mut seen = std::collections::HashSet::new();
+    let mut items = Vec::new();
+    for row in page.rows {
+        if !seen.insert(row.item_id) {
+            continue;
+        }
+        let item = match client.describe(row.item_id).await {
+            Ok(item) => item,
+            // A purge between the page read and this lookup only
+            // invalidates that row. Do not mask a stable-page error.
+            Err(_) if client.status.borrow().history_revision != page.revision => continue,
+            Err(error) => return Err(error),
+        };
+        let rep = item
+            .representations
+            .iter()
+            .find(|r| r.mime != Mime::Html)
+            .context("missing content")?;
+        let kind = match row.kind {
+            sc_model::HistoryKind::Text => "text",
+            sc_model::HistoryKind::Image => "image",
+            sc_model::HistoryKind::File => "file",
+        };
+        items.push(json!({
+            "item_id":hex::encode(row.item_id.0), "kind":kind, "mime":rep.mime.as_str(),
+            "size_bytes":row.size_bytes,"cached":client.cached(rep),"preview":row.preview,
+            "title":row.title,"name":item.title,"accessed_at_ms":row.accessed_at_ms,
+            "record_rev":row.record_rev,"is_tree":row.is_tree,"pinned":row.pinned,
+        }));
+    }
+    ensure!(!*engine.stopped.borrow(), "engine stopped");
+    Ok(
+        json!({"RecentItems":items,"revision":page.revision,"head_rev":page.head_rev,
+                "head":client.status.borrow().head.map(|v|hex::encode(v.0)),"encrypted":client.encrypted()}),
+    )
 }

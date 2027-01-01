@@ -218,9 +218,14 @@ pub fn import_provider(
     mut admit: impl FnMut([u8; 32]) -> bool,
 ) -> Result<Option<(ClipItem, Option<crate::vault::StreamKey>)>> {
     check_name(name)?;
-    let mut input = ProviderStream::new(file, mime, true, &mut admit)?;
+    let mut input = ProviderStream::new(file, mime, true, &mut admit);
+    if matches!(
+        origin,
+        crate::CaptureOrigin::Clipboard | crate::CaptureOrigin::Screenshot
+    ) {
+        ensure!(input.mime.compressed_media(), "expected supported image");
+    }
     if origin == crate::CaptureOrigin::Screenshot {
-        ensure!(input.mime.compressed_media(), "expected screenshot image");
         input.limit = 20 * 1024 * 1024;
     }
     let result = match vault {
@@ -259,23 +264,24 @@ impl<'a> ProviderStream<'a> {
         mime: &str,
         reject_empty: bool,
         admit: &'a mut dyn FnMut([u8; 32]) -> bool,
-    ) -> Result<Self> {
+    ) -> Self {
         let kind = mime
             .split(';')
             .next()
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase();
-        let mime = kind
-            .parse::<Mime>()
-            .ok()
-            .filter(|m| m.compressed_media())
-            .unwrap_or(Mime::File);
-        ensure!(
-            !kind.starts_with("image/") || mime.compressed_media(),
-            "unsupported image type"
-        );
-        Ok(Self {
+        // A share can carry an arbitrary attachment. Known images must
+        // still pass the same validation, including the common JPG alias.
+        let mime = match kind.as_str() {
+            "image/jpg" => Mime::Jpeg,
+            other => other
+                .parse::<Mime>()
+                .ok()
+                .filter(|m| m.compressed_media())
+                .unwrap_or(Mime::File),
+        };
+        Self {
             file,
             mime,
             size: 0,
@@ -289,7 +295,7 @@ impl<'a> ProviderStream<'a> {
             digest: blake3::Hasher::new(),
             admit,
             duplicate: false,
-        })
+        }
     }
 }
 

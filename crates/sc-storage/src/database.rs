@@ -131,6 +131,17 @@ pub fn add_root(db: &Connection, owner: &[u8], id: BlobId) -> Result<()> {
     Ok(())
 }
 
+/// A client with a committed root no longer needs the temporary upload
+/// grace period. Never shorten an in-progress download's state=0 lease.
+pub fn release_root_upload(tx: &rusqlite::Transaction<'_>, owner: &[u8]) -> Result<()> {
+    tx.execute(
+        "UPDATE blobs SET lease_expires_at=0 WHERE state=1 AND blob_id IN
+        (SELECT blob_id FROM blob_roots WHERE owner=? AND removed_seq IS NULL)",
+        [owner],
+    )?;
+    Ok(())
+}
+
 pub fn remove_root(db: &Connection, owner: &[u8], id: BlobId, removed: EventSeq) -> Result<()> {
     db.execute(
         "UPDATE blob_roots SET removed_seq=?3
