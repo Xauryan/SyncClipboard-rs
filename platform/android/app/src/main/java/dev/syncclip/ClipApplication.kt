@@ -5,12 +5,18 @@ import android.app.Application
 class ClipApplication : Application(), PushProvider {
     override fun onCreate() {
         super.onCreate()
+        QuickSheetEntry.bind(QuickSheetActivity::class.java)
+        SystemIntegration.install(this)
         // A missing or disabled services package must not affect quick entry.
         runCatching { Fcm.restore(this) }
     }
 
     override fun configurePush(server: String, options: PushOptions?, report: (String) -> Unit) {
-        runCatching { Fcm.configure(this, server, options, report) }
-            .onFailure { report("仅前台或常规连接同步") }
+        // Keep the messaging module's human-readable status out of the bilingual UI.
+        runCatching {
+            Fcm.configure(this, server, options) { status ->
+                report(if (status.contains("已启用")) "ready" else "regular")
+            }
+        }.onFailure { report("regular") }
     }
 }

@@ -1,6 +1,16 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.RECEIVE_SMS" />
+    <uses-feature android:name="android.hardware.telephony" android:required="false" />
     <application android:name="dev.syncclip.ClipApplication" android:label="SyncClipboard"
         android:allowBackup="false" android:extractNativeLibs="false" android:usesCleartextTraffic="false"
-        android:theme="@android:style/Theme.Material.Light.NoActionBar" />
+        android:theme="@style/Theme.SyncClip">
+        <activity android:name="dev.syncclip.QuickSheetActivity"
+            android:exported="false" android:excludeFromRecents="true"
+            android:taskAffinity="" android:launchMode="singleTop"
+            android:theme="@style/Theme.SyncClip.QuickSheet" />
+    </application>
 </manifest>
