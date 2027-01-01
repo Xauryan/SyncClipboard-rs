@@ -47,6 +47,12 @@ const TITLE: &str = "机密文件名-596b38";
 const TAG: &str = "私密标签-61233f";
 
 fn read_audit_bytes(path: &Path) -> Result<Vec<u8>> {
+    // Active OS lock sentinels (e.g. server.lock, .gc.lock) are 0-byte files
+    // held under mandatory byte-range locks on Windows; metadata proves zero
+    // payload bytes without calling ReadFile on the locked range.
+    if fs::metadata(path)?.len() == 0 {
+        return Ok(Vec::new());
+    }
     #[cfg(windows)]
     if path
         .file_name()
@@ -54,13 +60,13 @@ fn read_audit_bytes(path: &Path) -> Result<Vec<u8>> {
         .is_some_and(|name| name.ends_with("-shm"))
     {
         use std::io::{Read, Seek, SeekFrom};
-        // SQLite WAL on Windows places mandatory byte-range locks on the
-        // 8-byte lock table at offsets 120..128 of the -shm index file.
+        // SQLite WAL on Windows places mandatory byte-range locks on
+        // WIN_SHM_BASE..=WIN_SHM_DMS (offsets 120..129) of the -shm index.
         let mut file = fs::File::open(path)?;
         let mut bytes = Vec::new();
         (&file).take(120).read_to_end(&mut bytes)?;
-        if file.metadata()?.len() > 128 {
-            file.seek(SeekFrom::Start(128))?;
+        if file.metadata()?.len() > 129 {
+            file.seek(SeekFrom::Start(129))?;
             file.read_to_end(&mut bytes)?;
         }
         return Ok(bytes);
@@ -76,7 +82,7 @@ fn audit(path: &Path) -> Result<usize> {
             count += audit(&p)?;
             continue;
         }
-        let bytes = read_audit_bytes(&p)?;
+        let bytes = read_audit_bytes(&p).with_context(|| format!("audit {}", p.display()))?;
         for needle in [SECRET, TITLE, TAG] {
             assert!(
                 !bytes.windows(needle.len()).any(|w| w == needle.as_bytes()),
