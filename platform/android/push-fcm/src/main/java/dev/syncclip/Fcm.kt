@@ -13,14 +13,50 @@ import com.google.firebase.installations.FirebaseInstallations
 import com.google.firebase.messaging.FirebaseMessaging
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
+import java.io.File
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
-internal data class Project(val server: String, val options: PushOptions)
+internal data class Project(
+    val server: String, val options: PushOptions, val profileId: String = ProfileStore.DEFAULT
+)
 
 internal fun syncSignal(data: Map<String, String>) =
     data.size == 2 && data["v"] == "1" && data["type"] == "sync"
+
+// Firebase operations may block on the worker. Stop accepting the old sender
+// immediately, and prevent a late initialization from publishing a stale route.
+internal class PushBinding {
+    @Volatile var current: Project? = null
+    private var revision = 0L
+
+    @Synchronized fun changing(server: String, options: PushOptions?): Long {
+        if (current?.server != server || current?.options != options) current = null
+        return ++revision
+    }
+
+    @Synchronized fun isLatest(request: Long) = request == revision
+
+    @Synchronized fun publish(request: Long, project: Project): Boolean {
+        if (request != revision) return false
+        current = project
+        return true
+    }
+
+    fun receive(
+        data: Map<String, String>, from: String?, canSyncOnce: () -> Boolean,
+        activeProfile: () -> String, syncOnce: () -> Unit
+    ) {
+        val project = current ?: return
+        if (!syncSignal(data) || from != project.options.gcmSenderId) return
+        if (!canSyncOnce() || activeProfile() != project.profileId || current !== project) {
+            DiagLog.record(DiagLog.Module.PUSH, DiagLog.Level.INFO, DiagLog.Event.SKIPPED)
+            return
+        }
+        syncOnce()
+    }
+}
 
 // Deleting either remote credential can fail independently (revoked key,
 // deleted project or offline Google services). Local retirement must finish.
@@ -54,14 +90,16 @@ private fun <T> Task<T>.await(): T = Tasks.await(this, 8, TimeUnit.SECONDS)
  * to Firebase. All changes and token callbacks are serialized on one worker. */
 object Fcm {
     private val worker = ThreadPoolExecutor(0, 1, 15, TimeUnit.SECONDS, LinkedBlockingQueue())
-    @Volatile private var current: Project? = null
+    private val binding = PushBinding()
 
     private fun preferences(context: Context) = context.getSharedPreferences("push", Context.MODE_PRIVATE)
     private fun SharedPreferences.project(): Project? {
         fun read(key: String) = getString(key, null).orEmpty()
         val options = PushOptions(read("projectId"), read("applicationId"), read("apiKey"), read("gcmSenderId"))
         val server = read("server")
-        return if (server.isNotBlank() && options.complete()) Project(server, options) else null
+        // Pre-profile installations all migrate to the default profile.
+        val profileId = read("profileId").ifBlank { ProfileStore.DEFAULT }
+        return if (server.isNotBlank() && options.complete()) Project(server, options, profileId) else null
     }
 
     private fun SharedPreferences.replace(project: Project?) {
@@ -69,6 +107,7 @@ object Fcm {
         if (project != null) {
             val options = project.options
             edit.putString("server", project.server)
+                .putString("profileId", project.profileId)
                 .putString("projectId", options.projectId)
                 .putString("applicationId", options.applicationId)
                 .putString("apiKey", options.apiKey)
@@ -100,13 +139,17 @@ object Fcm {
         val project = prefs.project() ?: return
         if (!prefs.getBoolean("retiring", false) && supported(context)) {
             initialize(context, project)
-            current = project
+            binding.current = project
         }
     }
 
     private fun retire(context: Context, old: Project, prefs: SharedPreferences, available: Boolean) {
-        current = null
-        prefs.edit().putBoolean("retiring", true).commit()
+        binding.current = null
+        // Persist the marker before any remote call, including unregister.
+        if (!prefs.edit().putBoolean("retiring", true).commit())
+            DiagLog.record(DiagLog.Module.PUSH, DiagLog.Level.WARN, DiagLog.Event.WRITE_FAILED)
+        // Only the previous profile's authenticated engine may unsubscribe it.
+        runCatching { withEngine(context, old) { Native.unregisterPushToken() } }
         val ready = available && runCatching { initialize(context, old) }.isSuccess
         retireProject(
             deleteToken = { if (ready) FirebaseMessaging.getInstance().deleteToken().await() },
@@ -116,30 +159,32 @@ object Fcm {
         )
     }
 
-    fun configure(context: Context, server: String, options: PushOptions?, report: (String) -> Unit) {
+    @Synchronized fun configure(context: Context, server: String, options: PushOptions?, report: (String) -> Unit) {
+        val request = binding.changing(server, options)
         worker.execute {
             val status = runCatching {
                 val prefs = preferences(context)
                 val old = prefs.project()
-                val next = options?.takeIf { it.complete() }?.let { Project(server, it) }
+                val next = options?.takeIf { server.isNotBlank() && it.complete() }?.let {
+                    Project(server, it, ProfileStore(context).active().id)
+                }
                 if (old == null && next == null) return@runCatching REGULAR
                 val available = runCatching { supported(context) }.getOrDefault(false)
-                if (!available) current = null
+                if (!available) binding.current = null
                 val registered = reconcileProject(
                     old, next, prefs.getBoolean("retiring", false), available,
-                    retire = { previous ->
-                        if (previous.server == server) runCatching {
-                            withEngine(context, server) { Native.unregisterPushToken() }
-                        }
-                        retire(context, previous, prefs, available)
-                    },
+                    retire = { previous -> retire(context, previous, prefs, available) },
                     activate = { project ->
-                        if (current != project) {
-                            prefs.replace(project)
+                        if (!binding.isLatest(request)) return@reconcileProject false
+                        if (binding.current != project) {
+                            // Profile selection can change during retirement. Check
+                            // the authenticated identity before persisting a route.
+                            if (!withEngine(context, project) { binding.isLatest(request) })
+                                return@reconcileProject false
                             initialize(context, project)
-                            current = project
+                            prefs.replace(project)
                         }
-                        register(context, project, null)
+                        binding.publish(request, project) && register(context, project, null)
                     }
                 )
                 if (registered) "已启用无正文推送唤醒" else REGULAR
@@ -148,9 +193,12 @@ object Fcm {
         }
     }
 
-    private fun withEngine(context: Context, server: String, submit: () -> Boolean): Boolean {
+    private fun withEngine(context: Context, project: Project, submit: () -> Boolean): Boolean {
+        if (ProfileStore(context).active().id != project.profileId) return false
         val owner = Engine.acquire(context) ?: return false
-        return owner.use { Engine.serverId() == server && submit() }
+        return owner.use {
+            File(it.home).name == project.profileId && Engine.serverId() == project.server && it.isActive() && submit()
+        }
     }
 
     private fun register(context: Context, project: Project, callback: String?): Boolean {
@@ -158,22 +206,26 @@ object Fcm {
         val token = FirebaseMessaging.getInstance().token.await()
         if (callback != null && token != callback) return false
         val fid = FirebaseInstallations.getInstance().id.await()
-        return withEngine(context, project.server) { Native.registerPushToken(token, fid) }
+        if (binding.current !== project) return false
+        return withEngine(context, project) {
+            binding.current === project && Native.registerPushToken(token, fid)
+        }
     }
 
     fun token(context: Context, token: String) {
-        val project = current ?: return
+        val project = binding.current ?: return
         worker.execute {
-            if (project == current) runCatching { register(context, project, token) }
+            if (project === binding.current) runCatching { register(context, project, token) }
         }
     }
 
     fun receive(context: Context, data: Map<String, String>, from: String?) {
-        val project = current ?: return
-        if (!syncSignal(data) || from != project.options.gcmSenderId) return
         // FirebaseMessagingService already runs this callback on its worker.
         // Finish within the wake window. Never launch a service or read a clip.
-        Engine.syncOnce(context, 8_000)
+        binding.receive(data, from,
+            canSyncOnce = { MobilePolicy.canSyncOnce(context) },
+            activeProfile = { ProfileStore(context).active().id },
+            syncOnce = { Engine.syncOnce(context.applicationContext, 8_000) })
     }
 }
 

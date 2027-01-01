@@ -17,11 +17,15 @@ dependencies {
 
 tasks.register("verifyIsolation") {
     doLast {
-        val runtime = configurations.getByName("releaseRuntimeClasspath")
-        check(runtime.incoming.resolutionResult.allComponents.none {
-            val id = it.moduleVersion ?: return@none false
-            id.group.startsWith("androidx.compose") || id.name.endsWith("-compose") ||
-                id.name.startsWith("firebase-analytics") || id.name.startsWith("play-services-measurement")
-        }) { "Unexpected UI or analytics dependency in push-fcm" }
+        for (variant in listOf("debug", "release")) for (scope in listOf("Compile", "Runtime")) {
+            val path = configurations.getByName("${variant}${scope}Classpath")
+            path.incoming.resolutionResult.allComponents.forEach {
+                val id = it.moduleVersion ?: return@forEach
+                check(!id.group.startsWith("androidx.compose") && !id.name.endsWith("-compose") &&
+                    !id.group.startsWith("top.yukonga.miuix") && id.name != "ui-main" &&
+                    !id.name.startsWith("firebase-analytics") && !id.name.startsWith("play-services-measurement")
+                ) { "Unexpected dependency in push-fcm ${path.name}: $id" }
+            }
+        }
     }
 }
