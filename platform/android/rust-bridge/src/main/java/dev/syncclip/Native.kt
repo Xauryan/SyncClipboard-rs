@@ -3,6 +3,7 @@ package dev.syncclip
 import android.content.Context
 import java.io.Closeable
 import java.io.File
+import org.json.JSONObject
 import kotlin.concurrent.thread
 
 object Native {
@@ -38,27 +39,67 @@ object Native {
     @JvmStatic external fun exportBlobToPath(item: String, path: String): Boolean
     @JvmStatic external fun pullText(): String?
     @JvmStatic external fun waitText(): String?
+    @JvmStatic external fun waitRemoteWrite(): String?
+    @JvmStatic external fun waitRevision(after: Long, timeoutMs: Int): Long
+    @JvmStatic external fun notifyClipboardChanged(): Boolean
+    @JvmStatic external fun onEnvironmentChanged(netAvailable: Boolean, metered: Boolean, screenOn: Boolean, batterySaver: Boolean): Boolean
+    @JvmStatic external fun submitClipboardFd(rawFd: Int, mime: String, filename: String): Boolean
+    @JvmStatic external fun submitScreenshotFd(rawFd: Int, mime: String, filename: String): Boolean
+    @JvmStatic external fun submitOtp(code: String): Boolean
+    @JvmStatic external fun exportBlobToFd(itemId: String, rawFd: Int): Boolean
+    @JvmStatic external fun startMediaFetch(itemId: String): Long
+    @JvmStatic external fun waitMediaFetch(jobId: Long, timeoutMs: Int): String?
+    @JvmStatic external fun cancelMediaFetch(jobId: Long): Boolean
+
+    private fun request(name: String, value: Any): JSONObject? =
+        control(JSONObject().put(name, value).toString())?.let(::JSONObject)
+    fun quickSnapshot(limit: Int = 12) = request("RecentItems", limit)
+    fun readItemText(itemId: String) = request("ReadItemText", itemId)?.getString("Text")
+    fun setEndpoint(endpoint: String) = request("SetEndpoint", endpoint)?.optBoolean("Ok") == true
+    fun cacheStats() = request("CacheStats", JSONObject())?.getJSONObject("CacheStats")
+    fun trimCache(targetBytes: Long) = request("TrimCache", targetBytes)?.getJSONObject("CacheStats")
+    fun updateMobilePolicy(policy: MobilePolicy) = request("UpdateMobilePolicy", policy.toJson())?.optBoolean("Ok") == true
+    fun ignoreSavedImage(blake3Hex: String) = request("IgnoreSavedImage", blake3Hex)?.optBoolean("Ok") == true
+    fun environment(env: EnvState) = onEnvironmentChanged(env.netAvailable, env.metered, env.screenOn, env.batterySaver)
+
     @JvmStatic external fun awaitPending(): Boolean
     @JvmStatic external fun uiSendAction(json: String): Boolean
     @JvmStatic external fun uiPollPatch(timeoutMs: Int): String?
 }
 
-// Acquire and release are serialized on background callers. Lease identity
-// makes a duplicate close harmless even after a stop and subsequent restart.
+data class RemoteWrite(
+    val kind: String, val itemId: String, val mime: String, val size: Long,
+    val text: String?, val name: String?, val encrypted: Boolean, val generation: Long
+) {
+    // Avoid accidental payload disclosure from diagnostic formatting.
+    override fun toString() = "RemoteWrite(redacted)"
+    companion object {
+        fun parse(value: String): RemoteWrite = JSONObject(value).run {
+            RemoteWrite(getString("kind"), getString("item_id"), getString("mime"), getLong("size"),
+                if (isNull("text")) null else getString("text"), if (isNull("name")) null else getString("name"),
+                getBoolean("encrypted"), getLong("generation"))
+        }
+    }
+}
+
 class EngineLifecycle(
     private val start: (String, String) -> Boolean,
     private val stop: () -> Unit,
     private val waitForText: () -> String? = { Native.waitText() },
-    private val detachMonitor: () -> Unit = {}
+    private val detachMonitor: () -> Unit = {},
+    private val waitForRemote: (() -> RemoteWrite?)? = null
 ) {
     private val owners = mutableSetOf<Lease>()
+    private var activeHome: String? = null
     private var reader: Thread? = null
-    @Volatile private var listener: Pair<Lease, (String) -> Unit>? = null
+    @Volatile private var listener: Pair<Lease, (RemoteWrite) -> Unit>? = null
     @Volatile private var stopping = false
 
-    inner class Lease internal constructor() : Closeable {
+    inner class Lease internal constructor(val home: String) : Closeable {
         override fun close() = release(this)
-        fun listen(callback: (String) -> Unit) = attach(this, callback)
+        fun listen(callback: (String) -> Unit) = attach(this) { it.text?.let(callback) }
+        fun listenRemote(callback: (RemoteWrite) -> Unit) = attach(this, callback)
+        fun isActive(): Boolean = synchronized(this@EngineLifecycle) { this in owners }
     }
 
     @Synchronized fun acquire(
@@ -66,37 +107,51 @@ class EngineLifecycle(
     ): Lease? {
         if (owners.isEmpty()) {
             if (!(unlock?.invoke(home) ?: start(home, invitation))) return null
+            activeHome = home
             stopping = false
-        } else if (invitation.isNotEmpty() || unlock != null) return null
-        return Lease().also { owners.add(it) }
+        } else if (activeHome != home || invitation.isNotEmpty() || unlock != null) return null
+        return Lease(home).also { owners.add(it) }
     }
 
-    @Synchronized fun syncOnce(home: String, timeoutMs: Int): Boolean {
-        if (owners.isEmpty() && !Native.init(home, "")) return false
+    @Synchronized internal fun acquirePrepared(home: String, invitation: String, boot: () -> Boolean): Lease? =
+        if (owners.isEmpty()) acquire(home, invitation) { boot() } else acquire(home, invitation)
+
+    @Synchronized fun syncOnce(home: String, timeoutMs: Int, prepare: () -> Boolean = { Native.init(home, "") }): Boolean {
+        if (owners.isEmpty()) {
+            if (!prepare()) return false
+        } else if (activeHome != home) return false
         return Native.syncOnce(timeoutMs)
     }
 
     @Synchronized fun lock(): Boolean {
         if (owners.isEmpty() || !Native.lockVault()) return false
-        owners.clear()
-        listener = null
-        stopping = true
-        reader?.join()
-        reader = null
+        retire(alreadyStopped = true)
         return true
     }
 
-    // waitText blocks until a remote write or native shutdown. Keep one reader
-    // per engine, detach the service immediately and never compete for events
-    // with a stale service thread after a restart.
-    @Synchronized private fun attach(owner: Lease, callback: (String) -> Unit) {
+    @Synchronized fun retire() = retire(alreadyStopped = false)
+
+    private fun retire(alreadyStopped: Boolean) {
+        stopping = true
+        listener = null
+        owners.clear()
+        if (activeHome != null && !alreadyStopped) stop()
+        activeHome = null
+        if (reader !== Thread.currentThread()) reader?.join()
+        reader = null
+    }
+
+    @Synchronized private fun attach(owner: Lease, callback: (RemoteWrite) -> Unit) {
         if (owner !in owners) return
         listener = owner to callback
         if (reader?.isAlive == true) return
         reader = thread(isDaemon = true, name = "remote-clipboard") {
             while (!stopping) {
-                val text = waitForText() ?: break
-                listener?.second?.invoke(text)
+                val write = if (waitForRemote != null) waitForRemote() else waitForText()?.let {
+                    RemoteWrite("text", "", "text/plain", 0, it, null, false, 0)
+                }
+                if (write == null || stopping) break
+                listener?.second?.invoke(write)
             }
         }
     }
@@ -107,11 +162,7 @@ class EngineLifecycle(
             listener = null
             if (owners.isNotEmpty()) detachMonitor()
         }
-        if (owners.isNotEmpty()) return
-        stopping = true
-        stop()
-        reader?.join()
-        reader = null
+        if (owners.isEmpty()) retire()
     }
 }
 
@@ -120,23 +171,59 @@ object Engine {
         { home, invitation -> Native.init(home, invitation) && Native.start() },
         { Native.stop() },
         detachMonitor = {
-            // With no service to deliver future callbacks, release any offline
-            // or screen-off gate it set. The client resumes normal reconnects.
             Native.onNetworkChanged(true)
             Native.onScreenStateChanged(true)
-        }
+        },
+        waitForRemote = { Native.waitRemoteWrite()?.let(RemoteWrite::parse) }
     )
+
     fun serverId(): String? = Native.status()?.let { json ->
-        val state = org.json.JSONObject(json)
+        val state = JSONObject(json)
         if (!state.optBoolean("running")) null else listOf("pin", "space", "device", "endpoint")
             .joinToString("/") { state.getString(it) }
     }
 
-    private fun home(context: Context) = File(context.filesDir, "engine").absolutePath
-    fun acquire(context: Context, invitation: String = "") = lifecycle.acquire(home(context), invitation)
-    fun unlock(context: Context, start: () -> Boolean) = lifecycle.acquire(home(context)) {
-        Native.init(it, "") && start()
+    private fun prepare(context: Context, home: String, invitation: String): Boolean {
+        DeviceKey.selectProfile(File(home).name)
+        return Native.init(home, invitation) && Native.updateMobilePolicy(MobilePolicy.load(context)) &&
+            Native.environment(EnvState.current(context))
     }
+
+    fun acquire(context: Context, invitation: String = "") = synchronized(lifecycle) {
+        val home = ProfileStore(context).active().home.absolutePath
+        lifecycle.acquirePrepared(home, invitation) { prepare(context, home, invitation) && Native.start() }
+    }
+
+    fun acquireQuickSheet(context: Context) = acquire(context)
+
+    fun unlock(context: Context, start: () -> Boolean) = synchronized(lifecycle) {
+        lifecycle.acquire(ProfileStore(context).active().home.absolutePath) {
+            prepare(context, it, "") && start()
+        }
+    }
+
+    /** Stop the host service and retire any old push binding first. A locked
+     * or unpaired selection stays active and returns null for the sign-in UI. */
+    fun switchProfile(context: Context, id: String): EngineLifecycle.Lease? = synchronized(lifecycle) {
+        val profiles = ProfileStore(context)
+        require(profiles.list().any { it.id == id })
+        if (profiles.active().id != id) {
+            lifecycle.retire()
+            check(ExportProvider.purgeAll(context))
+            profiles.switchTo(id)
+        }
+        acquire(context)
+    }
+
+    fun updateMobilePolicy(context: Context, policy: MobilePolicy) = synchronized(lifecycle) {
+        policy.save(context) && Native.updateMobilePolicy(policy)
+    }
+
     fun lock() = lifecycle.lock()
-    fun syncOnce(context: Context, timeoutMs: Int) = lifecycle.syncOnce(home(context), timeoutMs)
+
+    fun syncOnce(context: Context, timeoutMs: Int): Boolean = synchronized(lifecycle) {
+        if (!MobilePolicy.canSyncOnce(context)) return false
+        val home = ProfileStore(context).active().home.absolutePath
+        lifecycle.syncOnce(home, timeoutMs) { prepare(context, home, "") }
+    }
 }

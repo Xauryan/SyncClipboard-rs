@@ -116,15 +116,22 @@ pub(super) fn invitation(uri: &str, endpoint: &str) -> Result<String> {
 
 pub(super) fn status() -> Result<String> {
     let Ok(engine) = active() else {
-        return Ok(json!({"vault": vault::locked_slots()?, "running": false}).to_string());
+        let gate = sync::Gate::load(&home()?)?;
+        let reason = gate.reason();
+        return Ok(json!({"vault": vault::locked_slots()?, "running": false,
+            "pause_reason":reason, "pause_until_ms": if reason==Some("manual") { gate.until } else {0}
+        }).to_string());
     };
     let c = &engine.client.transport.credentials;
+    let reason = engine.gate.blocking_lock().reason();
     let state = engine.client.status.borrow().clone();
     Ok(json!({
         "running": true, "online": state.online, "pending": state.pending,
-        "endpoint": c.endpoint(), "space": hex::encode(c.space.0),
+        "endpoint": engine.client.transport.endpoint().as_str(), "space": hex::encode(c.space.0),
         "device": hex::encode(c.device.0), "pin": hex::encode(c.pin),
-        "pause_until_ms": engine.pause_until(), "vault": engine.summary()?
+        "pause_until_ms": engine.pause_until(), "pause_reason":reason, "vault": engine.summary()?,
+        "revision":state.history_revision,"head_rev":state.head_rev.0,"head":state.head.map(|v|hex::encode(v.0)),
+        "encrypted":engine.client.encrypted(), "local_clipboard_generation":engine.client.clipboard_generation()
     })
     .to_string())
 }
@@ -132,8 +139,15 @@ pub(super) fn status() -> Result<String> {
 // Management is an explicit request/reply channel, independent of the
 // history patch queue. Secret-bearing requests have dedicated byte-array JNI.
 pub(super) fn control(json: &str) -> Result<String> {
-    let engine = active()?;
     let input: Value = serde_json::from_str(json)?;
+    if let Some(policy) = input.get("UpdateMobilePolicy") {
+        sync::update_policy(policy.get("policy").unwrap_or(policy))?;
+        return Ok(json!({"Ok":true}).to_string());
+    }
+    let engine = active()?;
+    if let Some(result) = mobile_control(&engine, &input)? {
+        return Ok(result.to_string());
+    }
     let revisions = input
         .pointer("/BatchPatch/record_revs")
         .map(|v| serde_json::from_value(v.clone()))
@@ -169,7 +183,7 @@ pub(super) fn control(json: &str) -> Result<String> {
             ensure!(writes.has_changed()?, "no new clipboard write");
             let result = writes.borrow();
             let write = result.as_ref().context("clipboard changed")?;
-            if write.image.is_none() {
+            if !write.text.is_empty() {
                 Response::Text(write.text.clone())
             } else {
                 Response::Head(engine.client.status.borrow().head)
@@ -251,4 +265,79 @@ async fn batch(
         }
     }
     Ok(Response::BatchUpdated(ids.len() as u32))
+}
+
+// The Quick Sheet is a read-only subscriber. Neither snapshots nor revision
+// waits open a Session or consume MainActivity's patch queue.
+fn mobile_control(engine: &Running, input: &Value) -> Result<Option<Value>> {
+    let client = &engine.client;
+    let field = |cmd: &str, k: &str| input.get(cmd).map(|v| v.get(k).unwrap_or(v));
+    if let Some(limit) = field("RecentItems", "limit") {
+        let limit = limit.as_u64().context("expected limit")?.clamp(1, 200) as u16;
+        return engine.runtime.block_on(async {
+            let page = client.query(sc_model::HistoryQuery { recent_first:true,limit,..Default::default() }).await?;
+            let mut seen = std::collections::HashSet::new();
+            let mut items = Vec::new();
+            for row in page.rows {
+                if !seen.insert(row.item_id) {continue;}
+                let item = client.describe(row.item_id).await?;
+                let rep = item.representations.iter().find(|r|r.mime!=Mime::Html).context("missing content")?;
+                let kind = match row.kind {
+                    sc_model::HistoryKind::Text => "text",
+                    sc_model::HistoryKind::Image => "image",
+                    sc_model::HistoryKind::File => "file",
+                };
+                items.push(json!({
+                    "item_id":hex::encode(row.item_id.0), "kind":kind, "mime":rep.mime.as_str(),
+                    "size_bytes":row.size_bytes,"cached":client.cached(rep),"preview":row.preview,
+                    "title":row.title,"name":item.title,"accessed_at_ms":row.accessed_at_ms,
+                    "record_rev":row.record_rev,"is_tree":row.is_tree,"pinned":row.pinned,
+                }));
+            }
+            ensure!(!*engine.stopped.borrow(),"engine stopped");
+            Ok(Some(json!({"RecentItems":items,"revision":page.revision,"head_rev":page.head_rev,
+                "head":client.status.borrow().head.map(|v|hex::encode(v.0)),"encrypted":client.encrypted()})))
+        });
+    }
+    if let Some(item) = field("ReadItemText", "item_id") {
+        let id = media::owner(engine, item.as_str().context("expected item id")?)?;
+        let text = engine.runtime.block_on(client.read_item_text(id))?;
+        ensure!(!*engine.stopped.borrow(), "engine stopped");
+        return Ok(Some(json!({"Text":text})));
+    }
+    if let Some(v) = field("SetEndpoint", "ep") {
+        let ep = v.as_str().context("expected endpoint")?;
+        let _gate = engine.gate.blocking_lock();
+        ensure!(!*engine.stopped.borrow(), "engine stopped");
+        if let Some(vault) = engine.unlocked.as_deref() {
+            sc_client::VaultFile::replace_endpoint(&engine.home, vault, ep)?;
+        } else {
+            client
+                .transport
+                .credentials
+                .replace_endpoint(&engine.home, ep)?;
+        }
+        engine
+            .runtime
+            .block_on(client.request(Command::Endpoint(ep.into())))?;
+        return Ok(Some(json!({"Ok":true})));
+    }
+    if let Some(v) = field("IgnoreSavedImage", "blake3_hex") {
+        let mut hash = [0; 32];
+        hex::decode_to_slice(v.as_str().context("expected digest")?, &mut hash)?;
+        client.ignore_saved_image(hash);
+        return Ok(Some(json!({"Ok":true})));
+    }
+    let stats = if let Some(v) = field("TrimCache", "target_bytes") {
+        engine
+            .runtime
+            .block_on(client.trim_cache(v.as_u64().context("expected target")?))?
+    } else if input == "CacheStats" || input.get("CacheStats").is_some() {
+        engine.runtime.block_on(client.cache_stats())?
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(
+        json!({"CacheStats":{"bytes":stats.bytes,"blobs":stats.blobs,"cas_max_bytes":stats.cas_max_bytes}}),
+    ))
 }

@@ -2,6 +2,7 @@
 //! An in-flight call holds a strong reference, even during concurrent stop.
 #![cfg(unix)]
 mod abi;
+mod fetch;
 mod java;
 mod media;
 mod sync;
@@ -30,11 +31,9 @@ use tokio::{
 struct Engine {
     home: Option<PathBuf>,
     running: Option<Arc<Running>>,
+    environment: sync::EnvState,
 }
-static ENGINE: Mutex<Engine> = Mutex::new(Engine {
-    home: None,
-    running: None,
-});
+static ENGINE: std::sync::LazyLock<Mutex<Engine>> = std::sync::LazyLock::new(Mutex::default);
 
 struct Running {
     client: Client,
@@ -42,7 +41,9 @@ struct Running {
     gate: Arc<tokio::sync::Mutex<sync::Gate>>,
     home: PathBuf,
     ui: Mutex<Option<Arc<Session>>>,
-    writes: tokio::sync::Mutex<watch::Receiver<Option<sc_core::Write>>>,
+    writes: tokio::sync::Mutex<watch::Receiver<Option<sc_client::RemoteWrite>>>,
+    timer: Mutex<Option<tokio::task::AbortHandle>>,
+    fetch_jobs: fetch::Jobs,
     stopped: watch::Sender<bool>,
     runtime: Runtime,
 }
@@ -73,6 +74,7 @@ fn init(home: String, invitation: String) -> Result<()> {
     }
     let mut state = ENGINE.lock().map_err(|_| anyhow::anyhow!("engine lock"))?;
     ensure!(state.running.is_none(), "started during pairing");
+    state.environment = Default::default();
     state.home = Some(home);
     Ok(())
 }
@@ -113,7 +115,8 @@ impl Running {
         runtime: Runtime,
     ) -> Result<Self> {
         let gate = sync::Gate::load(&home)?;
-        let network = !gate.paused();
+        // Install caps and connectivity together before opening any socket.
+        let network = false;
         let client = {
             let _guard = runtime.enter();
             if let Some(store) = &mut unlocked {
@@ -130,13 +133,7 @@ impl Running {
                 )?
             }
         };
-        Ok(Self::from_client(
-            home,
-            unlocked.map(Arc::new),
-            client,
-            gate,
-            runtime,
-        ))
+        Self::from_client(home, unlocked.map(Arc::new), client, gate, runtime)
     }
 
     fn from_client(
@@ -145,10 +142,11 @@ impl Running {
         client: Client,
         gate: sync::Gate,
         runtime: Runtime,
-    ) -> Self {
-        let until = gate.until;
+    ) -> Result<Self> {
         let engine = Self {
-            writes: tokio::sync::Mutex::new(client.writes.clone()),
+            writes: tokio::sync::Mutex::new(client.remote_writes.clone()),
+            timer: Mutex::default(),
+            fetch_jobs: Default::default(),
             client,
             home,
             unlocked,
@@ -157,12 +155,18 @@ impl Running {
             stopped: watch::channel(false).0,
             runtime,
         };
-        engine.schedule_resume(until);
-        engine
+        engine.apply_gate(&engine.gate.blocking_lock())?;
+        Ok(engine)
     }
 
     fn retire(&self) {
         self.stopped.send_replace(true);
+        self.client.clear_recent_images();
+        self.fetch_jobs.lock().expect("fetch jobs").clear();
+        if let Some(timer) = self.timer.lock().expect("gate timer").take() {
+            timer.abort();
+        }
+        self.runtime.block_on(self.client.clone().stop());
         if let Some(ui) = self.ui.lock().expect("UI state").take() {
             let _ = ui.send(UiAction::WindowHidden);
         }
@@ -217,24 +221,27 @@ fn command(cmd: Command) -> Result<String> {
 }
 
 fn submit_fd(file: File, mime: String, name: String) -> Result<()> {
-    let engine = active()?;
-    // The generic encrypted SubmitFile path always constructs Mime::File.
-    // Preserve encoded pictures without ever importing a plaintext snapshot.
-    if engine.client.encrypted()
-        && let Ok(kind) = mime.parse::<Mime>()
-        && kind.compressed_media()
-    {
-        use std::io::Read;
-        let mut bytes = vec![];
-        file.take(sc_model::IMAGE_LIMIT as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        engine.run(Command::Image(sc_core::Image {
-            mime: kind,
-            bytes: bytes.into(),
-        }))?;
-    } else {
-        engine.run(Command::SubmitFile(file, mime, name))?;
-    }
+    command(Command::SubmitFile(file, mime, name))?;
+    Ok(())
+}
+
+fn submit_provider(
+    file: File,
+    mime: String,
+    name: String,
+    origin: sc_core::CaptureOrigin,
+) -> Result<()> {
+    command(Command::SubmitProvider(file, mime, name, origin))?;
+    Ok(())
+}
+
+fn submit_otp(code: String) -> Result<()> {
+    command(Command::SubmitOtp(code))?;
+    Ok(())
+}
+
+fn notify_clipboard_changed() -> Result<()> {
+    active()?.client.clipboard_changed();
     Ok(())
 }
 
@@ -300,7 +307,15 @@ fn wait_text() -> Result<String> {
     wait_text_on(active()?)
 }
 
-fn wait_text_on(mut engine: Arc<Running>) -> Result<String> {
+fn wait_text_on(engine: Arc<Running>) -> Result<String> {
+    wait_write(engine, true)
+}
+
+fn wait_remote_write() -> Result<String> {
+    wait_write(active()?, false)
+}
+
+fn wait_write(mut engine: Arc<Running>, text_only: bool) -> Result<String> {
     loop {
         let text = engine.runtime.block_on(async {
             let mut stop = engine.stopped.subscribe();
@@ -311,11 +326,18 @@ fn wait_text_on(mut engine: Arc<Running>) -> Result<String> {
                     _ = stop.wait_for(|v| *v) => return Ok::<_,anyhow::Error>(None),
                     result = writes.changed() => {
                         result?;
-                        let text = writes.borrow_and_update().as_ref()
-                            .filter(|w| w.image.is_none()).map(|w| w.text.clone());
-                        if let Some(text) = text && !engine.gate.lock().await.paused() {
-                            return Ok(Some(text));
+                        let Some(write) = writes.borrow_and_update().clone() else {continue;};
+                        if engine.gate.lock().await.paused() || write.generation != engine.client.clipboard_generation() || *engine.stopped.borrow() {continue;}
+                        if text_only {
+                            if let Some(text) = write.text {return Ok(Some(text));}
+                            continue;
                         }
+                        let kind = if write.mime == Mime::Text {"text"} else if write.mime.compressed_media() {"image"} else {"file"};
+                        return Ok(Some(serde_json::json!({
+                            "kind":kind, "item_id":hex::encode(write.item_id.0), "mime":write.mime.as_str(),
+                            "size":write.size,"name":write.name,"text":write.text,
+                            "encrypted":engine.client.encrypted(), "generation":write.generation
+                        }).to_string()));
                     }
                 }
             }
@@ -336,6 +358,20 @@ fn wait_text_on(mut engine: Arc<Running>) -> Result<String> {
         );
         engine = next;
     }
+}
+
+fn wait_revision(after: i64, timeout_ms: i32) -> Result<i64> {
+    let engine = active()?;
+    let mut status = engine.client.status.clone();
+    let mut stopped = engine.stopped.subscribe();
+    engine.runtime.block_on(async {
+        tokio::select! {
+            biased;
+            _ = stopped.wait_for(|s| *s) => anyhow::bail!("engine stopped"),
+            result = tokio::time::timeout(Duration::from_millis(timeout_ms.clamp(0,30000) as u64),
+                status.wait_for(|s| s.history_revision > after)) => Ok(result??.history_revision),
+        }
+    })
 }
 
 fn ui_send_action(json: String) -> Result<()> {

@@ -1,10 +1,9 @@
 use super::*;
-use sc_core::{SyncCoordinator, vault::wire_len};
+use sc_core::SyncCoordinator;
 use sc_model::{IMAGE_LIMIT, ItemId, Representation};
-use std::io::Seek;
 use zeroize::Zeroizing;
 
-fn owner(engine: &Running, item: &str) -> Result<ItemId> {
+pub(super) fn owner(engine: &Running, item: &str) -> Result<ItemId> {
     if item.is_empty() {
         return engine.client.status.borrow().head.context("no head");
     }
@@ -29,41 +28,13 @@ fn read_content(
     payload: Payload,
     out: &mut impl Write,
 ) -> Result<()> {
-    let (id, size) = match payload {
-        Payload::Inline(bytes) => return Ok(out.write_all(&Zeroizing::new(bytes))?),
-        Payload::BlobRef { id, size } => (id, size),
-    };
-    let transport = &engine.client.transport;
-    if let Some(unlocked) = &engine.unlocked {
-        // The shared client exposes describe(), but not its actor's stream
-        // key. Open the sealed record under this lease, never a plaintext DB.
-        let vault = unlocked.session(&engine.home)?.vault;
-        let reader = SyncCoordinator::open_vault(&engine.home, vault, Default::default(), 0)?;
-        let key = reader.stream_key(owner)?.context("missing stream key")?;
-        let cached = reader.cas.open(id);
-        drop(reader);
-        let ciphertext = match cached {
-            Ok(file) => file,
-            Err(_) => {
-                // Keep remote exports out of the client CAS. This unnamed
-                // file contains only ciphertext and is closed on every error.
-                let mut temp = tempfile::tempfile_in(&engine.home)?;
-                engine
-                    .runtime
-                    .block_on(transport.export(temp.try_clone()?, id, wire_len(size)))?;
-                temp.rewind()?;
-                temp
-            }
-        };
-        key.decrypt(ciphertext, out, size)?;
-    } else {
-        let cas = sc_storage::Cas::new(SyncCoordinator::cas_dir(&engine.home))?;
-        engine
+    match payload {
+        Payload::Inline(bytes) => Ok(out.write_all(&Zeroizing::new(bytes))?),
+        Payload::BlobRef { id, .. } => engine
             .runtime
-            .block_on(transport.get(cas.clone(), id, size))?;
-        copy_blob(&cas, id, size, out)?;
+            .block_on(engine.client.open_media(owner, id))?
+            .copy_to(out),
     }
-    Ok(())
 }
 
 pub(super) fn image_bytes(item: &str) -> Result<Zeroizing<Vec<u8>>> {
@@ -92,16 +63,24 @@ pub(super) fn image_bytes(item: &str) -> Result<Zeroizing<Vec<u8>>> {
 // The receiving app gets a short-lived opaque URI, never a CAS path.
 pub(super) fn image_share(item: &str) -> Result<String> {
     let engine = active()?;
-    ensure!(engine.client.encrypted(), "standard export");
+
     let id = owner(&engine, item)?;
     let rep = representation(&engine, id)?;
-    ensure!(rep.mime.compressed_media(), "not an image");
+    ensure!(
+        rep.mime.compressed_media() || matches!(rep.mime, Mime::File | Mime::Text),
+        "expected media"
+    );
+    let digest =
+        (!engine.client.encrypted() && rep.mime.compressed_media()).then(|| match &rep.payload {
+            Payload::Inline(bytes) => hex::encode(BlobId::digest(bytes).0),
+            Payload::BlobRef { id, .. } => hex::encode(id.0),
+        });
     let size = match rep.payload {
         Payload::BlobRef { size, .. } => size,
         Payload::Inline(bytes) => bytes.len() as u64,
     };
     Ok(
-        serde_json::json!({"item":hex::encode(id.0),"mime":rep.mime.as_str(),"size":size})
+        serde_json::json!({"item":hex::encode(id.0),"mime":rep.mime.as_str(),"size":size,"encrypted":engine.client.encrypted(),"blake3_hex":digest})
             .to_string(),
     )
 }
@@ -155,5 +134,40 @@ fn copy_blob(cas: &sc_storage::Cas, id: BlobId, size: u64, out: &mut impl Write)
         std::io::copy(&mut cas.open(id)?, out)? == size,
         "wrong blob length"
     );
+    Ok(())
+}
+
+struct LiveWriter<'a> {
+    engine: &'a Running,
+    file: File,
+}
+impl Write for LiveWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if *self.engine.stopped.borrow() {
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
+        self.file
+            .write(&buf[..buf.len().min(sc_protocol::STREAM_BUFFER)])
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+pub(super) fn export_blob_to_fd(file: File, item: &str) -> Result<()> {
+    let engine = active()?;
+    let id = owner(&engine, item)?;
+    let rep = representation(&engine, id)?;
+    ensure!(
+        rep.mime.compressed_media() || matches!(rep.mime, Mime::File | Mime::Text),
+        "expected media"
+    );
+    let mut out = LiveWriter {
+        engine: &engine,
+        file,
+    };
+    read_content(&engine, id, rep.payload, &mut out)?;
+    out.flush()?;
+    ensure!(!*engine.stopped.borrow(), "retired export");
     Ok(())
 }

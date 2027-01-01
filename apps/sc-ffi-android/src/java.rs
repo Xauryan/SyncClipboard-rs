@@ -3,7 +3,7 @@ use super::*;
 use jni::{
     JNIEnv,
     objects::{JByteArray, JClass, JString, JValue},
-    sys::{jboolean, jbyteArray, jint, jstring},
+    sys::{jboolean, jbyteArray, jint, jlong, jstring},
 };
 use sc_core::vault::LocalVaultKey;
 use std::cell::RefCell;
@@ -197,4 +197,50 @@ pub extern "system" fn Java_dev_syncclip_Native_imageShare(
         let info = media::image_share(&string(&mut env, id)?)?;
         Ok(env.new_string(info)?.into_raw())
     })
+}
+
+status!(Java_dev_syncclip_Native_notifyClipboardChanged(env) notify_clipboard_changed());
+status!(Java_dev_syncclip_Native_onEnvironmentChanged(env,net:jboolean,metered:jboolean,screen:jboolean,saver:jboolean)
+    sync::environment(sync::EnvState{net_available:net!=0,metered:metered!=0,screen_on:screen!=0,battery_saver:saver!=0}));
+status!(Java_dev_syncclip_Native_submitClipboardFd(env,fd:jint,mime:JString<'_>,name:JString<'_>)
+    submit_provider(abi::take_file(fd)?,string(&mut env,mime)?,string(&mut env,name)?,sc_core::CaptureOrigin::Clipboard));
+status!(Java_dev_syncclip_Native_submitScreenshotFd(env,fd:jint,mime:JString<'_>,name:JString<'_>)
+    submit_provider(abi::take_file(fd)?,string(&mut env,mime)?,string(&mut env,name)?,sc_core::CaptureOrigin::Screenshot));
+status!(Java_dev_syncclip_Native_submitOtp(env,code:JString<'_>) submit_otp(string(&mut env,code)?));
+status!(Java_dev_syncclip_Native_exportBlobToFd(env,item:JString<'_>,fd:jint)
+    media::export_blob_to_fd(abi::take_file(fd)?,&string(&mut env,item)?));
+status!(Java_dev_syncclip_Native_cancelMediaFetch(env,id:jlong) fetch::cancel(id));
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_syncclip_Native_waitRemoteWrite(
+    env: JNIEnv<'_>,
+    _: JClass<'_>,
+) -> jstring {
+    guarded(|| Ok(env.new_string(wait_remote_write()?)?.into_raw()))
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_syncclip_Native_waitRevision(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    after: jlong,
+    ms: jint,
+) -> jlong {
+    abi::sc_android_wait_revision(after, ms)
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_syncclip_Native_startMediaFetch(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    item: JString<'_>,
+) -> jlong {
+    guarded(|| fetch::start(&string(&mut env, item)?))
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_syncclip_Native_waitMediaFetch(
+    env: JNIEnv<'_>,
+    _: JClass<'_>,
+    id: jlong,
+    ms: jint,
+) -> jstring {
+    guarded(|| Ok(env.new_string(fetch::wait(id, ms)?)?.into_raw()))
 }

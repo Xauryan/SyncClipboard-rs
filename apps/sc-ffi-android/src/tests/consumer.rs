@@ -28,6 +28,21 @@ impl OsKeystore for Hardware {
     }
 }
 
+fn assert_fd_export(item: &str, expected: &[u8]) -> Result<()> {
+    use std::io::Read;
+    let (read, write) = rustix::pipe::pipe()?;
+    let mut reader = File::from(read);
+    let mut result = vec![0; expected.len()];
+    let id = std::ffi::CString::new(item)?;
+    let writer =
+        std::thread::spawn(move || sc_android_export_blob_to_fd(id.as_ptr(), write.into_raw_fd()));
+    reader.read_exact(&mut result)?;
+    assert_eq!(reader.read(&mut [0])?, 0);
+    assert!(writer.join().expect("fd writer"));
+    assert_eq!(result, expected);
+    Ok(())
+}
+
 #[test]
 fn encrypted_pair_slots_media_approval_rotation_and_recovery() -> Result<()> {
     let _serial = ENGINE_TEST.lock().expect("engine");
@@ -53,7 +68,11 @@ fn encrypted_pair_slots_media_approval_rotation_and_recovery() -> Result<()> {
     assert!(recovery.starts_with("scvault1"));
     let uri = invite(&ep)?;
     assert!(sc_protocol::PairingUri::parse(&uri)?.admin.is_some());
-    let image = b"GIF89a\x02\x00\x02\x00private image body";
+    let image = &[
+        b"GIF89a\x02\x00\x02\x00".as_slice(),
+        &b"private image body".repeat(60_000),
+    ]
+    .concat()[..];
     let mut file = tempfile::tempfile()?;
     use std::io::Seek;
     file.write_all(image)?;
@@ -62,7 +81,27 @@ fn encrypted_pair_slots_media_approval_rotation_and_recovery() -> Result<()> {
     wait(|| active().is_ok_and(|e| e.client.status.borrow().cursor.get() == 1))?;
     let id = active()?.client.status.borrow().head.context("image")?;
     assert_eq!(&**image_bytes(&hex::encode(id.0))?, image);
+    assert_fd_export("", image)?;
+    let mut duplicate = tempfile::tempfile()?;
+    duplicate.write_all(image)?;
+    duplicate.rewind()?;
+    submit_provider(
+        duplicate,
+        "image/gif".into(),
+        "duplicate.gif".into(),
+        sc_core::CaptureOrigin::Clipboard,
+    )?;
+    assert_eq!(
+        request(json!({"RecentItems":10}))?["RecentItems"]
+            .as_array()
+            .expect("recent")
+            .len(),
+        1
+    );
+    assert_eq!(active()?.client.status.borrow().pending, 0);
+    request(json!({"SetEndpoint":ep}))?;
     let share: Value = serde_json::from_str(&media::image_share("")?)?;
+    assert!(share["blake3_hex"].is_null());
     assert_eq!(share["mime"], "image/gif");
     // A quick-entry download publishes the URI and releases its final lease.
     // The provider can reacquire with hardware unlock while the URI is valid.
@@ -150,6 +189,8 @@ fn encrypted_pair_slots_media_approval_rotation_and_recovery() -> Result<()> {
     let query = request(json!({"Query":{"filter":{"kind":"Image"},"limit":10,"text":""}}))?;
     assert_eq!(query["Page"]["rows"][0]["item_id"], json!(id));
     assert_eq!(&**image_bytes(&hex::encode(id.0))?, image);
+    assert_fd_export("", &bytes)?;
+    assert_fd_export(&hex::encode(id.0), image)?;
     let dest = tmp.path().join("share.bin");
     export_blob_to_path(String::new(), dest.display().to_string())?;
     assert_eq!(std::fs::read(dest)?, bytes);
@@ -170,7 +211,10 @@ fn encrypted_pair_slots_media_approval_rotation_and_recovery() -> Result<()> {
         Ok(())
     }
     for root in [&owner, &member] {
-        check(root, image)?;
+        check(root, b"private image body")?;
+        check(root, b"secret.gif")?;
+        check(root, &BlobId::digest(image).0)?;
+        check(root, hex::encode(BlobId::digest(image).0).as_bytes())?;
         check(root, b"private file contents")?;
     }
     admin()?;
@@ -452,6 +496,250 @@ fn push_registration_and_removal_over_pinned_tls() -> Result<()> {
     }))?;
     sync::push(None)?;
     rt.block_on(fixture)??;
+    stop()?;
+    rt.block_on(server.shutdown())
+}
+
+#[test]
+fn quick_sheet_gates_fd_and_polling_are_independent_of_main_ui() -> Result<()> {
+    use std::io::Seek;
+    let _serial = ENGINE_TEST.lock().expect("engine");
+    let tmp = tempfile::tempdir()?;
+    let rt = runtime()?;
+    let dir = tmp.path();
+    let server = rt.block_on(sc_server::run_server(
+        dir.join("server"),
+        "127.0.0.1:0".parse()?,
+    ))?;
+    let pair = || rt.block_on(server.pairing_uri(&server.address.to_string()));
+    let home = dir.join("profile");
+    init(home.display().to_string(), pair()?)?;
+    let policy = json!({"screen_off_disconnect_secs":0,"pause_on_metered":true,"auto_download_max_bytes":16});
+    request(json!({"UpdateMobilePolicy":policy}))?;
+    start()?;
+    let engine = active()?;
+    let credentials = rt.block_on(sc_client::pair(&pair()?, "sender"))?;
+    let sender = {
+        let _guard = rt.enter();
+        Client::start(&dir.join("sender"), credentials, Default::default())?
+    };
+    let status = || -> Result<Value> { Ok(serde_json::from_str(&ui::status()?)?) };
+    wait(|| engine.client.status.borrow().online && sender.status.borrow().online)?;
+    let source = |bytes: &[u8]| -> Result<File> {
+        let mut f = tempfile::tempfile()?;
+        f.write_all(bytes)?;
+        f.rewind()?;
+        Ok(f)
+    };
+    for bad in [b"".as_slice(), b"not an image", b"GIF89a\0\0\0\0"] {
+        assert!(!sc_android_submit_clipboard_fd(
+            source(bad)?.into_raw_fd(),
+            c"image/gif".as_ptr(),
+            c"test.gif".as_ptr()
+        ));
+    }
+    assert!(submit_fd(File::open(dir)?, "image/gif".into(), "test.gif".into()).is_err());
+    assert_eq!(request(json!({"RecentItems":5}))?["RecentItems"], json!([]));
+    assert_eq!(engine.client.status.borrow().pending, 0);
+    assert_eq!(
+        request(json!("CacheStats"))?["CacheStats"]["cas_max_bytes"],
+        sc_core::ANDROID_CAS_MAX_BYTES
+    );
+    assert!(engine.ui.lock().expect("ui").is_none());
+    assert!(sc_android_notify_clipboard_changed());
+    assert_eq!(status()?["local_clipboard_generation"], 1);
+    let env =
+        |metered, saver, screen| sc_android_on_environment_changed(true, metered, screen, saver);
+    assert!(env(false, false, false));
+    wait(|| !engine.client.status.borrow().online)?;
+    assert_eq!(status()?["pause_reason"], "screen_off");
+    assert!(env(true, false, false));
+    assert_eq!(status()?["pause_reason"], "metered");
+    assert!(!sc_android_sync_once(500));
+    assert!(env(true, true, false));
+    assert_eq!(status()?["pause_reason"], "battery_saver");
+    assert!(!sc_android_sync_once(500));
+    request(json!({"Pause":i64::MAX}))?;
+    assert_eq!(status()?["pause_reason"], "manual");
+    assert!(env(false, false, false));
+    assert!(!sc_android_sync_once(500));
+    request(json!("Resume"))?;
+    rt.block_on(sender.request(Command::Push("remote text".into())))?;
+    wait(|| sender.status.borrow().cursor.get() == 1)?;
+    assert!(sc_android_sync_once(3000));
+    wait(|| {
+        !engine.client.status.borrow().online && engine.client.status.borrow().cursor.get() == 1
+    })?;
+    let event: Value = serde_json::from_str(&wait_remote_write()?)?;
+    assert_eq!(event["kind"], "text");
+    assert_eq!(event["generation"], 1);
+    assert_eq!(
+        request(json!({"ReadItemText":event["item_id"]}))?["Text"],
+        "remote text"
+    );
+    let revision = sc_android_wait_revision(0, 100);
+    assert!(revision > 0);
+    assert_eq!(sc_android_wait_revision(revision, 1), -1);
+    assert!(env(false, false, true));
+    wait(|| engine.client.status.borrow().online)?;
+    let bytes = [b"GIF89a\x02\0\x02\0".as_slice(), &[42; 1024]].concat();
+    rt.block_on(sender.request(Command::Image(sc_core::Image {
+        mime: Mime::Gif,
+        bytes: bytes.clone().into(),
+    })))?;
+    wait(|| engine.client.status.borrow().cursor.get() == 2)?;
+    let page = request(json!({"RecentItems":{"limit":2}}))?;
+    let row = &page["RecentItems"][0];
+    assert_eq!(row["kind"], "image");
+    assert_eq!(row["cached"], false);
+    assert_eq!(request(json!("CacheStats"))?["CacheStats"]["bytes"], 0);
+    let item = std::ffi::CString::new(row["item_id"].as_str().context("item")?)?;
+    let job = sc_android_start_media_fetch(item.as_ptr());
+    assert!(job > 0);
+    let progress: Value = serde_json::from_str(&fetch::wait(job, 3000)?)?;
+    assert_eq!(progress["state"], "complete");
+    assert_eq!(progress["received_bytes"], bytes.len());
+    assert_eq!(progress["total_bytes"], bytes.len());
+    assert_fd_export(item.to_str()?, &bytes)?;
+    assert_eq!(
+        request(json!({"TrimCache":0}))?["CacheStats"]["bytes"],
+        bytes.len()
+    );
+    assert!(sc_android_wait_revision(revision, 100) > revision);
+    assert_eq!(
+        request(json!({"RecentItems":1}))?["RecentItems"][0]["cached"],
+        true
+    );
+    let digest = hex::encode(BlobId::digest(&bytes).0);
+    request(json!({"IgnoreSavedImage":digest}))?;
+    submit_provider(
+        source(&bytes)?,
+        "image/gif".into(),
+        "ignored.gif".into(),
+        sc_core::CaptureOrigin::Clipboard,
+    )?;
+    assert_eq!(engine.client.status.borrow().pending, 0);
+    request(json!({"UpdateMobilePolicy":{"auto_download_max_bytes":10000}}))?;
+    let bytes = b"GIF89a\x02\0\x02\0another body";
+    rt.block_on(sender.request(Command::Image(sc_core::Image {
+        mime: Mime::Gif,
+        bytes: bytes.as_slice().into(),
+    })))?;
+    wait(|| engine.client.status.borrow().cursor.get() == 3)?;
+    let image: Value = serde_json::from_str(&wait_remote_write()?)?;
+    assert_eq!(image["kind"], "image");
+    assert_eq!(image["mime"], "image/gif");
+    assert!(image["text"].is_null());
+    let file = dir.join("offered.bin");
+    std::fs::write(&file, b"file bytes")?;
+    rt.block_on(sender.request(Command::PushFile(file)))?;
+    wait(|| engine.client.status.borrow().cursor.get() == 4)?;
+    let event: Value = serde_json::from_str(&wait_remote_write()?)?;
+    assert_eq!(event["kind"], "file");
+    assert_eq!(event["name"], "offered.bin");
+    assert_fd_export("", b"file bytes")?;
+    assert!(engine.ui.lock().expect("ui").is_none());
+    assert!(request(json!({"SetEndpoint":"bad endpoint"})).is_err());
+    request(json!({"SetEndpoint":server.address.to_string()}))?;
+    assert_eq!(
+        Credentials::load(&home)?.endpoint(),
+        server.address.to_string()
+    );
+    stop()?;
+    rt.block_on(server.shutdown())
+}
+
+#[test]
+fn cancelled_fetch_jobs_release_only_the_last_http_consumer() -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_rustls::{
+        TlsAcceptor,
+        rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer},
+    };
+    let _serial = ENGINE_TEST.lock().expect("engine");
+    let tmp = tempfile::tempdir()?;
+    let host = tmp.path().join("server");
+    let home = tmp.path().join("client");
+    let rt = runtime()?;
+    let server = rt.block_on(sc_server::run_server(&host, "127.0.0.1:0".parse()?))?;
+    let pair = || rt.block_on(server.pairing_uri(&server.address.to_string()));
+    init(home.display().to_string(), pair()?)?;
+    request(
+        json!({"UpdateMobilePolicy":{"auto_download_max_bytes":0,"screen_off_disconnect_secs":0}}),
+    )?;
+    start()?;
+    let engine = active()?;
+    let creds = rt.block_on(sc_client::pair(&pair()?, "sender"))?;
+    let sender = {
+        let _guard = rt.enter();
+        Client::start(&tmp.path().join("sender"), creds, Default::default())?
+    };
+    let source = tmp.path().join("file");
+    std::fs::write(&source, b"abcd")?;
+    rt.block_on(sender.request(Command::PushFile(source)))?;
+    wait(|| engine.client.status.borrow().cursor.get() == 1)?;
+    assert!(sc_android_on_environment_changed(true, false, false, false));
+    wait(|| !engine.client.status.borrow().online)?;
+    let part = sc_storage::Cas::new(sc_core::SyncCoordinator::cas_dir(&home))?
+        .path(BlobId::digest(b"abcd"))
+        .with_extension("part");
+    assert!(!part.exists());
+    let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+    request(json!({"SetEndpoint":listener.local_addr()?.to_string()}))?;
+    #[expect(deprecated, reason = "match sc-server ring TLS provider")]
+    let tls = TlsAcceptor::from(Arc::new(
+        ServerConfig::builder_with_provider(
+            tokio_rustls::rustls::crypto::ring::default_provider().into(),
+        )
+        .with_protocol_versions(&[&tokio_rustls::rustls::version::TLS13])?
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![std::fs::read(host.join("cert.der"))?.into()],
+            PrivatePkcs8KeyDer::from(std::fs::read(host.join("key.der"))?).into(),
+        )?,
+    ));
+    let first = sc_android_start_media_fetch(c"".as_ptr());
+    let second = sc_android_start_media_fetch(c"".as_ptr());
+    assert!(first > 0 && second > first);
+    let mut socket = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut socket = tls.accept(listener.accept().await?.0).await?;
+            let mut req = Vec::new();
+            while !req.ends_with(b"\r\n\r\n") {
+                req.push(socket.read_u8().await?);
+            }
+            assert!(req.starts_with(b"GET /v1/blobs/"));
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\na")
+                .await?;
+            Ok::<_, anyhow::Error>(socket)
+        })
+        .await
+    })??;
+    let observed = |id, n| -> bool {
+        fetch::wait(id, 1)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .is_some_and(|v| {
+                v["state"] == "running" && v["received_bytes"] == n && v["total_bytes"] == 4
+            })
+    };
+    wait(|| observed(first, 1) && observed(second, 1))?;
+    assert!(sc_android_cancel_media_fetch(first));
+    rt.block_on(socket.write_all(b"bc"))?;
+    wait(|| observed(second, 3))?;
+    assert!(part.exists());
+    assert!(sc_android_cancel_media_fetch(second));
+    wait(|| !part.exists())?;
+    rt.block_on(async {
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), socket.read_u8())
+                .await?
+                .is_err()
+        );
+        Ok::<_, anyhow::Error>(())
+    })?;
+    assert!(!sc_android_cancel_media_fetch(second));
     stop()?;
     rt.block_on(server.shutdown())
 }

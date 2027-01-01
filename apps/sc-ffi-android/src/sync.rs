@@ -1,5 +1,6 @@
 use super::*;
 use sc_model::PushRegistration;
+use serde_json::Value;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 fn now() -> i64 {
@@ -9,12 +10,72 @@ fn now() -> i64 {
         .as_millis() as i64
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct EnvState {
+    pub net_available: bool,
+    pub metered: bool,
+    pub screen_on: bool,
+    pub battery_saver: bool,
+}
+impl Default for EnvState {
+    fn default() -> Self {
+        Self {
+            net_available: true,
+            metered: false,
+            screen_on: true,
+            battery_saver: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MobilePolicy {
+    screen_off_disconnect_secs: u64,
+    pause_on_battery_saver: bool,
+    pause_on_metered: bool,
+    auto_download_max_bytes: u64,
+    auto_download_on_metered: bool,
+    e2ee_auto_write_images: bool,
+    cas_max_bytes: u64,
+}
+
+impl MobilePolicy {
+    fn parse(v: &Value) -> Result<Self> {
+        let obj = v.as_object().context("expected mobile policy")?;
+        let boolean = |k: &str, d: bool| {
+            obj.get(k)
+                .map_or(Ok(d), |v| v.as_bool().context("expected boolean"))
+        };
+        let number = |k: &str, d: u64| {
+            obj.get(k).map_or(Ok(d), |v| {
+                v.as_u64().context("expected byte count or interval")
+            })
+        };
+        Ok(Self {
+            screen_off_disconnect_secs: number("screen_off_disconnect_secs", 30)?,
+            pause_on_battery_saver: boolean("pause_on_battery_saver", true)?,
+            pause_on_metered: boolean("pause_on_metered", false)?,
+            auto_download_max_bytes: number(
+                "auto_download_max_bytes",
+                sc_client::MediaPolicy::default().max_auto_download_bytes,
+            )?,
+            auto_download_on_metered: boolean("auto_download_on_metered", false)?,
+            e2ee_auto_write_images: boolean("e2ee_auto_write_images", false)?,
+            cas_max_bytes: number("cas_max_bytes", sc_core::ANDROID_CAS_MAX_BYTES)?,
+        })
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Gate {
-    network: bool,
-    screen: bool,
+    env: EnvState,
+    policy: MobilePolicy,
+    off_since: Option<Instant>,
     pub until: i64,
 }
+
+const POLICY: &str = "mobile-policy.json";
+
 impl Gate {
     pub fn load(home: &Path) -> Result<Self> {
         let file = home.join("pause");
@@ -23,22 +84,126 @@ impl Gate {
         } else {
             0
         };
+        let file = home.join(POLICY);
+        let policy = if file.try_exists()? {
+            serde_json::from_slice(&std::fs::read(file)?)?
+        } else {
+            serde_json::json!({})
+        };
+        let env = ENGINE.lock().expect("engine").environment;
         Ok(Self {
-            network: true,
-            screen: true,
+            env,
+            policy: MobilePolicy::parse(&policy)?,
+            off_since: (!env.screen_on).then(Instant::now),
             until,
         })
     }
 
-    pub fn paused(&self) -> bool {
-        self.until > now()
+    fn screen_delay(&self) -> Option<Duration> {
+        self.off_since.map(|start| {
+            Duration::from_secs(self.policy.screen_off_disconnect_secs)
+                .saturating_sub(start.elapsed())
+        })
     }
+
+    pub fn reason(&self) -> Option<&'static str> {
+        if self.until > now() {
+            Some("manual")
+        } else if self.env.battery_saver && self.policy.pause_on_battery_saver {
+            Some("battery_saver")
+        } else if self.env.metered && self.policy.pause_on_metered {
+            Some("metered")
+        } else if self.screen_delay() == Some(Duration::ZERO) {
+            Some("screen_off")
+        } else {
+            None
+        }
+    }
+
+    pub fn paused(&self) -> bool {
+        !matches!(self.reason(), None | Some("screen_off"))
+    }
+
+    fn can_sync(&self) -> bool {
+        self.env.net_available && !self.paused()
+    }
+
+    fn set_environment(&mut self, env: EnvState) {
+        if env.screen_on {
+            self.off_since = None;
+        } else {
+            self.off_since.get_or_insert_with(Instant::now);
+        }
+        self.env = env;
+    }
+
+    fn auto_limit(&self) -> u64 {
+        if self.env.metered && !self.policy.auto_download_on_metered {
+            0
+        } else {
+            self.policy.auto_download_max_bytes
+        }
+    }
+
+    async fn apply(&self, client: &Client) -> Result<()> {
+        client
+            .request(Command::Mobile {
+                policy: sc_client::MediaPolicy {
+                    max_auto_download_bytes: self.auto_limit(),
+                },
+                e2ee_auto_write_images: self.policy.e2ee_auto_write_images,
+                network: self.can_sync(),
+                screen: self.screen_delay() != Some(Duration::ZERO),
+                cas_max_bytes: self.policy.cas_max_bytes,
+            })
+            .await?;
+        Ok(())
+    }
+
+    fn timer(&self) -> Option<Duration> {
+        let left = self.until.saturating_sub(now());
+        let manual =
+            (left > 0 && self.until != i64::MAX).then(|| Duration::from_millis(left as u64));
+        manual
+            .into_iter()
+            .chain(self.screen_delay().filter(|d| !d.is_zero()))
+            .min()
+    }
+}
+
+pub(super) fn environment(env: EnvState) -> Result<()> {
+    let running = {
+        let mut state = ENGINE.lock().expect("engine");
+        state.environment = env;
+        state.running.clone()
+    };
+    if let Some(engine) = running {
+        let mut gate = engine.gate.blocking_lock();
+        gate.set_environment(env);
+        engine.apply_gate(&gate)?;
+    }
+    Ok(())
+}
+
+pub(super) fn update_policy(value: &Value) -> Result<()> {
+    let policy = MobilePolicy::parse(value)?;
+    let path = home()?;
+    let bytes = serde_json::to_vec(value)?;
+    if std::fs::read(path.join(POLICY)).ok().as_ref() != Some(&bytes) {
+        atomic_write(&path, POLICY, &bytes)?;
+    }
+    if let Ok(engine) = active() {
+        let mut gate = engine.gate.blocking_lock();
+        gate.policy = policy;
+        engine.apply_gate(&gate)?;
+    }
+    Ok(())
 }
 
 impl Running {
     pub fn pause_until(&self) -> i64 {
-        let gate = self.gate.blocking_lock();
-        if gate.paused() { gate.until } else { 0 }
+        let until = self.gate.blocking_lock().until;
+        if until > now() { until } else { 0 }
     }
 
     pub fn pause(&self, until: i64) -> Result<()> {
@@ -47,46 +212,56 @@ impl Running {
         ensure!(!*self.stopped.borrow(), "engine stopped");
         atomic_write(&self.home, "pause", until.to_string().as_bytes())?;
         gate.until = until;
-        self.schedule_resume(until);
-        self.runtime.block_on(
-            self.client
-                .request(Command::Network(gate.network && !gate.paused())),
-        )?;
+        self.apply_gate(&gate)
+    }
+
+    // One cancellable deadline per engine. Unrelated network broadcasts
+    // cannot restart screen-off grace or overwrite the durable manual pause.
+    pub fn apply_gate(&self, state: &Gate) -> Result<()> {
+        ensure!(!*self.stopped.borrow(), "engine stopped");
+        let mut timer = self.timer.lock().expect("gate timer");
+        if let Some(old) = timer.take() {
+            old.abort();
+        }
+        self.runtime.block_on(state.apply(&self.client))?;
+        if let Some(mut delay) = state.timer() {
+            let gate = self.gate.clone();
+            let client = self.client.clone();
+            let mut stopped = self.stopped.subscribe();
+            *timer = Some(
+                self.runtime
+                    .spawn(async move {
+                        loop {
+                            tokio::select! {
+                                _ = stopped.wait_for(|s| *s) => break,
+                                _ = tokio::time::sleep(delay.min(Duration::from_secs(86400))) => {}
+                            }
+                            let state = gate.lock().await;
+                            if state.apply(&client).await.is_err() {
+                                break;
+                            }
+                            let Some(next) = state.timer() else { break };
+                            delay = next;
+                        }
+                    })
+                    .abort_handle(),
+            );
+        }
         Ok(())
     }
 
-    pub fn schedule_resume(&self, until: i64) {
-        if until == 0 || until == i64::MAX {
-            return;
-        }
-        let gate = self.gate.clone();
-        let client = self.client.clone();
-        self.runtime.spawn(async move {
-            while until > now() {
-                tokio::time::sleep(Duration::from_millis((until - now()).max(1) as u64)).await;
-            }
-            let mut state = gate.lock().await;
-            if state.until == until {
-                state.until = 0;
-                let _ = client.request(Command::Network(state.network)).await;
-            }
-        });
-    }
-
-    // Recovery installed epochs using the recovery seed. The old actor
-    // cannot fetch missing device grants, so replace it with an offline
-    // client opened from the sealed epochs, then restore its connection gates.
     pub fn reload_recovered_vault(&self) -> Result<()> {
         let runtime = runtime()?;
         let client = {
             let _guard = runtime.enter();
-            let session = self.vault()?.session(&self.home)?;
-            Client::start_vault(&self.home, session, Default::default(), false)?
+            Client::start_vault(
+                &self.home,
+                self.vault()?.session(&self.home)?,
+                Default::default(),
+                false,
+            )?
         };
-        let mut gate = self.gate.blocking_lock();
-        if !gate.screen {
-            runtime.block_on(client.request(Command::Screen(false)))?;
-        }
+        let gate = self.gate.blocking_lock();
         self.runtime
             .block_on(self.client.request(Command::Network(false)))?;
         let mut state = ENGINE.lock().expect("engine");
@@ -97,114 +272,64 @@ impl Running {
                 .is_some_and(|current| std::ptr::eq(current, self)),
             "engine stopped during recovery"
         );
-        if gate.network && !gate.paused() {
-            runtime.block_on(client.request(Command::Network(true)))?;
-        }
         state.running = Some(Arc::new(Self::from_client(
             self.home.clone(),
             self.unlocked.clone(),
             client,
             gate.clone(),
             runtime,
-        )));
-        // Cancel any timed resume still held by an in-flight old lease.
-        gate.until = 0;
+        )?));
         self.retire();
         Ok(())
     }
 
     pub fn reconnect(&self) -> Result<()> {
         let gate = self.gate.blocking_lock();
-        self.runtime.block_on(async {
-            self.client.request(Command::Network(false)).await?;
-            self.client
-                .request(Command::Network(gate.network && !gate.paused()))
-                .await
-        })?;
-        Ok(())
+        self.runtime
+            .block_on(self.client.request(Command::Network(false)))?;
+        self.apply_gate(&gate)
     }
 
-    pub fn run(&self, mut command: Command) -> Result<String> {
+    pub fn run(&self, command: Command) -> Result<String> {
         let mut gate = self.gate.blocking_lock();
         ensure!(!*self.stopped.borrow(), "engine stopped");
-        match &mut command {
-            Command::Network(on) => {
-                gate.network = *on;
-                *on &= !gate.paused();
-            }
-            Command::Screen(on) => gate.screen = *on,
+        let mut env = gate.env;
+        match command {
+            Command::Network(on) => env.net_available = on,
+            Command::Screen(on) => env.screen_on = on,
             _ => {
                 ensure!(!gate.paused(), "synchronization paused");
                 drop(gate);
+                return self.runtime.block_on(self.client.request(command));
             }
         }
-        self.runtime.block_on(self.client.request(command))
+        gate.set_environment(env);
+        self.apply_gate(&gate)?;
+        Ok(String::new())
     }
 
-    // Screen(true) issues SyncSince on an existing WSS connection and
-    // wakes a sleeping reconnect. Wait for a fresh replay, not stale online.
-    fn catch_up(&self, budget: Duration, cold: bool) -> Result<()> {
+    fn catch_up(&self, budget: Duration) -> Result<()> {
+        ensure!(self.gate.blocking_lock().can_sync(), "paused or offline");
         let mut stop = self.stopped.subscribe();
-        let mut status = self.client.status.clone();
         self.runtime.block_on(async {
-            let mut restore = false;
-            let result = tokio::time::timeout(budget, async {
-                let gate = self.gate.lock().await;
-                ensure!(!gate.paused() && gate.network, "paused or offline");
-                let queued = status.borrow_and_update().pending != 0;
-                if !cold {
-                    restore = !gate.screen;
-                    self.client.request(Command::Screen(true)).await?;
-                }
-                drop(gate);
-                tokio::select! {
-                    _ = stop.wait_for(|v| *v) => anyhow::bail!("engine stopped"),
-                    result = async {
-                        if !cold { status.changed().await?; }
-                        drop(status.wait_for(|s| s.online && s.pending == 0).await?);
-                        if queued {
-                            // AppendAck clears the outbox before Changes advances
-                            // the cursor. Let the actor finish that replay too.
-                            status.borrow_and_update();
-                            self.client.request(Command::Wake).await?;
-                            status.changed().await?;
-                            drop(status.wait_for(|s| s.online && s.pending == 0).await?);
-                        }
-                        Ok::<_, anyhow::Error>(())
-                    } => result
-                }
-            })
-            .await;
-            if restore {
-                let gate = self.gate.clone();
-                let client = self.client.clone();
-                // Never let a stalled control socket extend the FCM budget.
-                // Re-check the latest screen signal under the same gate.
-                self.runtime.spawn(async move {
-                    let state = gate.lock().await;
-                    if !state.screen {
-                        let _ = client.request(Command::Screen(false)).await;
-                    }
-                });
+            tokio::select! {
+                _ = stop.wait_for(|v| *v) => anyhow::bail!("engine stopped"),
+                result = self.client.sync_once(budget) => result,
             }
-            result?
         })
     }
 }
 
-// Android serializes a cold call with acquire/release. A one-shot runtime
-// is never installed as a process owner and drops on every result path.
 pub(super) fn once(timeout_ms: i32, os: Option<&dyn OsKeystore>) -> Result<()> {
     ensure!(timeout_ms > 0, "invalid timeout");
     let budget = Duration::from_millis(timeout_ms.min(30_000) as u64);
     let start = Instant::now();
     if let Ok(engine) = active() {
-        return engine.catch_up(budget, false);
+        return engine.catch_up(budget);
     }
-    ensure!(!Gate::load(&home()?)?.paused(), "paused");
+    ensure!(Gate::load(&home()?)?.can_sync(), "paused or offline");
     let engine = Running::load(os)?;
-    let remaining = budget.saturating_sub(start.elapsed());
-    let result = engine.catch_up(remaining, true);
+    let result = engine.catch_up(budget.saturating_sub(start.elapsed()));
     engine
         .runtime
         .shutdown_timeout(budget.saturating_sub(start.elapsed()));
@@ -223,4 +348,50 @@ pub(super) fn push(reg: Option<PushRegistration>) -> Result<()> {
         })
         .await?
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orthogonal_gates_and_metered_cap() -> Result<()> {
+        let mut gate = Gate {
+            env: EnvState::default(),
+            policy: MobilePolicy::parse(&serde_json::json!({}))?,
+            off_since: None,
+            until: 0,
+        };
+        assert_eq!(gate.auto_limit(), 5 * 1024 * 1024);
+        assert_eq!(gate.policy.screen_off_disconnect_secs, 30);
+        assert!(!gate.policy.e2ee_auto_write_images);
+        gate.set_environment(EnvState {
+            screen_on: false,
+            ..gate.env
+        });
+        assert_eq!(gate.reason(), None);
+        gate.off_since = Some(Instant::now() - Duration::from_secs(31));
+        gate.set_environment(EnvState {
+            metered: true,
+            ..gate.env
+        });
+        assert_eq!(gate.auto_limit(), 0);
+        assert_eq!(gate.reason(), Some("screen_off"));
+        assert!(gate.can_sync());
+        gate.policy.pause_on_metered = true;
+        assert_eq!(gate.reason(), Some("metered"));
+        assert!(!gate.can_sync());
+        gate.env.battery_saver = true;
+        assert_eq!(gate.reason(), Some("battery_saver"));
+        assert!(!gate.can_sync());
+        gate.until = i64::MAX;
+        assert_eq!(gate.reason(), Some("manual"));
+        gate.set_environment(EnvState::default());
+        assert_eq!(gate.reason(), Some("manual"));
+        gate.until = 0;
+        assert_eq!(gate.reason(), None);
+        gate.env.net_available = false;
+        assert!(!gate.can_sync());
+        Ok(())
+    }
 }
