@@ -5,6 +5,7 @@ use windows::Win32::UI::Controls::SetScrollInfo;
 #[link(name = "user32")]
 unsafe extern "system" {
     pub(super) fn SetProcessDpiAwarenessContext(context: isize) -> i32;
+    pub(super) fn GetDpiForSystem() -> u32;
     fn GetDpiForWindow(hwnd: HWND) -> u32;
 }
 
@@ -15,6 +16,7 @@ pub fn scale(hwnd: HWND, zoom: u16) -> f32 {
 
 #[derive(Clone, Copy)]
 pub enum Click {
+    Close,
     Command(Command),
     Input(usize),
     Check(usize),
@@ -38,6 +40,7 @@ pub struct Controls {
     pub offset: i32,
     pub qr_top: i32,
     pub pending: u32,
+    pub mode: Disclosure,
     height: i32,
     width: i32,
     y: i32,
@@ -181,6 +184,50 @@ impl Controls {
         Ok(())
     }
 
+    fn filters(&mut self, hwnd: HWND, ui: f32, active: usize, grid: bool) -> Result<()> {
+        let full = self.width;
+        let mut x = 0;
+        for (i, label) in FILTERS.into_iter().chain(["网格"]).enumerate() {
+            let last = i == FILTERS.len();
+            self.width = (((label.chars().count() * 15 + 21) as f32 * ui).ceil() as i32).min(full);
+            if x + self.width > full {
+                x = 0;
+                self.y += self.line + 5;
+            }
+            if last {
+                x = full - self.width;
+            }
+            let button = self.add(
+                hwnd,
+                label,
+                if last { Click::Grid } else { Click::Filter(i) },
+                BS_CHECKBOX | BS_PUSHLIKE,
+                0,
+                1,
+            )?;
+            check(button, if last { grid } else { i == active });
+            self.y -= self.line + 5;
+            let c = self.items.last_mut().expect("added filter");
+            c.x += x;
+            // SAFETY: Reposition the new button on the current row.
+            unsafe {
+                SetWindowPos(
+                    button,
+                    None,
+                    c.x,
+                    c.y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                )?;
+            }
+            x += self.width;
+        }
+        self.width = full;
+        self.y += self.line + 5;
+        Ok(())
+    }
+
     pub fn scroll(&mut self, hwnd: HWND, value: i32) {
         self.offset = value.clamp(0, (self.y - self.height).max(0));
         // SAFETY: Positions and scrollbar state apply to live owner-thread HWNDs.
@@ -195,6 +242,20 @@ impl Controls {
             };
             SetScrollInfo(hwnd, SB_VERT, &info, true);
             for c in &self.items {
+                let mut bounds = RECT::default();
+                let _ = GetWindowRect(c.hwnd, &mut bounds);
+                let h = bounds.bottom - bounds.top;
+                let top = c.y - self.offset;
+                // Clip scrolling form controls above the fixed Direct2D footer.
+                let clip = CreateRectRgn(
+                    0,
+                    0,
+                    bounds.right - bounds.left,
+                    (self.height - top).clamp(0, h),
+                );
+                if !clip.is_invalid() && SetWindowRgn(c.hwnd, Some(clip), true) == 0 {
+                    let _ = DeleteObject(clip.into());
+                }
                 let _ = SetWindowPos(
                     c.hwnd,
                     None,
@@ -247,7 +308,8 @@ impl Panel {
             );
             let mut bar = Controls {
                 width,
-                height: rect.bottom,
+                height: rect.bottom - (32. * scale).ceil() as i32,
+                mode: self.desktop.screen.disclosure(),
                 line: (32.0 * ui).ceil() as i32,
                 font,
                 y: 8,
@@ -268,7 +330,11 @@ impl Panel {
                     hwnd,
                     name,
                     Click::Command(Command::Go(page)),
-                    0,
+                    if self.desktop.screen.page == page {
+                        BS_DEFPUSHBUTTON
+                    } else {
+                        0
+                    },
                     i as i32,
                     3,
                 )?;
@@ -286,49 +352,49 @@ impl Panel {
             if history {
                 MoveWindow(self.edit, 10, bar.y, width - 4, bar.line, true)?;
                 bar.y += bar.line + 5;
-                for (i, title) in FILTERS.into_iter().enumerate() {
-                    let b = bar.add(
-                        hwnd,
-                        title,
-                        Click::Filter(i),
-                        BS_CHECKBOX | BS_PUSHLIKE,
-                        i as i32,
-                        9,
-                    )?;
-                    check(b, self.filter == i);
-                }
-                let b = bar.add(hwnd, "网格", Click::Grid, BS_CHECKBOX | BS_PUSHLIKE, 8, 9)?;
-                check(b, self.render.grid);
-                let trash = self.filter == 6;
-                let count = format!("已选 {} · 清空", self.checked.len());
-                let labels = [
-                    "星标",
-                    "置顶",
-                    if trash { "恢复" } else { "移入回收站" },
-                    "永久删除",
-                    &count,
-                ];
-                let mut col = 0;
-                for (i, title) in labels.into_iter().enumerate() {
-                    if i == 3 && !trash {
-                        continue;
+                bar.filters(hwnd, ui, self.filter, self.render.grid)?;
+                if !self.checked.is_empty() {
+                    let trash = self.filter == 6;
+                    let count = format!("已选 {} · 清空", self.checked.len());
+                    let labels = [
+                        "星标",
+                        "置顶",
+                        if trash { "恢复" } else { "移入回收站" },
+                        "永久删除",
+                        &count,
+                    ];
+                    let mut col = 0;
+                    for (i, title) in labels.into_iter().enumerate() {
+                        if i == 3 && !trash {
+                            continue;
+                        }
+                        bar.add(
+                            hwnd,
+                            title,
+                            Click::Batch(i),
+                            0,
+                            col,
+                            if trash { 5 } else { 4 },
+                        )?;
+                        col += 1;
                     }
-                    bar.add(
-                        hwnd,
-                        title,
-                        Click::Batch(i),
-                        0,
-                        col,
-                        if trash { 5 } else { 4 },
-                    )?;
-                    col += 1;
                 }
                 self.render.top = bar.y as u32;
                 let _ = SetFocus(Some(self.edit));
             } else {
+                let focus = self.controls.click(LPARAM(GetFocus().0 as isize));
                 for (i, e) in self.desktop.screen.elements.iter().enumerate() {
+                    if !bar.mode.visible(e) {
+                        continue;
+                    }
                     match e {
-                        Element::Note(text) => bar.note(hwnd, text)?,
+                        Element::Heading(text) | Element::Section(text) => {
+                            bar.y += 6;
+                            bar.note(hwnd, text)?;
+                        }
+                        Element::Hint(text) | Element::Banner(text, None) => {
+                            bar.note(hwnd, text)?
+                        }
                         Element::Code(code) => {
                             let per_line = ((width as f32 - 36.0) / (16.0 * ui)).max(1.0) as usize;
                             let mut text = String::new();
@@ -351,8 +417,23 @@ impl Panel {
                                 1,
                             )?;
                         }
-                        Element::Button(title, cmd) => {
-                            bar.add(hwnd, title, Click::Command(*cmd), BS_MULTILINE, 0, 1)?;
+                        Element::Button(title, cmd)
+                        | Element::PrimaryButton(title, cmd)
+                        | Element::DangerButton(title, cmd)
+                        | Element::Banner(title, Some(cmd)) => {
+                            let style = if matches!(e, Element::PrimaryButton(..)) {
+                                BS_DEFPUSHBUTTON
+                            } else {
+                                0
+                            };
+                            bar.add(
+                                hwnd,
+                                title,
+                                Click::Command(*cmd),
+                                BS_MULTILINE | style,
+                                0,
+                                1,
+                            )?;
                         }
                         Element::Check(_, title, on) => {
                             check(
@@ -376,6 +457,22 @@ impl Panel {
                     }
                 }
                 bar.scroll(hwnd, if reset { 0 } else { self.controls.offset });
+                if !reset
+                    && let Some(Click::Input(i)) = focus
+                    && let Some(c) = bar
+                        .items
+                        .iter()
+                        .find(|c| matches!(c.click,Click::Input(j) if i==j))
+                {
+                    let _ = SetFocus(Some(c.hwnd));
+                    let end = GetWindowTextLengthW(c.hwnd);
+                    SendMessageW(
+                        c.hwnd,
+                        windows::Win32::UI::Controls::EM_SETSEL,
+                        Some(WPARAM(end as usize)),
+                        Some(LPARAM(end as isize)),
+                    );
+                }
             }
             SendMessageW(
                 self.edit,
@@ -383,6 +480,11 @@ impl Panel {
                 Some(WPARAM(font.0 as usize)),
                 Some(LPARAM(1)),
             );
+            for c in &bar.items {
+                self.render.brushes.palette.apply(c.hwnd);
+            }
+            self.render.hover = None;
+            self.render.alt = false;
             self.controls = bar;
             self.render
                 .resize(rect.right as u32, rect.bottom as u32, &self.rows);

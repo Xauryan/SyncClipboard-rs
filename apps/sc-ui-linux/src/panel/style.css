@@ -1,0 +1,39 @@
+window.syncclip { background: @theme_bg_color; color: @theme_fg_color; }
+.syncclip button:focus-visible, .syncclip entry:focus-within, .syncclip row:focus-visible {
+  outline: 2px solid @theme_selected_bg_color;
+  outline-offset: -2px;
+}
+.sc-nav button { border-radius: 8px; padding: 5px 12px; font-weight: 600; }
+.sc-active, .sc-pill:checked { background: alpha(@theme_selected_bg_color, 0.18); border-color: alpha(@theme_selected_bg_color, 0.55); }
+.sc-pill { border-radius: 99px; padding: 3px 11px; min-height: 26px; }
+.sc-card, .sc-row, .sc-qr-frame, .sc-toast {
+  background: @theme_base_color;
+  border: 1px solid alpha(@theme_fg_color, 0.14);
+  border-radius: 12px;
+  padding: 12px;
+}
+.sc-row { border-radius: 10px; padding: 8px 10px; margin: 3px; }
+.syncclip listview, .syncclip gridview, .syncclip row:selected, .syncclip gridview child:selected {
+  background: @theme_bg_color;
+  color: @theme_fg_color;
+}
+.sc-row:hover { border-color: alpha(@theme_selected_bg_color, 0.54); }
+row:selected .sc-row, child:selected .sc-row {
+  background: alpha(@theme_selected_bg_color, 0.12);
+  border-color: @theme_selected_bg_color;
+}
+.sc-row-title { font-weight: 600; }
+.sc-heading { font-size: 1.15em; font-weight: bold; }
+.sc-muted { opacity: 0.76; font-size: 0.9em; }
+.sc-badge, .sc-keycap { border-radius: 99px; padding: 2px 8px; font-size: 0.85em; background: alpha(@theme_fg_color, 0.08); }
+.sc-keycap { border-radius: 6px; border: 1px solid @theme_selected_bg_color; font-weight: bold; }
+.sc-actions { background: @theme_base_color; border-radius: 9px; padding: 2px; }
+.sc-actions button { padding: 4px; min-width: 24px; min-height: 24px; }
+.sc-thumb { border-radius: 8px; border: 1px solid alpha(@theme_fg_color, 0.12); }
+.sc-banner { border-radius: 10px; padding: 8px; background: alpha(@theme_selected_bg_color, 0.14); }
+.sc-status-bar { border-top: 1px solid alpha(@theme_fg_color, 0.14); padding-top: 6px; }
+.sc-dot-online { color: @success_color; }
+.sc-dot-paused { color: @warning_color; }
+.sc-dot-offline { color: alpha(@theme_fg_color, 0.5); }
+.sc-dot-error, .sc-toast .error { color: @error_color; }
+.sc-toast { border-radius: 14px; padding: 3px 10px; }

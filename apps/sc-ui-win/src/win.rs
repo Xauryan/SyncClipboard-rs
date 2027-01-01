@@ -1,14 +1,18 @@
 mod controls;
 mod render;
+mod theme;
 use controls::{Click, Controls, SetProcessDpiAwarenessContext};
 use sc_ui_core::{
     SelectionSet,
-    desktop::{Command, Desktop, Element, FILTERS, PURGE_WARNING, Page, filter},
+    desktop::{
+        Command, Connection, Desktop, Disclosure, Element, FILTERS, Notice, PURGE_WARNING, Page,
+        empty, filter, row_text, status,
+    },
 };
 
-use render::Renderer;
+use render::{Hit, Renderer};
 use sc_ui_core::{
-    Activation, HeightIndex, HistoryKind, ItemId, Rows, UiAction as Action, UiPatch as Patch, label,
+    Activation, HeightIndex, HistoryKind, ItemId, Rows, UiAction as Action, UiPatch as Patch,
 };
 use std::cell::RefCell;
 use windows::{
@@ -18,7 +22,7 @@ use windows::{
         System::{Com::*, LibraryLoader::GetModuleHandleW},
         UI::{
             Accessibility::*,
-            Controls::EM_SETCUEBANNER,
+            Controls::{EM_SETCUEBANNER, WM_MOUSELEAVE},
             Input::{Ime::*, KeyboardAndMouse::*},
             WindowsAndMessaging::*,
         },
@@ -75,11 +79,6 @@ const PAGES: [Page; 4] = [
     Page::Invite,
 ];
 
-fn caption(hwnd: HWND, text: &str) {
-    // SAFETY: SetWindowTextW copies the temporary caption synchronously.
-    let _ = unsafe { SetWindowTextW(hwnd, &HSTRING::from(text)) };
-}
-
 fn confirm(hwnd: HWND, text: &str) -> bool {
     // SAFETY: The message box copies both strings and remains modal to hwnd.
     unsafe {
@@ -93,17 +92,21 @@ fn confirm(hwnd: HWND, text: &str) -> bool {
 }
 
 impl Panel {
-    fn send(&self, a: Action) {
+    fn send(&mut self, a: Action) {
         if let Some(session) = &self.desktop.session
             && let Err(e) = session.send(a)
         {
-            caption(self.hwnd, &e.to_string());
+            self.desktop.notify(Notice::Error, e.to_string());
+            // SAFETY: Invalidate the panel without recursively requesting a new viewport.
+            let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
         }
     }
 
     fn refresh_layout(&mut self, reset: bool) {
         if let Err(e) = self.layout(reset) {
-            caption(self.hwnd, &e.to_string());
+            self.desktop.notify(Notice::Error, e.to_string());
+            // SAFETY: Invalidate the panel without recursively requesting a new viewport.
+            let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
         }
     }
 
@@ -112,6 +115,10 @@ impl Panel {
             Click::Command(cmd) => {
                 self.controls.collect(&mut self.desktop);
                 self.desktop.screen.confirmation(cmd)
+            }
+            Click::Close => {
+                self.controls.collect(&mut self.desktop);
+                self.desktop.screen.confirmation(Command::Go(Page::History))
             }
             Click::Batch(3) if !self.checked.is_empty() => Some(PURGE_WARNING),
             _ => None,
@@ -124,8 +131,9 @@ impl Panel {
                 if self.desktop.run(cmd) {
                     self.refresh_layout(false);
                 }
-                self.status();
+                self.redraw();
             }
+            Click::Close => self.hide(true),
             Click::Grid => {
                 self.render.grid = !self.render.grid;
                 self.render.scroll = 0;
@@ -154,7 +162,9 @@ impl Panel {
                             } else {
                                 Action::Restore(row.item_id)
                             }),
-                            _ => caption(self.hwnd, "请先勾选要永久删除的记录"),
+                            _ => self
+                                .desktop
+                                .notify(Notice::Error, "请先勾选要永久删除的记录"),
                         }
                     }
                 } else {
@@ -169,22 +179,6 @@ impl Panel {
             }
             _ => (),
         }
-    }
-
-    fn status(&self) {
-        let d = &self.desktop;
-        caption(
-            self.hwnd,
-            if !d.message.is_empty() {
-                &d.message
-            } else if d.screen.runtime.paused {
-                "SyncClipboard · 已暂停"
-            } else if d.screen.runtime.online {
-                "SyncClipboard · 在线"
-            } else {
-                "SyncClipboard"
-            },
-        );
     }
 
     fn redraw(&mut self) {
@@ -240,11 +234,6 @@ impl Panel {
         // SAFETY: UI Automation receives a borrowed provider for the active HWND.
         // The EDIT keeps real keyboard focus, with its own native IME provider.
         unsafe {
-            let title = format!(
-                "SyncClipboard · {}",
-                label(row).lines().next().unwrap_or_default()
-            );
-            let _ = SetWindowTextW(self.hwnd, &HSTRING::from(title));
             if UiaClientsAreListening().as_bool()
                 && let Ok(provider) = UiaHostProviderFromHwnd(self.hwnd)
             {
@@ -254,7 +243,7 @@ impl Panel {
         self.redraw();
     }
 
-    fn activate(&self, plain_text_only: bool) {
+    fn activate(&mut self, plain_text_only: bool) {
         if let Some(row) = self.rows.items.get(self.selected) {
             self.send(Action::CloseRequested {
                 handoff_paste: Some(Activation {
@@ -279,6 +268,8 @@ impl Panel {
         }
         self.rows = Rows::default();
         self.checked.clear();
+        self.render.alt = false;
+        self.render.hover = None;
         self.render.heights = HeightIndex::default();
         self.render.discard();
         self.render.paths.clear();
@@ -376,9 +367,12 @@ impl Panel {
             if page != Page::History {
                 self.controls.collect(&mut self.desktop);
             }
-            let old = self.desktop.message.clone();
+            let before = self.controls.mode;
+            let old = self.desktop.toast.as_ref().map(|t| t.expires);
+            let connection = status(&self.desktop.screen.runtime);
+            let busy = self.desktop.busy();
             let changed = self.desktop.tick();
-            if changed {
+            if changed || before != self.desktop.screen.disclosure() {
                 if self.desktop.session.is_none() {
                     self.rows = Rows::default();
                     self.checked.clear();
@@ -387,8 +381,13 @@ impl Panel {
                 }
                 self.refresh_layout(page != self.desktop.screen.page);
             }
-            if changed || old != self.desktop.message {
-                self.status();
+            if busy != self.desktop.busy()
+                || connection != status(&self.desktop.screen.runtime)
+                || old != self.desktop.toast.as_ref().map(|t| t.expires)
+                || self.render.hover.is_some()
+                    && self.render.hover_time.elapsed().as_millis() <= 200
+            {
+                self.redraw();
             }
         }
         while let Some(patch) = self.desktop.session.as_ref().and_then(|s| s.poll()) {
@@ -407,6 +406,7 @@ impl Panel {
                     }
                     if reset {
                         self.viewport = None;
+                        self.render.hover = None;
                         self.selected = self
                             .rows
                             .items
@@ -435,16 +435,20 @@ impl Panel {
                     }
                 }
                 Patch::ThumbnailFailed { error, .. } => {
-                    // SAFETY: The window copies the UTF-16 caption synchronously.
-                    let _ = unsafe { SetWindowTextW(self.hwnd, &HSTRING::from(error)) };
+                    self.desktop.notify(Notice::Error, error);
+                    self.redraw();
                 }
                 Patch::CommandResult(result) => {
                     if let Some(error) = result.error {
-                        // SAFETY: Window caption copies the error string before returning.
-                        let _ = unsafe { SetWindowTextW(self.hwnd, &HSTRING::from(error)) };
+                        self.desktop.notify(Notice::Error, error);
+                        self.redraw();
                     } else if result.handoff {
                         self.hide(false);
+                    } else if result.copied {
+                        self.desktop.notify(Notice::Copied, "已复制到剪贴板");
+                        self.redraw();
                     } else if result.item_id.is_none() {
+                        self.desktop.notify(Notice::Batch, "已完成批量操作");
                         self.checked.clear();
                         self.refresh_layout(false);
                     }
@@ -461,7 +465,11 @@ impl Panel {
                     }
                     break;
                 }
-                Patch::StatusUpdated(s) => self.desktop.screen.runtime.online = s.online,
+                Patch::StatusUpdated(s) => {
+                    self.desktop.screen.runtime.online = s.online;
+                    self.desktop.screen.runtime.pending = s.pending;
+                    self.redraw();
+                }
                 Patch::RosterChanged { pending } => {
                     self.desktop.screen.runtime.pending_approvals = pending
                 }
@@ -498,6 +506,7 @@ impl Panel {
             _ => return,
         };
         if history {
+            self.render.hover = None;
             self.render.scroll = next.max(0) as u64;
             self.render.clamp();
             self.redraw();
@@ -534,12 +543,13 @@ impl Panel {
                 WM_PAINT => {
                     let mut ps = PAINTSTRUCT::default();
                     let _ = BeginPaint(self.hwnd, &mut ps);
+                    self.render.filtered = self.filter != 0 || GetWindowTextLengthW(self.edit) > 0;
                     let result = self.render.paint(
                         self.hwnd,
                         &self.rows,
                         self.selected,
                         &self.checked,
-                        &self.desktop,
+                        &mut self.desktop,
                         self.controls.qr_top - self.controls.offset,
                     );
                     let _ = EndPaint(self.hwnd, &ps);
@@ -568,13 +578,56 @@ impl Panel {
                 }
                 WM_MOUSEWHEEL => self.scroll(SB_LINEUP, (w.0 >> 16) as i16 as i32),
                 WM_VSCROLL => self.scroll(SCROLLBAR_COMMAND((w.0 & 0xffff) as i32), 40),
+                WM_MOUSEMOVE if self.desktop.screen.page == Page::History => {
+                    let hit = self
+                        .render
+                        .hit(l.0 as i16 as i32, (l.0 >> 16) as i16 as i32)
+                        .map(|(i, _)| i)
+                        .filter(|i| *i < self.rows.items.len());
+                    if self.render.hover != hit {
+                        self.render.hover = hit;
+                        self.render.hover_time = std::time::Instant::now();
+                        let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: self.hwnd,
+                            ..Default::default()
+                        });
+                        self.redraw();
+                    }
+                }
+                WM_MOUSELEAVE | WM_ACTIVATEAPP if msg == WM_MOUSELEAVE || w.0 == 0 => {
+                    self.render.hover = None;
+                    if msg == WM_ACTIVATEAPP {
+                        self.render.alt = false;
+                    }
+                    self.redraw();
+                }
                 WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                     let (x, y) = (l.0 as i16 as i32, (l.0 >> 16) as i16 as i32);
-                    if self.desktop.screen.page == Page::History
-                        && let Some((i, check)) = self.render.hit(x, y)
+                    if y >= self.render.bottom() as i32
+                        && x as f32 >= self.render.size.width as f32 - 38. * self.render.scale
+                    {
+                        self.desktop.toast = None;
+                        self.redraw();
+                    } else if self.desktop.screen.page == Page::History
+                        && let Some((i, hit)) = self.render.hit(x, y)
                         && let Some(row) = self.rows.items.get(i)
                     {
-                        if check {
+                        if let Hit::Quick(n) = hit {
+                            if msg == WM_LBUTTONDOWN {
+                                let id = row.item_id;
+                                self.send(match n {
+                                    0 => Action::Activate {
+                                        item_id: id,
+                                        plain_text_only: false,
+                                    },
+                                    1 => Action::ToggleStar(id),
+                                    _ if row.deleted => Action::Restore(id),
+                                    _ => Action::Delete(id),
+                                });
+                            }
+                        } else if hit == Hit::Check {
                             if msg == WM_LBUTTONDOWN {
                                 self.checked.toggle(row.item_id);
                                 self.refresh_layout(false);
@@ -588,16 +641,18 @@ impl Panel {
                     }
                 }
                 WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
+                    self.controls.collect(&mut self.desktop);
                     self.render.colors();
-                    self.redraw();
+                    self.render.brushes.palette.window(self.hwnd);
+                    self.render.brushes.palette.apply(self.edit);
+                    self.refresh_layout(false);
                 }
                 WM_TIMER => self.drain(),
-                WM_CLOSE => self.hide(true),
                 REOPEN => {
                     self.desktop
                         .open(PAGES.get(w.0).copied().unwrap_or_default());
                     if let Err(error) = self.reopen() {
-                        let _ = SetWindowTextW(self.hwnd, &HSTRING::from(error.to_string()));
+                        self.desktop.notify(Notice::Error, error.to_string());
                     }
                     let _ = ShowWindow(self.hwnd, SW_RESTORE);
                     let _ = SetForegroundWindow(self.hwnd);
@@ -614,6 +669,26 @@ impl Panel {
 }
 
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if matches!(msg, WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN)
+        && let Some(result) = PANEL.with(|slot| {
+            let slot = slot.try_borrow().ok()?;
+            let panel = slot.as_ref()?;
+            let danger = matches!(
+                panel.controls.click(l),
+                Some(Click::Command(
+                    Command::Revoke(_) | Command::Rotate | Command::Cancel
+                ))
+            );
+            Some(
+                panel
+                    .render
+                    .brushes
+                    .color(HDC(w.0 as *mut _), msg == WM_CTLCOLOREDIT, danger),
+            )
+        })
+    {
+        return result;
+    }
     let mut prompt = None;
     let handled = PANEL.with(|slot| {
         let Ok(mut slot) = slot.try_borrow_mut() else {
@@ -633,14 +708,19 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         {
             return true;
         }
-        if msg == WM_COMMAND
-            && w.0 >> 16 == BN_CLICKED as usize
-            && let Some(click) = panel.controls.click(l)
-        {
+        let click = if msg == WM_CLOSE {
+            Some(Click::Close)
+        } else if msg == WM_COMMAND && w.0 >> 16 == BN_CLICKED as usize {
+            panel.controls.click(l)
+        } else {
+            None
+        };
+        if let Some(click) = click {
             if panel.desktop.busy()
                 && matches!(click, Click::Command(cmd) if !matches!(cmd, Command::Go(_)))
             {
-                caption(hwnd, "正在处理，请稍候…");
+                panel.desktop.notify(Notice::Info, "正在处理，请稍候…");
+                panel.redraw();
             } else if let Some(text) = panel.prompt(click) {
                 panel.confirming = true;
                 prompt = Some((text, click));
@@ -686,15 +766,16 @@ fn create_panel(desktop: Desktop) -> Result<Panel> {
         if RegisterClassW(&class) == 0 {
             return Err(windows::core::Error::from_thread());
         }
+        let dpi = controls::GetDpiForSystem().max(96) as i32;
         let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW,
+            WINDOW_EX_STYLE(0),
             CLASS,
             w!("SyncClipboard"),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VSCROLL,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            680,
-            760,
+            680 * dpi / 96,
+            760 * dpi / 96,
             None,
             None,
             Some(module.into()),
@@ -720,6 +801,9 @@ fn create_panel(desktop: Desktop) -> Result<Panel> {
             Some(WPARAM(1)),
             Some(LPARAM(w!("搜索剪贴板历史").as_ptr() as isize)),
         );
+        let render = Renderer::new()?;
+        render.brushes.palette.window(hwnd);
+        render.brushes.palette.apply(edit);
         Ok(Panel {
             hwnd,
             edit,
@@ -727,7 +811,7 @@ fn create_panel(desktop: Desktop) -> Result<Panel> {
             controls: Controls::default(),
             confirming: false,
             checked: SelectionSet::default(),
-            render: Renderer::new()?,
+            render,
             rows: Rows::default(),
             selected: 0,
             query_id: 0,
@@ -775,6 +859,42 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         SetTimer(Some(hwnd), 1, 50, None);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            if matches!(msg.message, WM_SYSKEYDOWN | WM_SYSKEYUP | WM_KEYUP)
+                && PANEL.with_borrow_mut(|slot| {
+                    let Some(p) = slot else {
+                        return false;
+                    };
+                    if p.desktop.screen.page != Page::History
+                        || p.editing.is_some()
+                        || p.confirming
+                        || composing(edit)
+                    {
+                        return false;
+                    }
+                    let key = msg.wParam.0;
+                    if key == VK_MENU.0 as usize {
+                        p.render.alt = msg.message == WM_SYSKEYDOWN;
+                        p.redraw();
+                        return true;
+                    }
+                    if msg.message == WM_SYSKEYDOWN
+                        && (0x31..=0x39).contains(&key)
+                        && GetKeyState(VK_MENU.0.into()) < 0
+                        && GetKeyState(VK_CONTROL.0.into()) >= 0
+                    {
+                        if msg.lParam.0 & (1 << 30) == 0
+                            && let Some(i) = p.render.shortcuts(p.rows.items.len()).nth(key - 0x31)
+                        {
+                            p.selected = i;
+                            p.activate(false);
+                        }
+                        return true;
+                    }
+                    false
+                })
+            {
+                continue;
+            }
             if msg.hwnd == edit
                 && msg.message == WM_KEYDOWN
                 && PANEL.with(|p| {
@@ -813,6 +933,13 @@ fn hidden_panel_lifecycle() -> std::result::Result<(), Box<dyn std::error::Error
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         let mut panel = create_panel(desktop)?;
+        panel.render.size.height = 352;
+        panel.render.heights = HeightIndex::new([80; 15]);
+        assert_eq!(panel.render.shortcuts(15), 0..4);
+        panel.render.scroll = 60;
+        assert_eq!(panel.render.shortcuts(15), 1..5);
+        panel.render.scroll = 0;
+        panel.render.heights = HeightIndex::default();
         panel.desktop.session = Some(sc_ui_core::Session::open(
             std::env::temp_dir().join("sc-win-test-no-daemon"),
             0,
