@@ -288,7 +288,8 @@ fn batches_include_checked_ids_outside_the_loaded_page() {
             UiPatch::CommandResult(CommandResult {
                 item_id: None,
                 error: None,
-                handoff: false
+                handoff: false,
+                copied: false
             })
         ));
         view.page(2);
@@ -309,4 +310,38 @@ fn batches_include_checked_ids_outside_the_loaded_page() {
     assert_eq!(selection.ids(), [ID]);
     selection.clear();
     assert!(selection.is_empty());
+}
+
+#[test]
+fn copy_feedback_requires_success_and_does_not_confuse_same_item_edits() {
+    for (action, reply, copied) in [
+        (
+            UiAction::Activate {
+                item_id: ID,
+                plain_text_only: true,
+            },
+            Response::Ok,
+            true,
+        ),
+        (
+            UiAction::Activate {
+                item_id: ID,
+                plain_text_only: false,
+            },
+            Response::Error("denied".into()),
+            false,
+        ),
+        (UiAction::ToggleStar(ID), Response::Ok, false),
+    ] {
+        let mut view = View::new();
+        view.session.send(action).expect("send");
+        let (_, answer) = view.request();
+        answer.send(Ok(reply)).expect("answer");
+        let UiPatch::CommandResult(result) = view.patch() else {
+            panic!("expected acknowledgement")
+        };
+        assert_eq!(result.item_id, Some(ID));
+        assert_eq!(result.copied, copied);
+        assert!(!result.handoff);
+    }
 }

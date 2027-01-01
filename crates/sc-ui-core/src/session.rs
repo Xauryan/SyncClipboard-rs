@@ -160,7 +160,11 @@ enum Thumbnail {
 
 enum Job {
     Page(u64),
-    Command(Option<ItemId>, bool),
+    Command {
+        id: Option<ItemId>,
+        handoff: bool,
+        activate: bool,
+    },
     Thumbnail(ItemId, i64, bool),
     Opened,
 }
@@ -482,6 +486,7 @@ fn failure(message: impl ToString) -> UiPatch {
     UiPatch::CommandResult(CommandResult {
         item_id: None,
         error: Some(message.to_string()),
+        copied: false,
         handoff: false,
     })
 }
@@ -571,7 +576,7 @@ async fn run(
                             Err(e)=>{let _=out.send(failure(e));}
                             Ok((id,req,handoff))=>{
                                 if handoff {state.exit.handoff=true;state.exit.deadline=None;}
-                                jobs.start(&root, Job::Command(id,handoff), req);
+                                jobs.start(&root, Job::Command { id, handoff, activate: matches!(req, Request::Activate { .. }) }, req);
                             }
                         }
                     }
@@ -634,7 +639,7 @@ async fn run(
                         };
                         let _=out.send(patch);
                     }
-                    Job::Command(id,handoff)=>{
+                    Job::Command { id, handoff, activate }=>{
                         let error=match result {
                             Ok(Response::Ok)=>None,
                             Ok(Response::BatchUpdated(_)) if id.is_none()=>None,
@@ -643,7 +648,7 @@ async fn run(
                             _=>Some("missing daemon acknowledgement".into())
                         };
                         let success=error.is_none();
-                        let _=out.send(UiPatch::CommandResult(CommandResult{item_id:id,error,handoff}));
+                        let _=out.send(UiPatch::CommandResult(CommandResult{item_id:id,error,handoff,copied: activate && success}));
                         if handoff {
                             state.exit.handoff=false;
                             if success {state.exit.hide();state.clear_thumbnails();}else{state.exit.show();}

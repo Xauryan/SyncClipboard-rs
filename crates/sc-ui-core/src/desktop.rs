@@ -9,6 +9,9 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod presentation;
+pub use presentation::*;
+
 pub const FILTERS: [&str; 8] = [
     "全部",
     "文本",
@@ -117,6 +120,7 @@ pub enum Command {
     Create,
     Join,
     Discover,
+    TestEndpoint,
     Address(usize),
     Issue,
     Copy,
@@ -138,7 +142,12 @@ pub enum Command {
 }
 
 pub enum Element {
-    Note(String),
+    Heading(String),
+    Section(String),
+    Hint(String),
+    PrimaryButton(String, Command),
+    DangerButton(String, Command),
+    Banner(String, Option<Command>),
     Input(Field, &'static str, String),
     Check(Field, &'static str, bool),
     Button(String, Command),
@@ -186,7 +195,20 @@ fn selected_uri(uri: &str, address: &str) -> io::Result<String> {
 
 impl Screen {
     fn note(&mut self, text: impl Into<String>) {
-        self.elements.push(Element::Note(text.into()));
+        self.elements.push(Element::Hint(text.into()));
+    }
+    fn heading(&mut self, title: &str) {
+        self.elements.push(Element::Heading(title.into()));
+    }
+    fn section(&mut self, title: &str) {
+        self.elements.push(Element::Section(title.into()));
+    }
+    fn primary(&mut self, title: &str, cmd: Command) {
+        self.elements
+            .push(Element::PrimaryButton(title.into(), cmd));
+    }
+    fn danger(&mut self, title: &str, cmd: Command) {
+        self.elements.push(Element::DangerButton(title.into(), cmd));
     }
     fn button(&mut self, title: impl Into<String>, action: Command) {
         self.elements.push(Element::Button(title.into(), action));
@@ -229,17 +251,17 @@ impl Screen {
     }
     fn password(&mut self, remember: bool) {
         self.input(Field::Password, "本机口令", "");
-        self.check(Field::Remember, "使用本机系统密钥库记忆", remember);
+        self.check(Field::Remember, "本机免密解锁", remember);
     }
     fn service(&mut self) {
         self.check(
             Field::Lan,
-            "允许可信局域网设备通过 TLS 访问",
+            "允许同一 Wi-Fi 下的设备连接",
             self.config.listen_mode == ListenMode::Lan,
         );
         self.input(
             Field::Endpoint,
-            "服务地址 host:port（本机服务可留空自动选择）",
+            "服务器地址（如 192.168.1.10:8765，留空自动获取）",
             if self.page == Page::Create {
                 String::new()
             } else {
@@ -253,54 +275,60 @@ impl Screen {
         match (self.page, extra) {
             (History, _) => (),
             (Onboarding, _) => {
-                self.note("欢迎使用 SyncClipboard");
-                self.note("第一台设备可在本机创建服务。已有服务请在已配对设备上选择“添加设备”。");
-                self.button("在本机创建同步服务", Command::Go(Create));
-                self.button("加入已有服务", Command::Go(Join));
+                self.heading("欢迎使用 SyncClipboard");
+                self.section("第一台设备");
+                self.note("无需额外服务器，手机可直接扫码连接。");
+                self.primary("在这台电脑建立同步", Command::Go(Create));
+                self.section("已经在其他设备上使用");
+                self.note("请在另一台设备上选择「添加设备」，然后粘贴邀请码。");
+                self.button("加入已有设备", Command::Go(Join));
             }
             (Create, _) => {
-                self.note("标准空间支持目录与桥接。加密空间的服务器看不到明文，暂不支持目录、iOS 桥接或多管理员。创建后不能切换模式。");
-                if self.runtime.state == SessionState::PlainReady {
-                    self.note("在本机创建独立的加密空间。原标准空间的数据不会迁入。");
-                } else {
-                    self.check(Encrypted, "创建端到端加密空间（默认标准）", false);
-                }
+                self.heading("在这台电脑建立同步");
+                self.note("仅在可信的家庭或办公网络中开启连接，传输全程加密。");
                 self.service();
-                self.note("仅加密空间需要以下设置。唯一管理员须保留本机口令。");
+                if self.runtime.state == SessionState::PlainReady {
+                    self.note("即将建立独立加密空间，原标准空间的数据不会迁入。");
+                } else {
+                    self.note("推荐标准同步，支持文件夹和快捷指令。端到端加密仅本人的设备可解密，暂不支持文件夹、快捷指令或多管理员。创建后无法切换。");
+                    self.check(Encrypted, "端到端加密（管理员须保管口令）", false);
+                }
                 self.password(self.config.e2ee_remember_keystore);
-                self.button("创建服务", Command::Create);
+                self.primary("建立同步", Command::Create);
                 self.button("返回", Command::Go(Onboarding));
             }
             (Join, _) => {
-                self.note(
-                    "发现只提供候选地址。请向管理员核对地址和邀请码，服务身份始终按邀请码验证。",
-                );
+                self.heading("加入已有设备");
+                self.note("在另一台设备上选择「添加设备」。新版邀请会自动识别加密方式。");
                 self.input(Uri, "粘贴一次性邀请码", "");
-                self.input(Address, "候选地址（留空使用邀请码地址）", "");
-                self.button("搜索局域网服务", Command::Discover);
+                self.input(Address, "服务器地址（留空使用邀请中的地址）", "");
+                self.button("发现附近的电脑", Command::Discover);
                 if self.runtime.state != SessionState::PlainReady {
-                    self.check(Encrypted, "旧版邀请码使用加密空间（新版自动识别）", false);
+                    self.check(Encrypted, "旧版邀请选项 · 加入加密空间", false);
                 }
-                self.input(Admin, "管理员签名公钥（旧版加密邀请，十六进制）", "");
-                self.note("以下设置仅用于加密空间。系统密钥库不可用时请设置本机口令。");
+                self.input(Admin, "旧版邀请的管理员公钥", "");
                 self.password(self.config.e2ee_remember_keystore);
-                self.button("加入服务", Command::Join);
+                self.primary("加入", Command::Join);
                 self.button("返回", Command::Go(Onboarding));
             }
             (Invite, _) => {
-                self.note("添加设备 · 邀请码只能使用一次，5 分钟内有效。请勿分享给他人。");
+                self.heading("添加设备");
+                self.note("邀请码只能使用一次，5 分钟内有效。请勿分享给他人。");
                 if self.config.builtin_server && self.config.listen_mode == ListenMode::Loopback {
-                    self.note("当前仅本机可用。要连接其他设备，请先在服务设置中启用局域网访问。");
-                    self.button("服务设置", Command::Go(Service));
+                    self.elements.push(Element::Banner(
+                        "当前仅本机可用 · 前往设置允许同一 Wi-Fi 下的设备连接".into(),
+                        Some(Command::Go(Service)),
+                    ));
                 }
                 self.input(
                     Endpoint,
-                    "邀请地址 host:port（留空自动选择）",
+                    "邀请地址（留空自动获取）",
                     self.runtime.endpoint.clone().unwrap_or_default(),
                 );
-                self.button("生成一次性邀请", Command::Issue);
+                self.primary("生成一次性邀请", Command::Issue);
             }
             (Settings, _) => {
+                self.heading("同步控制");
                 self.button(
                     if self.runtime.paused {
                         "恢复同步"
@@ -309,7 +337,7 @@ impl Screen {
                     },
                     Command::Pause,
                 );
-                self.button("内置服务与局域网", Command::Go(Service));
+                self.button("服务与网络", Command::Go(Service));
                 if self.runtime.state != SessionState::Unpaired {
                     self.button("管理设备", Command::Go(Devices));
                     self.button("空间保留策略", Command::Go(Policy));
@@ -320,6 +348,7 @@ impl Screen {
                         self.button("加密空间与恢复", Command::Go(Vault));
                     }
                 }
+                self.section("外观与启动");
                 self.input(
                     Zoom,
                     "界面缩放（50%–200%）",
@@ -327,36 +356,43 @@ impl Screen {
                 );
                 self.button("应用缩放", Command::Zoom);
                 self.check(Login, "登录系统时自动启动", self.config.auto_start);
+                self.section("文件与剪贴板");
                 self.check(Files, "自动同步剪贴板文件", self.config.file_sync_enabled);
                 self.input(
                     MaxBytes,
-                    "单个文件上限（字节）",
-                    self.config.file_sync_max_bytes.to_string(),
+                    "单个文件上限（MiB）",
+                    mib(self.config.file_sync_max_bytes),
                 );
                 if !self.runtime.encrypted {
                     self.check(
                         Dirs,
-                        "额外同步目录（需启用文件同步）",
+                        "同时同步文件夹（需开启文件同步）",
                         self.config.dir_sync_enabled,
                     );
                 }
                 self.check(
                     AutoPaste,
-                    "激活历史项后自动粘贴（系统支持时）",
+                    "点击历史记录后自动粘贴（系统支持时）",
                     self.config.auto_paste_enabled,
                 );
                 self.check(
                     Mdns,
-                    "内置服务启用局域网时通过 mDNS 广播",
+                    "允许同一 Wi-Fi 下的设备发现这台电脑",
                     self.config.lan_mdns_enabled,
                 );
-                self.button("保存常规设置", Command::Save);
+                self.primary("保存常规设置", Command::Save);
             }
             (Service, _) => {
+                self.heading("服务与网络");
                 self.note("局域网访问仅适用于受信任的网络。关闭内置服务将停止本机监听。");
-                self.check(Builtin, "运行内置同步服务", self.config.builtin_server);
+                self.check(
+                    Builtin,
+                    "在这台电脑提供同步服务",
+                    self.config.builtin_server,
+                );
                 self.service();
-                self.button("保存服务设置", Command::Service);
+                self.button("测试连接", Command::TestEndpoint);
+                self.primary("保存服务设置", Command::Service);
                 self.button("返回设置", Command::Go(Settings));
             }
             (Devices, Some(Reply::Devices(devices))) => {
@@ -380,7 +416,7 @@ impl Screen {
                         d.device_id
                     ));
                     if !d.current && d.revoked_at_ms.is_none() {
-                        self.button("吊销此设备", Command::Revoke(i));
+                        self.danger("吊销此设备", Command::Revoke(i));
                     }
                 }
                 self.devices = devices;
@@ -394,12 +430,16 @@ impl Screen {
                 self.input(TrashDays, "回收站保留天数", p.trash_days.to_string());
                 self.check(ProtectStar, "保护星标", p.protect_starred);
                 self.check(ProtectPin, "保护置顶", p.protect_pinned);
-                self.button("保存保留策略", Command::Policy);
+                self.primary("保存保留策略", Command::Policy);
             }
             (Vault, Some(Reply::Vault(v))) => {
                 self.note(format!(
-                    "加密空间 · 密钥代次 {} · {}",
-                    v.key_epoch,
+                    "加密空间 · {} · {}",
+                    if v.key_epoch == 0 {
+                        "等待完成密钥初始化".into()
+                    } else {
+                        format!("加密密钥版本 #{}", v.key_epoch)
+                    },
                     if v.unlocked { "已解锁" } else { "已锁定" }
                 ));
                 if self.runtime.state == SessionState::VaultPendingApproval {
@@ -407,9 +447,7 @@ impl Screen {
                     self.button("刷新审批状态", Command::Go(History));
                 }
                 if v.sole_admin {
-                    self.note(
-                        "你是唯一管理员。必须保留已验证的口令作为兜底，系统密钥库不能替代它。",
-                    );
+                    self.note("你是唯一管理员。即使开启免密解锁，也请保留已验证的口令。");
                 }
                 if v.admin && v.unlocked {
                     for (i, d) in v.pending_devices.iter().enumerate() {
@@ -417,43 +455,56 @@ impl Screen {
                         self.button("批准此设备", Command::Approve(i));
                     }
                     self.devices = v.pending_devices;
-                    self.button("轮换空间密钥", Command::Rotate);
+                    self.danger("轮换空间密钥", Command::Rotate);
                 }
                 if !v.keystore_available {
-                    self.note("本机系统密钥库不可用，请使用口令。");
+                    self.note("本机免密解锁不可用，请使用口令。");
                 }
                 self.input(Password, "当前本机口令", "");
                 if v.keystore_available || v.has_os_slot {
                     self.check(
                         Remember,
-                        "使用系统密钥库记忆",
+                        "本机免密解锁",
                         v.has_os_slot && (v.unlocked || self.config.e2ee_remember_keystore),
                     );
                 }
                 if v.unlocked {
                     self.button("锁定加密空间", Command::Lock);
                     if v.keystore_available || v.has_os_slot {
-                        self.button("更新密钥库设置", Command::Keystore);
+                        self.button("更新免密解锁设置", Command::Keystore);
                     }
                     self.input(NewPassword, "新口令", "");
                     self.button("修改本机口令", Command::ChangePassphrase);
                 } else {
-                    self.button("解锁", Command::Unlock);
+                    self.primary("解锁", Command::Unlock);
                 }
-                self.note("Bech32m 恢复码仅能恢复内容密钥，不能恢复管理员签名身份。请离线保管口令和管理员身份备份。");
+                self.note(
+                    "请离线保管安全恢复码。忘记口令时可用它找回历史内容，但无法恢复管理员身份。",
+                );
                 if v.unlocked {
-                    self.button("查看内容恢复码", Command::Code);
+                    self.button("查看安全恢复码", Command::Code);
                 }
-                self.input(Recovery, "输入 Bech32m 内容恢复码", "");
-                self.button("恢复内容密钥", Command::Recover);
+                self.input(Recovery, "输入安全恢复码", "");
+                self.button("恢复历史内容", Command::Recover);
             }
-            _ => return Err(io::Error::other("scd 返回了意外的管理数据")),
+            _ => return Err(io::Error::other("后台服务返回了意外的管理数据")),
         }
         Ok(())
     }
 
     pub fn confirmation(&self, cmd: Command) -> Option<&'static str> {
         match cmd {
+            Command::Go(page)
+                if self.page == Page::Service
+                    && page != Page::Service
+                    && (self.checked(Field::Builtin) != self.config.builtin_server
+                        || self.checked(Field::Lan)
+                            != (self.config.listen_mode == ListenMode::Lan)
+                        || compact(self.text(Field::Endpoint))
+                            != self.config.endpoint.as_deref().unwrap_or_default()) =>
+            {
+                Some("服务设置尚未保存，离开会丢失修改。继续？")
+            }
             Command::Go(Page::Create | Page::Join)
                 if self.runtime.state == SessionState::PlainReady =>
             {
@@ -463,7 +514,7 @@ impl Screen {
             }
             Command::Service if !self.checked(Field::Builtin) => None,
             Command::Create | Command::Service if self.checked(Field::Lan) => Some(
-                "启用 TLS 局域网访问会在网络接口上开放服务。公共或未知网络中的其他人也能尝试连接。确认当前网络可信并继续？",
+                "开启后，同一网络内的设备可以连接这台电脑。公共或未知网络中的其他人也能尝试连接。确认当前网络可信并继续？",
             ),
             Command::Revoke(_) => Some("吊销后此设备将无法继续同步，是否继续？"),
             Command::Rotate => Some("确认轮换空间密钥？"),
@@ -479,13 +530,14 @@ impl Screen {
         use Command::*;
         use Field::*;
         let optional = |s: &str| (!s.is_empty()).then(|| s.to_string());
-        let endpoint = optional(self.text(Endpoint).trim());
+        let endpoint = optional(&compact(self.text(Endpoint)));
         let listen_mode = if self.checked(Lan) {
             ListenMode::Lan
         } else {
             ListenMode::Loopback
         };
-        let encrypted = self.runtime.state == SessionState::PlainReady || self.checked(Encrypted);
+        let mode = self.disclosure();
+        let encrypted = mode.encrypted;
         let remember_keystore = self.checked(Remember);
         let passphrase = optional(self.text(Password)).map(SecretText);
         let mut target = Some(self.page);
@@ -513,12 +565,22 @@ impl Screen {
                 }
             }
             Join => {
-                let uri = selected_uri(self.text(Uri).trim(), self.text(Field::Address).trim())?;
+                let uri = selected_uri(
+                    &compact(self.text(Uri)),
+                    &compact(self.text(Field::Address)),
+                )?;
+                if self.runtime.state == SessionState::PlainReady && !encrypted {
+                    return Err(io::Error::other("请使用加密空间的邀请码"));
+                }
                 target = Some(Page::History);
-                if encrypted || uri.split('&').any(|s| s == "mode=encrypted") {
+                if encrypted {
                     R::VaultJoin {
                         uri: SecretText(uri),
-                        admin_signing_hex: optional(self.text(Admin).trim()),
+                        admin_signing_hex: if mode.legacy {
+                            optional(&compact(self.text(Admin)))
+                        } else {
+                            None
+                        },
                         passphrase,
                         remember_keystore,
                     }
@@ -526,6 +588,7 @@ impl Screen {
                     R::Pair(uri)
                 }
             }
+            TestEndpoint => return Err(io::Error::other("请在服务设置中测试连接")),
             Discover => {
                 target = None;
                 R::DiscoverLan
@@ -566,7 +629,7 @@ impl Screen {
                 let mut c = self.config.clone();
                 c.auto_start = self.checked(Login);
                 c.file_sync_enabled = self.checked(Files);
-                c.file_sync_max_bytes = self.number(MaxBytes)?;
+                c.file_sync_max_bytes = bytes(self.text(MaxBytes))?;
                 c.dir_sync_enabled = self.checked(Dirs);
                 c.auto_paste_enabled = self.checked(AutoPaste);
                 c.lan_mdns_enabled = self.checked(Mdns);
@@ -660,8 +723,8 @@ impl Screen {
                 self.elements.clear();
                 self.note("用新设备扫码，或复制一次性邀请码。请勿公开分享。");
                 self.elements.push(Element::Qr(qr));
-                self.button("复制邀请码（排除剪贴板历史）", Command::Copy);
-                self.button("撤销邀请", Command::Cancel);
+                self.primary("复制邀请码", Command::Copy);
+                self.danger("撤销邀请", Command::Cancel);
                 self.invitation = Some(invite);
                 return Ok("等待新设备扫码…");
             }
@@ -684,12 +747,12 @@ impl Screen {
             }
             Reply::RecoveryCode(code) => {
                 self.elements.clear();
-                self.note("Bech32m 内容恢复码 · 不能恢复管理员签名身份。请抄写并离线保存。");
+                self.note("安全恢复码 · 请抄写并离线保存，无法用于找回管理员身份。");
                 self.elements.push(Element::Code(code));
                 self.button("隐藏恢复码", Command::Go(Page::Vault));
             }
-            Reply::Ok => return Ok("已提交敏感复制请求"),
-            _ => return Err(io::Error::other("scd 返回了意外的响应")),
+            Reply::Ok => return Ok("已复制邀请码 · 不进历史"),
+            _ => return Err(io::Error::other("后台服务返回了意外的响应")),
         }
         Ok("操作完成")
     }
@@ -699,7 +762,43 @@ struct Work {
     request: Option<R>,
     target: Option<Page>,
 }
+enum Job {
+    Control(Work),
+    Probe(String),
+}
+
+// Test only the transport of the address being edited. Never send invitation
+// data or persist the draft. Pairing still verifies identity in the daemon.
+fn probe(endpoint: &str) -> io::Result<Duration> {
+    use std::net::{TcpStream, ToSocketAddrs};
+    if !endpoint
+        .rsplit_once(':')
+        .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok_and(|n| n != 0))
+    {
+        return Err(io::Error::other(
+            "请填写服务器地址和端口，如 192.168.1.10:8765",
+        ));
+    }
+    let start = Instant::now();
+    let addresses = endpoint
+        .to_socket_addrs()
+        .map_err(|_| io::Error::other("无法解析服务器地址，请检查拼写和网络"))?;
+    for address in addresses {
+        let remaining = Duration::from_secs(3).saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Err(io::Error::other("连接超时，请检查网络或防火墙"));
+        }
+        if TcpStream::connect_timeout(&address, remaining).is_ok() {
+            return Ok(start.elapsed());
+        }
+    }
+    Err(io::Error::other(
+        "无法连接，请检查地址和端口，确认服务已启动",
+    ))
+}
+
 enum Update {
+    Probe(String, io::Result<Duration>),
     Zoom(u16),
     Screen(Box<Screen>),
     Reply(ControlReply),
@@ -746,7 +845,7 @@ impl Work {
             }
             if let R::SetZoom(zoom) = request {
                 let Reply::Ok = send(R::SetZoom(zoom))?.response else {
-                    return Err(io::Error::other("scd 未确认缩放设置"));
+                    return Err(io::Error::other("后台服务未确认缩放设置"));
                 };
                 return Ok(Update::Zoom(zoom));
             }
@@ -788,9 +887,9 @@ enum Flight {
 
 pub struct Desktop {
     pub screen: Box<Screen>,
-    pub message: String,
+    pub toast: Option<Toast>,
     pub session: Option<Session>,
-    tx: mpsc::UnboundedSender<Work>,
+    tx: mpsc::UnboundedSender<Job>,
     result: Arc<Mutex<Option<io::Result<Update>>>>,
     worker: std::thread::JoinHandle<()>,
     home: std::path::PathBuf,
@@ -811,7 +910,7 @@ impl Desktop {
 
     fn connect_with(home: std::path::PathBuf, page: Page, launch: bool) -> io::Result<Self> {
         let runtime = Builder::new_current_thread().enable_all().build()?;
-        let (tx, mut requests) = mpsc::unbounded_channel::<Work>();
+        let (tx, mut requests) = mpsc::unbounded_channel::<Job>();
         // There is never more than one request in flight. Share a single
         // result slot with the UI timer instead of a second unbounded queue.
         let result = Arc::new(Mutex::new(None));
@@ -830,14 +929,22 @@ impl Desktop {
                         Some(e) => Err(io::Error::other(format!(
                             "无法启动 SyncClipboard 后台服务 · {e}"
                         ))),
-                        None => job.execute(&mut |req| runtime.block_on(control(&root, req))),
+                        None => match job {
+                            Job::Probe(endpoint) => {
+                                let result = probe(&endpoint);
+                                Ok(Update::Probe(endpoint, result))
+                            }
+                            Job::Control(work) => {
+                                work.execute(&mut |req| runtime.block_on(control(&root, req)))
+                            }
+                        },
                     };
                     *slot.lock().expect("control result") = Some(result);
                 }
             })?;
         let mut desktop = Self {
             screen: Box::default(),
-            message: String::new(),
+            toast: None,
             session: None,
             tx,
             result,
@@ -863,10 +970,39 @@ impl Desktop {
     }
 
     fn start(&mut self, work: Work, flight: Flight) {
+        self.submit(Job::Control(work), flight);
+    }
+
+    pub fn notify(&mut self, kind: Notice, text: impl Into<String>) {
+        self.toast = Some(Toast {
+            kind,
+            text: text.into(),
+            expires: Instant::now() + TOAST_DURATION,
+        });
+    }
+
+    fn feedback(&mut self, kind: Notice, text: String) -> bool {
+        let inline = matches!(
+            self.screen.page,
+            Page::Service | Page::Join | Page::Create | Page::Settings | Page::Policy | Page::Vault
+        );
+        if inline {
+            self.screen
+                .elements
+                .retain(|e| !matches!(e, Element::Banner(_, None)));
+            self.screen
+                .elements
+                .insert(0, Element::Banner(text.clone(), None));
+        }
+        self.notify(kind, text);
+        inline
+    }
+
+    fn submit(&mut self, work: Job, flight: Flight) {
         if self.tx.send(work).is_ok() {
             self.flight = flight;
         } else {
-            self.message = "后台控制线程已停止".into();
+            self.notify(Notice::Error, "后台控制线程已停止");
         }
     }
 
@@ -879,7 +1015,11 @@ impl Desktop {
             // form, unless the poll invalidates it (consumption, lock, etc.).
             self.next = Some(cmd);
         } else if self.busy() {
-            self.message = "正在处理，请稍后重试".into();
+            self.notify(Notice::Info, "正在处理，请稍后重试");
+        } else if matches!(cmd, Command::TestEndpoint) {
+            self.toast = None;
+            let endpoint = compact(self.screen.text(Field::Endpoint));
+            self.submit(Job::Probe(endpoint), Flight::User);
         } else if let Command::Address(i) = cmd {
             for e in &mut self.screen.elements {
                 if let Element::Input(Field::Address, _, value) = e {
@@ -890,18 +1030,29 @@ impl Desktop {
         } else {
             match self.screen.work(cmd) {
                 Ok(job) => {
-                    self.message = "正在处理…".into();
+                    self.toast = None;
                     self.start(job, Flight::User);
                 }
-                Err(e) => self.message = e.to_string(),
+                Err(e) => return self.feedback(Notice::Error, e.to_string()),
             }
         }
         false
     }
 
     pub fn tick(&mut self) -> bool {
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.expires <= Instant::now())
+        {
+            self.toast = None;
+        }
         if self.worker.is_finished() {
-            self.message = "后台控制线程已停止".into();
+            let message = "后台控制线程已停止";
+            if self.screen.runtime.error.as_deref() != Some(message) {
+                self.screen.runtime.error = Some(message.into());
+                self.notify(Notice::Error, message);
+            }
             return false;
         }
         // Leave an initial connection error visible until the user retries.
@@ -925,16 +1076,21 @@ impl Desktop {
         }
         let result = self.result.lock().expect("control result").take();
         if let Some(result) = result {
-            if self.flight == Flight::User {
-                self.message.clear();
-            }
+            let user = self.flight == Flight::User;
             self.flight = Flight::Idle;
             self.poll_at = Instant::now() + Duration::from_secs(2);
             let changed = match result.and_then(|u| self.update(u)) {
                 Ok(changed) => changed,
                 Err(e) => {
-                    self.message = e.to_string();
-                    false
+                    if user {
+                        self.feedback(Notice::Error, e.to_string())
+                    } else {
+                        if self.screen.runtime.error.as_deref() != Some(&e.to_string()) {
+                            self.notify(Notice::Error, e.to_string());
+                        }
+                        self.screen.runtime.error = Some(e.to_string());
+                        false
+                    }
                 }
             };
             if let Some(cmd) = self.next.take()
@@ -950,9 +1106,21 @@ impl Desktop {
 
     fn update(&mut self, update: Update) -> io::Result<bool> {
         match update {
+            Update::Probe(endpoint, result) => {
+                if self.screen.page != Page::Service
+                    || compact(self.screen.text(Field::Endpoint)) != endpoint
+                {
+                    return Ok(false);
+                }
+                let elapsed = result?;
+                return Ok(self.feedback(
+                    Notice::Info,
+                    format!("地址已连通 · {} ms（尚未验证身份）", elapsed.as_millis()),
+                ));
+            }
             Update::Zoom(zoom) => {
                 self.screen.config.ui_zoom_percent = zoom;
-                self.message = "操作完成".into();
+                self.notify(Notice::Info, "已应用缩放");
             }
             Update::Screen(screen) => {
                 if self.screen.runtime.state != screen.runtime.state {
@@ -968,7 +1136,9 @@ impl Desktop {
                 } else {
                     self.session = None;
                 }
-                self.message = screen.runtime.error.clone().unwrap_or_default();
+                if let Some(error) = &screen.runtime.error {
+                    self.notify(Notice::Error, error);
+                }
                 self.screen = screen;
             }
             Update::Reply(ControlReply {
@@ -990,6 +1160,11 @@ impl Desktop {
                             }
                         }
                     }
+                    if runtime.error != self.screen.runtime.error
+                        && let Some(error) = &runtime.error
+                    {
+                        self.notify(Notice::Error, error);
+                    }
                     self.screen.runtime = runtime;
                     return Ok(refresh);
                 }
@@ -1000,11 +1175,12 @@ impl Desktop {
                 self.open(Page::History);
             }
             Update::Reply(reply) => {
+                let copy = matches!(reply.response, Reply::Ok);
                 let message = self.screen.reply(reply)?;
                 if message.is_empty() {
                     return Ok(false);
                 }
-                self.message = message.into();
+                self.notify(if copy { Notice::Copied } else { Notice::Info }, message);
             }
         }
         Ok(true)
@@ -1014,6 +1190,46 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn create_and_service_forms_hide_unneeded_inputs_and_protect_drafts() -> io::Result<()> {
+        let mut screen = Screen {
+            page: Page::Create,
+            ..Default::default()
+        };
+        screen.build(None)?;
+        let visible_password = |s: &Screen| {
+            s.elements.iter().any(|e| {
+                matches!(e, Element::Input(Field::Password, ..)) && s.disclosure().visible(e)
+            })
+        };
+        assert!(!visible_password(&screen));
+        for element in &mut screen.elements {
+            if let Element::Check(Field::Encrypted, _, checked) = element {
+                *checked = true;
+            }
+        }
+        assert!(visible_password(&screen));
+        let mut service = Screen {
+            page: Page::Service,
+            ..Default::default()
+        };
+        service.build(None)?;
+        let leave = Command::Go(Page::Settings);
+        assert!(service.confirmation(leave).is_none());
+        for element in &mut service.elements {
+            if let Element::Input(Field::Endpoint, _, value) = element {
+                *value = " server.\nlocal:8765 ".into();
+            }
+        }
+        assert!(service.confirmation(leave).is_some());
+        let Some(R::ConfigureBuiltin { endpoint, .. }) = service.work(Command::Service)?.request
+        else {
+            panic!("missing settings")
+        };
+        assert_eq!(endpoint.as_deref(), Some("server.local:8765"));
+        Ok(())
+    }
 
     #[test]
     fn launch_routes_and_history_filters() {
@@ -1041,6 +1257,56 @@ mod tests {
         assert!(filter(4).link_only && filter(6).deleted);
         assert_eq!(filter(5).starred, Some(true));
         assert_eq!(filter(7).pinned, Some(true));
+    }
+
+    #[test]
+    fn plain_modern_invites_ignore_old_encryption_controls() -> io::Result<()> {
+        let mut screen = Screen {
+            page: Page::Join,
+            ..Default::default()
+        };
+        screen.build(None)?;
+        let visible = |screen: &Screen, key| {
+            screen.elements.iter().any(|e| {
+                matches!(e, Element::Input(f, ..) if *f == key) && screen.disclosure().visible(e)
+            })
+        };
+        assert!(!visible(&screen, Field::Password));
+        for e in &mut screen.elements {
+            if let Element::Check(Field::Encrypted, _, value) = e {
+                *value = true;
+            }
+            if let Element::Input(Field::Admin, _, value) = e {
+                *value = "old".into();
+            }
+        }
+        assert!(visible(&screen, Field::Admin));
+        for mode in ["encrypted", "plain"] {
+            for e in &mut screen.elements {
+                if let Element::Input(Field::Uri, _, value) = e {
+                    *value = format!(" syncclip://pair?v=2&\nep=a:1&mode={mode} ");
+                }
+            }
+            assert!(!visible(&screen, Field::Admin));
+            assert_eq!(visible(&screen, Field::Password), mode == "encrypted");
+            match screen.work(Command::Join)?.request {
+                Some(R::Pair(uri)) => assert_eq!(uri, "syncclip://pair?v=2&ep=a:1&mode=plain"),
+                Some(R::VaultJoin {
+                    admin_signing_hex: None,
+                    ..
+                }) => assert_eq!(mode, "encrypted"),
+                _ => panic!("wrong mode"),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn probe_only_connects_to_the_entered_address() -> io::Result<()> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        probe(&listener.local_addr()?.to_string())?;
+        assert!(probe("invalid").is_err());
+        Ok(())
     }
 
     #[test]

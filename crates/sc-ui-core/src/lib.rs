@@ -82,6 +82,9 @@ pub struct CommandResult {
     pub item_id: Option<ItemId>,
     pub error: Option<String>,
     pub handoff: bool,
+    /// Set only on an acknowledged activation, never on a metadata edit.
+    #[serde(default)]
+    pub copied: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -216,3 +219,47 @@ impl SelectionSet {
 
 #[cfg(any(windows, target_os = "linux"))]
 pub mod desktop;
+
+/// Limit a display name by Unicode scalar count, including the ellipsis.
+/// Keep a short extension intact when the budget allows it.
+pub fn trim_middle(name: &str, max_chars: usize) -> String {
+    if name.chars().count() <= max_chars {
+        return name.to_owned();
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    let budget = max_chars - 1;
+    let extension = name
+        .rsplit_once('.')
+        .map_or(0, |(_, ext)| ext.chars().count() + 1);
+    let tail = (budget / 2).max(extension.min(budget.saturating_sub(1)));
+    let end = name
+        .char_indices()
+        .rev()
+        .nth(tail.saturating_sub(1))
+        .filter(|_| tail != 0)
+        .map_or(name.len(), |(i, _)| i);
+    let mut text: String = name.chars().take(budget - tail).collect();
+    text.push('…');
+    text.push_str(&name[end..]);
+    text
+}
+
+#[test]
+fn middle_trimming_preserves_utf8_and_extensions() {
+    assert_eq!(trim_middle("", 0), "");
+    assert_eq!(trim_middle("a", 0), "");
+    assert_eq!(trim_middle("中文", 1), "…");
+    assert_eq!(trim_middle("照片.png", 6), "照片.png");
+    assert_eq!(trim_middle("报告📎第一版终稿.pdf", 10), "报告📎第一….pdf");
+    assert_eq!(
+        trim_middle("2027-01-01_product_screenshot_final.png", 19),
+        "2027-01-0…final.png"
+    );
+    assert_eq!(trim_middle("abcdef.jpeg", 7), "a….jpeg");
+    assert_eq!(trim_middle("一二三四五", 4), "一二…五");
+    for n in 0..=10 {
+        assert_eq!(trim_middle("你📂好abc.png", n).chars().count(), n);
+    }
+}
