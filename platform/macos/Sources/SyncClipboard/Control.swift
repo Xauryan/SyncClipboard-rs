@@ -1,5 +1,6 @@
 import CScUI
 import Foundation
+import Network
 
 typealias Fields = [String: Any]
 
@@ -118,10 +119,14 @@ enum Daemon {
         }
     }
 
+    static func compact(_ text: String) -> String {
+        text.filter { !$0.isWhitespace }
+    }
+
     static func invitation(_ input: String, address: String) throws -> String {
-        let uri = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let uri = compact(input)
         guard !uri.isEmpty else { throw Failure("请先粘贴管理员发来的一次性邀请码") }
-        let address = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        let address = compact(address)
         guard !address.isEmpty else { return uri }
         var fields = uri.components(separatedBy: "&")
         guard !address.contains("&"), let i = fields.firstIndex(where: { $0.hasPrefix("ep=") }) else {
@@ -129,5 +134,66 @@ enum Daemon {
         }
         fields[i] = "ep=" + address
         return fields.joined(separator: "&")
+    }
+}
+
+// A draft address check sends no data. The authenticated pairing and sync
+// connections remain entirely in the daemon.
+@MainActor
+final class EndpointTest {
+    private var connection: NWConnection?
+    private var generation = 0
+    private var deadline: Task<Void, Never>?
+    private var complete: (@MainActor (String, Bool) -> Void)?
+    private var start = ContinuousClock.now
+
+    func cancel() {
+        generation += 1
+        deadline?.cancel()
+        deadline = nil
+        connection?.cancel()
+        connection = nil
+        complete = nil
+    }
+
+    func run(_ endpoint: String, completion: @escaping @MainActor (String, Bool) -> Void) throws {
+        cancel()
+        guard let colon = endpoint.lastIndex(of: ":"), colon != endpoint.startIndex,
+              let number = UInt16(endpoint[endpoint.index(after: colon)...]), number > 0,
+              let port = NWEndpoint.Port(rawValue: number) else {
+            throw Failure("请填写服务器地址和端口，如 192.168.1.10:8765")
+        }
+        let host = String(endpoint[..<colon]).trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        guard !host.isEmpty else { throw Failure("请填写服务器地址") }
+        let probe = NWConnection(host: NWEndpoint.Host(host), port: port, using: .tcp)
+        connection = probe
+        complete = completion
+        start = .now
+        let version = generation
+        probe.stateUpdateHandler = { [weak self] state in
+            let success: Bool
+            switch state {
+            case .ready: success = true
+            case .failed: success = false
+            default: return
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == version else { return }
+                self.finish(success)
+            }
+        }
+        deadline = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            self?.finish(false)
+        }
+        probe.start(queue: .main)
+    }
+
+    private func finish(_ success: Bool) {
+        let elapsed = start.duration(to: .now).components
+        let ms = elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000
+        let callback = complete
+        cancel()
+        callback?(success ? "地址已连通 · \(ms) ms（尚未验证身份）" : "无法连接，请检查网络、服务器地址和端口", success)
     }
 }

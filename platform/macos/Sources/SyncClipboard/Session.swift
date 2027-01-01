@@ -1,9 +1,13 @@
 import CScUI
 import Foundation
 
-struct Row: Decodable {
+struct Row: Decodable, Sendable {
     let itemId: [UInt8]
     let recordRev: Int64
+    let isLink: Bool
+    let isTree: Bool
+    let sizeBytes: UInt64
+    let accessedAtMs: Int64
     let kind: String
     let preview: String
     let title: String?
@@ -13,23 +17,23 @@ struct Row: Decodable {
     let deleted: Bool
 }
 
-struct Patch: Decodable {
-    struct Snapshot: Decodable { let revision: UInt64; let rows: [Row] }
-    struct Batch: Decodable {
-        struct Op: Decodable {
-            struct AppendRows: Decodable { let rows: [Row] }
+struct Patch: Decodable, Sendable {
+    struct Snapshot: Decodable, Sendable { let revision: UInt64; let rows: [Row] }
+    struct Batch: Decodable, Sendable {
+        struct Op: Decodable, Sendable {
+            struct AppendRows: Decodable, Sendable { let rows: [Row] }
             let Append: AppendRows
         }
         let baseRevision: UInt64
         let newRevision: UInt64
         let ops: [Op]
     }
-    struct Thumbnail: Decodable { let itemId: [UInt8]; let contentRev: Int64; let path: String }
-    struct ThumbnailError: Decodable { let error: String }
-    struct Result: Decodable { let itemId: [UInt8]?; let error: String?; let handoff: Bool }
-    struct Roster: Decodable { let pending: Int }
+    struct Thumbnail: Decodable, Sendable { let itemId: [UInt8]; let contentRev: Int64; let path: String }
+    struct ThumbnailError: Decodable, Sendable { let error: String }
+    struct Result: Decodable, Sendable { let itemId: [UInt8]?; let error: String?; let handoff: Bool; let copied: Bool? }
+    struct Roster: Decodable, Sendable { let pending: Int }
     let RosterChanged: Roster?
-    struct Status: Decodable { let online: Bool }
+    struct Status: Decodable, Sendable { let online: Bool }
     let ResetSnapshot: Snapshot?
     let ApplyPatch: Batch?
     let ThumbnailReady: Thumbnail?

@@ -2,8 +2,27 @@ import AppKit
 import Carbon
 import Darwin
 
+@MainActor
 final class HistoryPanel: NSPanel {
     override var canBecomeKey: Bool { true }
+    var handleKey: (@MainActor (NSEvent) -> Bool)?
+    var modifiers: (@MainActor (NSEvent.ModifierFlags) -> Void)?
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .flagsChanged { flagsChanged(with: event); return }
+        if event.type == .keyDown, handleKey?(event) == true { return }
+        super.sendEvent(event)
+    }
+
+    override func flagsChanged(with event: NSEvent) {
+        modifiers?(event.modifierFlags)
+        super.flagsChanged(with: event)
+    }
+
+    override func resignKey() {
+        modifiers?([])
+        super.resignKey()
+    }
 }
 
 @MainActor
@@ -26,12 +45,12 @@ final class MenuApp: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        status.button?.image = NSImage(systemSymbolName: "doc.on.clipboard", accessibilityDescription: "剪贴板历史")
+        indicator("doc.on.clipboard", "正在连接后台服务…")
         status.button?.target = self
         status.button?.action = #selector(toggle)
         _ = status.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         pressure.setEventHandler { [weak self] in
-            self?.history?.memoryPressure()
+            MainActor.assumeIsolated { self?.history?.memoryPressure() }
         }
         pressure.resume()
         installHotKey()
@@ -118,7 +137,7 @@ final class MenuApp: NSObject, NSApplicationDelegate {
                         guard let self, self.ownedDaemon === process else { return }
                         self.ownedDaemon = nil
                         if !self.terminating && process.terminationStatus != 0 {
-                            self.status.button?.toolTip = "后台服务已退出，请检查设备配置"
+                            self.indicator("exclamationmark.circle", "后台服务已退出，请检查设备配置")
                         }
                     }
                 }
@@ -128,7 +147,7 @@ final class MenuApp: NSObject, NSApplicationDelegate {
                     self?.refresh()
                 }
             } catch {
-                self.status.button?.toolTip = "无法启动后台服务 · " + error.localizedDescription
+                self.indicator("exclamationmark.circle", "无法启动后台服务 · " + error.localizedDescription)
             }
         }
     }
@@ -138,19 +157,32 @@ final class MenuApp: NSObject, NSApplicationDelegate {
         return true
     }
 
+    private func indicator(_ name: String, _ text: String) {
+        status.button?.image = symbol(name, text)
+        status.button?.toolTip = text
+    }
+
+    private func indicate(_ state: Runtime) {
+        let description = state.error ?? state.label
+        if state.state == "VaultLocked" { indicator("lock.doc", state.label) }
+        else if state.error != nil || state.approvals > 0 || state.state == "VaultPendingApproval" {
+            indicator("exclamationmark.circle", state.approvals > 0 ? "有 \(state.approvals) 台设备等待审批 · " + description : description)
+        } else if state.paused { indicator("pause.circle", description) }
+        else { indicator(state.online ? "doc.on.clipboard" : "exclamationmark.circle", description) }
+    }
+
     private func report(_ error: Error) {
-        status.button?.toolTip = error.localizedDescription
-        let alert = NSAlert()
-        alert.messageText = "SyncClipboard"
-        alert.informativeText = error.localizedDescription
-        alert.runModal()
+        let text = error.localizedDescription
+        indicator("exclamationmark.circle", text)
+        history?.report(text)
+        manager?.report(text)
     }
 
     private func update(_ state: Runtime) {
         let old = runtime?.state
         runtime = state
-        status.button?.toolTip = state.error ?? state.label
-        history?.approvals(state.approvals)
+        indicate(state)
+        history?.update(state)
         manager?.update(state)
         if !state.ready {
             if old != state.state { manager?.close() }
@@ -178,11 +210,14 @@ final class MenuApp: NSObject, NSApplicationDelegate {
             // A poll sent before creation must not redirect the new invitation page.
             guard self.canRefresh, version == self.navigation else { return }
             do { self.update(try Runtime(reply.get())) }
-            catch { self.status.button?.toolTip = error.localizedDescription }
+            catch {
+                if self.status.button?.toolTip != error.localizedDescription { self.report(error) }
+            }
         }
     }
 
     private func open(_ page: Page) {
+        guard manager?.mayLeave() != false else { return }
         navigating = true
         navigation += 1
         let version = navigation
@@ -196,7 +231,7 @@ final class MenuApp: NSObject, NSApplicationDelegate {
                     self.history = nil
                 }
                 self.runtime = state
-                self.status.button?.toolTip = state.label
+                self.indicate(state)
                 Daemon.request("GetConfig") { [weak self] reply in
                     guard let self, !self.terminating, version == self.navigation else { return }
                     self.navigating = false
@@ -225,6 +260,7 @@ final class MenuApp: NSObject, NSApplicationDelegate {
             if history == nil {
                 history = History { [weak self] page in self?.open(page) }
             }
+            history?.update(state)
             history?.show(anchor: status.button, zoom: config["ui_zoom_percent"] as? Int ?? 100,
                           approvals: state.approvals)
         } else {
@@ -244,8 +280,13 @@ final class MenuApp: NSObject, NSApplicationDelegate {
         guard NSApp.currentEvent?.type == .rightMouseUp else { toggleHistory(); return }
         let menu = NSMenu()
         menu.autoenablesItems = false
+        let icons = ["doc.on.clipboard", "clock.arrow.circlepath", "arrow.up.circle", "arrow.down.circle",
+            "pause.circle", "pause.circle", "pause.circle", "play.circle", "qrcode", "gearshape",
+            "lock.shield", "lock.fill", "power"]
         func item(_ title: String, _ tag: Int, enabled: Bool = true) {
             let entry = menu.addItem(withTitle: title, action: #selector(selectItem(_:)), keyEquivalent: "")
+            entry.image = symbol(icons[tag], title)
+            if tag == 1 { entry.keyEquivalent = "v"; entry.keyEquivalentModifierMask = [.control, .option] }
             entry.target = self
             entry.tag = tag
             entry.isEnabled = enabled

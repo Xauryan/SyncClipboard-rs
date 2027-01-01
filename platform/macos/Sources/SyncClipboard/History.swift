@@ -1,5 +1,6 @@
 import AppKit
 import Darwin
+import Carbon
 
 @MainActor
 final class History: NSObject, NSWindowDelegate, NSSearchFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {
@@ -17,6 +18,16 @@ final class History: NSObject, NSWindowDelegate, NSSearchFieldDelegate, NSTableV
     private let grid = NSButton(title: "网格", target: nil, action: nil)
     private let trash = NSButton(title: "移入回收站", target: nil, action: nil)
     private let purge = NSButton(title: "永久删除", target: nil, action: nil)
+    private var bar: NSStackView?
+    private var empty: NSStackView?
+    private let emptyTitle = NSTextField(labelWithString: "暂无剪贴板记录")
+    private let emptyHint = NSTextField(labelWithString: "复制文字或图片后，记录将出现在这里")
+    private weak var searchField: NSSearchField?
+    private var modified = false
+    private let feedback = Feedback(frame: .zero)
+    private let stateLabel = NSTextField(labelWithString: "")
+    private let stateDot = NSTextField(labelWithString: "●")
+    private var runtime: Runtime?
     private var columns = 1
     private var filter = 0
     private var scale: CGFloat = 1
@@ -38,6 +49,18 @@ final class History: NSObject, NSWindowDelegate, NSSearchFieldDelegate, NSTableV
         }
         trash.tag = 2
         purge.tag = 3
+    }
+
+    func report(_ message: String) {
+        if isVisible { feedback.show(message, .error) }
+    }
+
+    func update(_ state: Runtime) {
+        if let error = state.error, error != runtime?.error { report(error) }
+        runtime = state
+        stateLabel.stringValue = state.label
+        stateDot.textColor = state.error != nil ? .systemRed : state.paused ? .systemOrange : state.online ? .systemGreen : .secondaryLabelColor
+        approvals(state.approvals)
     }
 
     func approvals(_ value: Int) {
@@ -69,7 +92,7 @@ final class History: NSObject, NSWindowDelegate, NSSearchFieldDelegate, NSTableV
             session.send(["SetFilter": Fields()])
         } else {
             session = Session()
-            session?.report = { [weak self] message in self?.panel?.title = message }
+            session?.report = { [weak self] message in self?.report(message) }
             session?.receive { [weak self] patch in
                 guard let self else { return }
                 if let patch { self.apply(patch) }
@@ -82,17 +105,21 @@ final class History: NSObject, NSWindowDelegate, NSSearchFieldDelegate, NSTableV
                 }
             }
         }
-        guard session != nil else {
-            let alert = NSAlert()
-            alert.messageText = "无法打开历史会话"
-            alert.runModal()
-            return
-        }
         let width = min(anchor?.window?.screen?.visibleFrame.width ?? 980, max(610, 600 * scale))
         let win = HistoryPanel(contentRect: NSRect(x: 0, y: 0, width: width, height: 610),
             styleMask: [.nonactivatingPanel, .titled, .closable, .resizable], backing: .buffered, defer: false)
         win.delegate = self
-        win.becomesKeyOnlyIfNeeded = true
+        win.becomesKeyOnlyIfNeeded = false
+        win.styleMask.insert(.fullSizeContentView)
+        win.titlebarAppearsTransparent = true
+        win.titleVisibility = .hidden
+        win.backgroundColor = .clear
+        win.isOpaque = false
+        win.handleKey = { [weak self] event in self?.key(event) ?? false }
+        win.modifiers = { [weak self] flags in
+            self?.modified = !flags.intersection([.command, .option]).isEmpty
+            self?.refreshKeycaps()
+        }
         win.isFloatingPanel = true
         win.hidesOnDeactivate = false
         win.isReleasedWhenClosed = false
@@ -102,8 +129,12 @@ final class History: NSObject, NSWindowDelegate, NSSearchFieldDelegate, NSTableV
         search.placeholderString = "搜索剪贴板历史"
         search.font = .systemFont(ofSize: 14 * scale)
         search.delegate = self
+        searchField = search
         let table = NSTableView()
         table.headerView = nil
+        table.backgroundColor = .clear
+        table.selectionHighlightStyle = .regular
+        table.intercellSpacing = NSSize(width: 4, height: 2)
         table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
         table.delegate = self
         table.dataSource = self
@@ -120,27 +151,74 @@ final class History: NSObject, NSWindowDelegate, NSSearchFieldDelegate, NSTableV
         let scroll = NSScrollView()
         scroll.documentView = table
         scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
+        scroll.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(scrolled(_:)),
+            name: NSView.boundsDidChangeNotification, object: scroll.contentView)
+        let illustration = NSImageView()
+        illustration.image = symbol("doc.on.clipboard", "剪贴板")
+        illustration.symbolConfiguration = .init(pointSize: 32, weight: .regular)
+        illustration.contentTintColor = .secondaryLabelColor
+        emptyTitle.font = .systemFont(ofSize: 16, weight: .semibold)
+        emptyHint.textColor = .secondaryLabelColor
+        let blank = NSStackView(views: [illustration, emptyTitle, emptyHint])
+        blank.orientation = .vertical
+        blank.translatesAutoresizingMaskIntoConstraints = false
+        empty = blank
         let filters = NSSegmentedControl(labels: ["全部", "文本", "图片", "文件", "链接", "星标", "回收站", "置顶"],
             trackingMode: .selectOne, target: self, action: #selector(changeFilter(_:)))
         filters.selectedSegment = 0
-        let nav = NSStackView(views: [filters, grid, ActionButton("设置") { [weak self] in self?.route(.settings) }])
+        filters.segmentStyle = .capsule
+        filters.controlSize = .small
+        let invite = ActionButton("添加设备") { [weak self] in self?.route(.invite) }
+        invite.decorate("qrcode", title: "添加设备", iconOnly: true)
+        let settings = ActionButton("设置") { [weak self] in self?.route(.settings) }
+        settings.decorate("gearshape", title: "设置", iconOnly: true)
+        let nav = NSStackView(views: [filters, grid, invite, settings])
         let bar = NSStackView(views: [count])
+        self.bar = bar
         for (i, title) in ["星标", "置顶"].enumerated() {
             let b = NSButton(title: title, target: self, action: #selector(batch(_:)))
+            b.decorate(i == 0 ? "star" : "pin", title: title)
             b.tag = i
             bar.addArrangedSubview(b)
         }
-        trash.title = "移入回收站"
+        trash.decorate("trash", title: "移入回收站")
+        purge.decorate("trash.slash", title: "永久删除")
         purge.isHidden = true
         bar.addArrangedSubview(trash)
         bar.addArrangedSubview(purge)
         bar.addArrangedSubview(ActionButton("清空选择") { [weak self] in self?.clearSelection() })
-        let stack = NSStackView(views: [banner, search, nav, bar, scroll])
+        let shortcut = NSTextField(labelWithString: "↑↓ 选择   ⏎ 粘贴   ⇧⏎ 纯文本   ⎋ 关闭")
+        shortcut.textColor = .secondaryLabelColor
+        shortcut.font = .systemFont(ofSize: 11)
+        stateLabel.font = .systemFont(ofSize: 12)
+        stateLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let footer = NSStackView(views: [stateDot, stateLabel, shortcut])
+        footer.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        let stack = NSStackView(views: [banner, search, nav, bar, scroll, feedback, footer])
         stack.orientation = .vertical
-        stack.edgeInsets = NSEdgeInsets(top: 10, left: 12, bottom: 10, right: 12)
+        stack.edgeInsets = NSEdgeInsets(top: 32, left: 12, bottom: 10, right: 12)
         search.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -24).isActive = true
         scroll.widthAnchor.constraint(equalTo: search.widthAnchor).isActive = true
-        win.contentView = stack
+        let material = NSVisualEffectView()
+        material.material = .popover
+        material.blendingMode = .behindWindow
+        material.state = .active
+        win.contentView = material
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        material.addSubview(stack)
+        material.addSubview(blank)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: material.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: material.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: material.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: material.bottomAnchor),
+            footer.widthAnchor.constraint(equalTo: search.widthAnchor),
+            feedback.widthAnchor.constraint(equalTo: search.widthAnchor),
+            blank.centerXAnchor.constraint(equalTo: scroll.centerXAnchor),
+            blank.centerYAnchor.constraint(equalTo: scroll.centerYAnchor)
+        ])
         if let button = anchor, let screen = button.window?.screen, let origin = button.window?.frame.origin {
             let frame = screen.visibleFrame
             win.setFrameTopLeftPoint(NSPoint(x: max(frame.minX, min(frame.maxX - width, origin.x - width / 2)), y: frame.maxY))
@@ -148,12 +226,22 @@ final class History: NSObject, NSWindowDelegate, NSSearchFieldDelegate, NSTableV
         panel = win
         clearSelection()
         toggleGrid()
-        win.orderFrontRegardless()
+        win.makeKeyAndOrderFront(nil)
+        win.makeFirstResponder(search)
+        modified = !NSEvent.modifierFlags.intersection([.command, .option]).isEmpty
+        if session == nil { report("无法打开历史会话，请重新打开历史") }
+        else if let error = runtime?.error { report(error) }
     }
 
     func hide(notify: Bool = true) {
         guard let panel else { return }
         if notify { session?.send("WindowHidden") }
+        NotificationCenter.default.removeObserver(self, name: NSView.boundsDidChangeNotification, object: nil)
+        feedback.dismiss()
+        bar = nil
+        searchField = nil
+        empty = nil
+        modified = false
         panel.orderOut(nil)
         panel.contentView = nil
         self.panel = nil
@@ -178,6 +266,68 @@ final class History: NSObject, NSWindowDelegate, NSSearchFieldDelegate, NSTableV
         session?.send(["SetQuery": action])
     }
 
+    private func visibleItems() -> Range<Int> {
+        guard let table else { return 0..<0 }
+        let range = table.rows(in: table.visibleRect)
+        guard range.length > 0, range.location != NSNotFound else { return 0..<0 }
+        // Keep shortcut numbering aligned with the fully visible badges.
+        let bounds = table.visibleRect
+        var start = range.location
+        var end = NSMaxRange(range)
+        if table.rect(ofRow: start).minY + 10 < bounds.minY { start += 1 }
+        if end > start && table.rect(ofRow: end - 1).minY + 30 > bounds.maxY { end -= 1 }
+        let first = min(rows.count, start * columns)
+        return first..<min(rows.count, end * columns, first + 9)
+    }
+
+    private func keyNumber(_ index: Int) -> Int? {
+        guard modified else { return nil }
+        let range = visibleItems()
+        return range.contains(index) ? index - range.lowerBound + 1 : nil
+    }
+
+    @objc private func scrolled(_ notification: Notification) {
+        if modified { refreshKeycaps() }
+    }
+
+    private func refreshKeycaps() {
+        guard let table else { return }
+        let range = table.rows(in: table.visibleRect)
+        guard range.length > 0, range.location != NSNotFound else { return }
+        for line in range.location..<NSMaxRange(range) {
+            for col in 0..<table.numberOfColumns {
+                let cell = table.view(atColumn: col, row: line, makeIfNecessary: false) as? HistoryCell
+                cell?.keycap(keyNumber(line * columns + col), modified: modified)
+            }
+        }
+    }
+
+    private func key(_ event: NSEvent) -> Bool {
+        guard let table, (panel?.firstResponder as? NSTextView)?.hasMarkedText() != true else { return false }
+        let code = Int(event.keyCode)
+        let flags = event.modifierFlags
+        if !flags.intersection([.command, .option]).isEmpty,
+           let digit = [kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4, kVK_ANSI_5,
+                        kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9].firstIndex(of: code) {
+            let visible = visibleItems()
+            if digit < visible.count && !event.isARepeat { activate(visible.lowerBound + digit) }
+            return true
+        }
+        switch code {
+        case kVK_Escape: hide()
+        case kVK_Return, kVK_ANSI_KeypadEnter:
+            if !event.isARepeat { activate(max(0, table.selectedRow) * columns, plain: flags.contains(.shift)) }
+        case kVK_UpArrow, kVK_DownArrow:
+            guard !rows.isEmpty else { return true }
+            let delta = code == kVK_UpArrow ? -1 : 1
+            let index = min(numberOfRows(in: table) - 1, max(0, table.selectedRow + delta))
+            table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+            table.scrollRowToVisible(index)
+        default: return false
+        }
+        return true
+    }
+
     func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
         guard let table, !textView.hasMarkedText() else { return false }
         switch command {
@@ -200,7 +350,7 @@ final class History: NSObject, NSWindowDelegate, NSSearchFieldDelegate, NSTableV
             ["link_only": true], ["starred": true], ["deleted": true], ["pinned": true]]
         guard filters.indices.contains(filter) else { return }
         clearSelection()
-        trash.title = filter == 6 ? "恢复" : "移入回收站"
+        trash.decorate(filter == 6 ? "arrow.uturn.backward" : "trash", title: filter == 6 ? "恢复" : "移入回收站")
         purge.isHidden = filter != 6
         grid.state = filter == 2 ? .on : .off
         toggleGrid()
@@ -210,6 +360,7 @@ final class History: NSObject, NSWindowDelegate, NSSearchFieldDelegate, NSTableV
     @objc private func toggleGrid() {
         guard let table else { return }
         columns = grid.state == .on ? 3 : 1
+        grid.decorate(columns == 1 ? "square.grid.2x2" : "list.bullet", title: columns == 1 ? "网格" : "列表", iconOnly: true)
         for column in table.tableColumns { table.removeTableColumn(column) }
         for i in 0..<columns {
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(String(i)))
@@ -217,13 +368,14 @@ final class History: NSObject, NSWindowDelegate, NSSearchFieldDelegate, NSTableV
             column.width = max(100, (panel?.frame.width ?? 600) / CGFloat(columns) - 16)
             table.addTableColumn(column)
         }
-        table.rowHeight = (columns == 1 ? 56 : 154) * scale
+        table.rowHeight = (columns == 1 ? 68 : 154) * scale
         table.sizeToFit()
         table.reloadData()
     }
 
     private func clearSelection() {
         checked.removeAll()
+        bar?.isHidden = true
         count.stringValue = "已选 0"
         table?.reloadData()
     }
@@ -233,11 +385,15 @@ final class History: NSObject, NSWindowDelegate, NSSearchFieldDelegate, NSTableV
         let id = rows[button.tag].itemId
         if button.state == .on { checked.insert(id) } else { checked.remove(id) }
         count.stringValue = "已选 \(checked.count)"
+        if bar?.isHidden != checked.isEmpty {
+            bar?.isHidden = checked.isEmpty
+            table?.reloadData()
+        }
     }
 
     @objc private func batch(_ sender: NSButton) {
         let ids = Array(checked)
-        guard !ids.isEmpty else { panel?.title = "请先勾选记录"; return }
+        guard !ids.isEmpty else { report("请先勾选记录"); return }
         switch sender.tag {
         case 0: session?.send(["BatchStar": [ids as Any, true]])
         case 1: session?.send(["BatchPin": [ids as Any, true]])
@@ -264,14 +420,23 @@ final class History: NSObject, NSWindowDelegate, NSSearchFieldDelegate, NSTableV
 
     @objc private func activateClicked() { activate(clicked) }
 
-    private func activate(_ index: Int) {
+    private func activate(_ index: Int, plain: Bool? = nil) {
         guard rows.indices.contains(index) else { return }
-        let paste: Fields = ["item_id": rows[index].itemId, "plain_text_only": NSEvent.modifierFlags.contains(.shift)]
+        let paste: Fields = ["item_id": rows[index].itemId, "plain_text_only": plain ?? NSEvent.modifierFlags.contains(.shift)]
         session?.send(["CloseRequested": ["handoff_paste": paste]])
     }
 
     private func apply(_ patch: Patch) {
         guard let table else { return }
+        defer {
+            if let empty {
+                empty.isHidden = !rows.isEmpty
+                let filtered = filter != 0 || searchField?.stringValue.isEmpty == false
+                emptyTitle.stringValue = filtered ? "未找到匹配记录" : "暂无剪贴板记录"
+                emptyHint.stringValue = filtered ? "试试其他关键词，或切换到「全部」" : "复制文字或图片后，记录将出现在这里"
+            }
+            if modified { refreshKeycaps() }
+        }
         if let snapshot = patch.ResetSnapshot {
             rows = snapshot.rows
             revision = snapshot.revision
@@ -293,15 +458,19 @@ final class History: NSObject, NSWindowDelegate, NSSearchFieldDelegate, NSTableV
                 session?.send(["ThumbnailUnavailable": missing])
             }
         } else if let failure = patch.ThumbnailFailed {
-            panel?.title = failure.error
+            report(failure.error)
         } else if let result = patch.CommandResult {
-            if let error = result.error { panel?.title = error }
+            if let error = result.error { report(error) }
             else if result.handoff { hide(notify: false) }
-            else if result.itemId == nil { clearSelection() }
+            else if result.copied == true { feedback.show("已复制到剪贴板", .copied) }
+            else if result.itemId == nil { clearSelection(); feedback.show("已完成批量操作", .batch) }
         } else if let roster = patch.RosterChanged {
             approvals(roster.pending)
         } else if let status = patch.StatusUpdated {
-            panel?.title = status.online ? "SyncClipboard" : "SyncClipboard · 离线"
+            if runtime?.paused != true && runtime?.error == nil {
+                stateLabel.stringValue = status.online ? "已连接" : "离线"
+                stateDot.textColor = status.online ? .systemGreen : .secondaryLabelColor
+            }
         }
     }
 
@@ -312,36 +481,20 @@ final class History: NSObject, NSWindowDelegate, NSSearchFieldDelegate, NSTableV
         let i = line * columns + col
         guard rows.indices.contains(i) else { return nil }
         let row = rows[i]
-        let height = tableView.rowHeight
-        let cell = NSTableCellView(frame: NSRect(x: 0, y: 0, width: column.width, height: height))
         let check = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggleCheck(_:)))
-        check.frame = NSRect(x: 3, y: (height - 20) / 2, width: 22, height: 20)
         check.state = checked.contains(row.itemId) ? .on : .off
         check.setAccessibilityLabel("勾选记录")
         check.tag = i
-        cell.addSubview(check)
-        let prefix = (row.pinned ? "↑ " : "") + (row.starred ? "★ " : "")
-        let text = NSTextField(labelWithString: prefix + (row.title.map { $0 + " · " } ?? "") + row.preview)
-        text.lineBreakMode = .byTruncatingTail
-        text.font = .systemFont(ofSize: 14 * scale)
-        let grid = columns > 1
-        let hasImage = row.kind == "Image"
-        let x: CGFloat = hasImage && !grid ? 32 + 48 * scale : 28
-        text.frame = NSRect(x: x, y: grid ? 3 : (height - 22 * scale) / 2,
-                            width: max(1, column.width - x - 5), height: 22 * scale)
-        text.autoresizingMask = [.width]
-        cell.addSubview(text)
-        cell.textField = text
-        if hasImage {
-            let view = NSImageView(frame: NSRect(x: 26, y: grid ? 26 * scale : 2,
-                width: grid ? max(1, column.width - 32) : 48 * scale, height: grid ? 118 * scale : height - 4))
-            if grid { view.autoresizingMask = [.width] }
-            view.imageScaling = .scaleProportionallyUpOrDown
-            view.image = images[row.itemId]
-            if view.image == nil { session?.send(["RequestThumbnails": [row.itemId]]) }
-            cell.addSubview(view)
-            cell.imageView = view
-        }
+        let id = row.itemId
+        if row.kind == "Image", images[id] == nil { session?.send(["RequestThumbnails": [id]]) }
+        let cell = HistoryCell(row: row, width: column.width, height: tableView.rowHeight, scale: scale,
+            grid: columns > 1, thumbnail: images[id], check: check, multi: !checked.isEmpty) { [weak self] command in
+                if command == "Activate" {
+                    let copy: Fields = ["item_id": id, "plain_text_only": false]
+                    self?.session?.send(["Activate": copy])
+                } else { self?.session?.send([command: id]) }
+            }
+        cell.keycap(keyNumber(i), modified: modified)
         if i + 12 == rows.count || i + 1 == rows.count {
             session?.send(["ViewportChanged": ["first_index": i, "visible_count": 1]])
         }
